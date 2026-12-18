@@ -173,6 +173,10 @@ class CategoryCreate(BaseModel):
     color: str = "#3b82f6"
 
 
+class CategoryBulkCreate(BaseModel):
+    categories: list[CategoryCreate]
+
+
 class AIConfigPayload(BaseModel):
     api_key: str | None = None
     model: str | None = None
@@ -560,8 +564,21 @@ def create_category(payload: CategoryCreate) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"Impossible de créer la catégorie : {exc}") from exc
 
 
+@app.post("/api/categories/bulk")
+def create_categories_bulk(payload: CategoryBulkCreate) -> dict[str, int]:
+    created = 0
+    with db.session() as conn:
+        for cat in payload.categories:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, 'tag')",
+                (cat.name.strip(), cat.kind, cat.color.strip() or "#3b82f6"),
+            )
+            created += cur.rowcount
+    return {"created": created}
+
+
 # ------------------------------------------------------------------
-# Gemini AI Anonymized Categorizer
+# Gemini AI Anonymized Categorizer & Taxonomy Advisor
 # ------------------------------------------------------------------
 @app.get("/api/ai/status")
 def ai_status() -> dict[str, Any]:
@@ -590,10 +607,26 @@ def ai_clear_key() -> dict[str, Any]:
     return svc.get_status()
 
 
-@app.post("/api/ai/categorize/preview")
-def ai_categorize_preview(max_groups: int = Query(35, ge=1, le=80)) -> dict[str, Any]:
+@app.post("/api/ai/propose-taxonomy")
+def ai_propose_taxonomy(max_sample_groups: int = Query(120, ge=10, le=250)) -> dict[str, Any]:
     try:
-        return GeminiCategorizerService(db).preview_categorization(max_groups=max_groups)
+        return GeminiCategorizerService(db).propose_taxonomy(max_sample_groups=max_sample_groups)
+    except AICategorizerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/categorize/preview")
+def ai_categorize_preview(
+    max_groups: int = Query(35, ge=1, le=60),
+    scope: str = Query("uncategorized", pattern="^(uncategorized|all)$"),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    try:
+        return GeminiCategorizerService(db).preview_categorization(
+            max_groups=max_groups,
+            scope=scope,
+            offset=offset,
+        )
     except AICategorizerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

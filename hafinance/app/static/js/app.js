@@ -797,8 +797,8 @@ async function renderSync() {
       </div>
       <p class="muted" style="font-size:0.83rem;margin-top:0;">
         <strong>Confidentialité stricte :</strong> avant tout appel Gemini, HAFinance supprime localement les IBAN, références, e-mails, dates et montants exacts.
-        Seuls les noms de marchands/produits anonymisés et le sens (dépense/revenu) sont envoyés.
-        <strong>${aiStatus.uncategorized_count} opération(s)</strong> actuellement non catégorisée(s).
+        Bascule automatique sur modèle de secours en cas de pic 503.
+        <strong>${aiStatus.uncategorized_count}</strong> non classée(s) sur <strong>${aiStatus.total_transactions}</strong> opération(s) au total.
       </p>
 
       <form id="form-ai-config" class="form-grid" style="align-items:end;">
@@ -819,13 +819,33 @@ async function renderSync() {
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-secondary btn-sm" type="submit">Enregistrer clé & modèle</button>
           <button class="btn btn-ghost btn-sm" type="button" id="btn-ai-models" ${aiStatus.configured ? "" : "disabled"}>↻ Modèles dispo</button>
-          <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
-            🤖 Analyser les non-classés (${Math.min(35, aiStatus.uncategorized_count)} groupes max)
-          </button>
         </div>
       </form>
 
-      <div id="ai-preview-box" class="hidden" style="margin-top:14px;"></div>
+      <div class="step-box" style="margin-top:12px;">
+        <div class="step-title">Étape 1 (recommandée) — Laisser l'IA proposer de nouvelles catégories adaptées à tes dépenses</div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-taxonomy" ${aiStatus.configured ? "" : "disabled"}>
+            🧠 Analyser mon historique & proposer des catégories
+          </button>
+          <span class="muted" style="font-size:0.8rem;">Ex : Enfants, Santé & Pharmacie, Bricolage, Cadeaux... (rien n'est créé sans ta validation)</span>
+        </div>
+        <div id="ai-taxonomy-box" class="hidden" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="step-box" style="margin-bottom:0;">
+        <div class="step-title">Étape 2 — Classer les transactions par lots automatiques (sans timeout)</div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <select id="ai-scope-select" style="width:auto;min-width:250px;">
+            <option value="all">TOUTES mes transactions (${aiStatus.total_transactions} op. — re-classification complète)</option>
+            <option value="uncategorized" ${aiStatus.uncategorized_count > 0 ? "selected" : ""}>Non catégorisées uniquement (${aiStatus.uncategorized_count} op.)</option>
+          </select>
+          <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
+            🤖 Lancer l'analyse complète par lots
+          </button>
+        </div>
+        <div id="ai-preview-box" class="hidden" style="margin-top:14px;"></div>
+      </div>
     </div>
 
     <div class="card" style="margin-bottom:20px;">
@@ -1137,39 +1157,122 @@ async function renderSync() {
     }
   });
 
+  document.getElementById("btn-ai-taxonomy")?.addEventListener("click", async (e) => {
+    const btn = e.target;
+    const box = document.getElementById("ai-taxonomy-box");
+    btn.disabled = true;
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="muted" style="padding:10px;">🧠 Analyse anonymisée de l'ensemble de tes marchands par Gemini...</div>`;
+    try {
+      const res = await api.aiProposeTaxonomy();
+      const suggs = res.suggested_categories || [];
+      if (!suggs.length) {
+        box.innerHTML = `<div class="muted">${esc(res.summary || "Tes catégories actuelles couvrent déjà bien ton historique !")}</div>`;
+        return;
+      }
+      const rows = suggs
+        .map(
+          (s, i) => `
+        <div class="account-row" style="padding:7px 0;">
+          <label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
+            <input type="checkbox" class="ai-tax-chk" data-idx="${i}" checked style="width:auto;" />
+            <span class="dot" style="background:${esc(s.color)};width:12px;height:12px;"></span>
+            <div>
+              <strong>${esc(s.name)}</strong> <span class="badge">${esc(s.kind)}</span>
+              <div class="muted" style="font-size:0.78rem;">${esc(s.reason)}</div>
+            </div>
+          </label>
+        </div>`
+        )
+        .join("");
+
+      box.innerHTML = `
+        ${res.summary ? `<p style="margin:0 0 10px;font-size:0.86rem;">💡 ${esc(res.summary)}</p>` : ""}
+        <div>${rows}</div>
+        <div style="margin-top:10px;">
+          <button class="btn btn-success btn-sm" id="btn-ai-create-cats">✓ Créer les catégories cochées</button>
+        </div>`;
+
+      document.getElementById("btn-ai-create-cats")?.addEventListener("click", async () => {
+        const chosen = suggs.filter((_, i) => box.querySelector(`.ai-tax-chk[data-idx="${i}"]`)?.checked);
+        if (!chosen.length) return;
+        const r = await api.createCategoriesBulk(
+          chosen.map((c) => ({ name: c.name, kind: c.kind, color: c.color }))
+        );
+        toast(`${r.created} nouvelle(s) catégorie(s) créée(s) ! Tu peux maintenant lancer l'Étape 2.`, "success");
+        renderSync();
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   let currentAiProposals = [];
   document.getElementById("btn-ai-preview")?.addEventListener("click", async (e) => {
     const btn = e.target;
     const box = document.getElementById("ai-preview-box");
+    const scope = document.getElementById("ai-scope-select")?.value || "uncategorized";
     btn.disabled = true;
     box.classList.remove("hidden");
-    box.innerHTML = `<div class="muted" style="padding:14px;">🤖 Analyse anonymisée par Gemini en cours...</div>`;
+    currentAiProposals = [];
+
     try {
-      const res = await api.aiPreview(35);
-      currentAiProposals = res.proposals || [];
+      const batchSize = 35;
+      let offset = 0;
+      let totalGroups = 0;
+      let batchNum = 0;
+
+      // Loop through batches sequentially (stays well below HA Ingress 60s timeout!)
+      while (batchNum < 20) {
+        batchNum += 1;
+        const pct = totalGroups > 0 ? Math.min(99, Math.round((offset / totalGroups) * 100)) : 10;
+        box.innerHTML = `
+          <div class="muted" style="font-size:0.85rem;margin-bottom:6px;">
+            🤖 Analyse Gemini en cours — lot #${batchNum} (${offset}${totalGroups ? ` / ${totalGroups}` : ""} groupes anonymisés)...
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
+
+        const res = await api.aiPreview({ maxGroups: batchSize, scope, offset });
+        totalGroups = res.total_groups || 0;
+        if (res.proposals && res.proposals.length) {
+          currentAiProposals.push(...res.proposals);
+        }
+        if (!res.has_more || !res.proposals || !res.proposals.length) break;
+        offset = res.next_offset;
+      }
+
       if (!currentAiProposals.length) {
-        box.innerHTML = `<div class="muted">${esc(res.message)}</div>`;
+        box.innerHTML = `<div class="muted">Aucune transaction à analyser dans ce périmètre !</div>`;
         return;
       }
+
+      const totalTxImpacted = currentAiProposals.reduce((acc, p) => acc + (p.tx_count || 0), 0);
+      const changedCount = currentAiProposals.filter((p) => p.changed).length;
+
       const rows = currentAiProposals
         .map((p, idx) => {
           const opts = categories
             .map((c) => `<option value="${c.id}" ${c.id === p.suggested_category_id ? "selected" : ""}>${esc(c.name)}</option>`)
             .join("");
+          const shouldPrecheck = scope === "uncategorized" || p.changed;
           return `
           <tr>
-            <td><input type="checkbox" class="ai-chk-apply" data-idx="${idx}" checked style="width:auto;" /></td>
+            <td><input type="checkbox" class="ai-chk-apply" data-idx="${idx}" ${shouldPrecheck ? "checked" : ""} style="width:auto;" /></td>
             <td>
               <div style="font-weight:600;">${esc(p.anon_counterparty || "—")}</div>
-              <div class="muted" style="font-size:0.76rem;max-width:300px;overflow:hidden;text-overflow:ellipsis;">${esc(p.anon_description)}</div>
+              <div class="muted" style="font-size:0.76rem;max-width:280px;overflow:hidden;text-overflow:ellipsis;">${esc(p.anon_description)}</div>
             </td>
             <td class="num"><span class="badge">${p.tx_count} op.</span></td>
+            <td class="muted" style="font-size:0.8rem;">${esc(p.current_category || "—")}</td>
             <td><select class="ai-cat-sel" data-idx="${idx}" style="min-width:155px;padding:4px 6px;">${opts}</select></td>
             <td>
               ${
                 p.rule_pattern
                   ? `<label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;cursor:pointer;">
-                      <input type="checkbox" class="ai-chk-rule" data-idx="${idx}" checked style="width:auto;" />
+                      <input type="checkbox" class="ai-chk-rule" data-idx="${idx}" ${shouldPrecheck ? "checked" : ""} style="width:auto;" />
                       <code>${esc(p.rule_pattern)}</code>
                     </label>`
                   : `<span class="muted" style="font-size:0.76rem;">—</span>`
@@ -1181,12 +1284,15 @@ async function renderSync() {
 
       box.innerHTML = `
         <div class="section-header" style="margin-bottom:8px;">
-          <span class="muted" style="font-size:0.84rem;">${esc(res.message)} Vérifie les propositions puis valide :</span>
+          <span class="muted" style="font-size:0.84rem;">
+            <strong>${currentAiProposals.length} groupe(s)</strong> (${totalTxImpacted} opérations) analysés —
+            <strong>${changedCount}</strong> changement(s) proposé(s) pré-coché(s).
+          </span>
           <button class="btn btn-success btn-sm" id="btn-ai-apply">✓ Appliquer la sélection</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
           <table>
-            <thead><tr><th>OK</th><th>Marchand / Libellé anonymisé</th><th class="num">Nb</th><th>Catégorie proposée</th><th>Créer règle auto</th></tr></thead>
+            <thead><tr><th>OK</th><th>Marchand / Libellé anonymisé</th><th class="num">Nb</th><th>Actuelle</th><th>Proposition IA</th><th>Règle auto</th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
         </div>`;

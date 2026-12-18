@@ -426,5 +426,29 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         assert applied["created_rules"] == 1
         assert client.get("/api/ai/status").json()["uncategorized_count"] == 0
 
+        # Test taxonomy proposal + bulk category creation + scope=all
+        def fake_call_gemini_json(self, prompt: str):
+            return (
+                {
+                    "summary": "Profil familial avec achats sport et crèche.",
+                    "suggested_categories": [
+                        {"name": "Enfants & Crèche", "kind": "expense", "color": "#f43f5e", "reason": "Frais détectés"}
+                    ],
+                },
+                "gemini-3.5-flash-lite",
+            )
+
+        monkeypatch.setattr(GeminiCategorizerService, "_call_gemini_json", fake_call_gemini_json)
+        tax = client.post("/api/ai/propose-taxonomy").json()
+        assert len(tax["suggested_categories"]) == 1
+        assert tax["suggested_categories"][0]["name"] == "Enfants & Crèche"
+
+        bulk = client.post("/api/categories/bulk", json={"categories": tax["suggested_categories"]}).json()
+        assert bulk["created"] == 1
+
+        prev_all = client.post("/api/ai/categorize/preview?scope=all&offset=0&max_groups=10").json()
+        assert prev_all["total_groups"] == 1
+        assert prev_all["has_more"] is False
+
 
 

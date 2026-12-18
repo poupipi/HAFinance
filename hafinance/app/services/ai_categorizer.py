@@ -1,8 +1,12 @@
-"""Privacy-first Gemini AI transaction categorizer.
+"""Privacy-first Gemini AI transaction categorizer & taxonomy advisor.
 
-Strictly anonymizes all PII (IBANs, card/account numbers, reference IDs, emails,
-dates, exact amounts) locally BEFORE sending grouped unique merchants to Gemini.
-Supports human-in-the-loop preview + optional automatic rule creation.
+Features:
+- Strictly anonymizes all PII (IBANs, card/account numbers, reference IDs, emails,
+  dates, exact amounts) locally BEFORE sending grouped unique merchants to Gemini.
+- Automatic retry with backoff + fallback model selection on HTTP 503/429 spikes.
+- Taxonomy advisor: inspects ALL anonymized transactions to propose tailored new categories.
+- Full-history batch classification (scope='all' or 'uncategorized') with pagination
+  so large histories never hit Home Assistant Ingress 60s timeouts.
 """
 
 from __future__ import annotations
@@ -10,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections import defaultdict
+import time
 from typing import Any
 
 import httpx
@@ -22,6 +26,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEPRECATED_MODELS = {"gemini-2.5-flash", "gemini-2.0-flash"}
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+]
 
 # Regex patterns stripped locally before any external API call
 _RE_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]){11,30}\b", re.IGNORECASE)
@@ -71,25 +81,6 @@ class GeminiCategorizerService:
             return DEFAULT_GEMINI_MODEL
         return saved
 
-    def list_available_models(self) -> list[str]:
-        api_key = self.get_api_key()
-        if not api_key:
-            raise AICategorizerError("Clé API Gemini non configurée.")
-        try:
-            with httpx.Client(timeout=20.0) as client:
-                resp = client.get(GEMINI_API_BASE, params={"key": api_key})
-        except httpx.HTTPError as exc:
-            raise AICategorizerError(f"Erreur réseau Gemini : {exc}") from exc
-        if resp.status_code >= 400:
-            raise AICategorizerError(f"Gemini HTTP {resp.status_code} : {resp.text}")
-        models = []
-        for m in resp.json().get("models", []):
-            methods = m.get("supportedGenerationMethods") or []
-            name = str(m.get("name") or "")
-            if "generateContent" in methods and "gemini" in name.lower():
-                models.append(name.replace("models/", ""))
-        return sorted(set(models), reverse=True)
-
     def save_config(self, api_key: str | None = None, model: str | None = None) -> None:
         if api_key is not None and api_key.strip():
             self.db.set_setting("gemini_api_key", api_key.strip())
@@ -109,27 +100,66 @@ class GeminiCategorizerService:
                 "SELECT COUNT(*) FROM transactions WHERE category_id IS NULL OR category_id = ?",
                 (uncat_id,),
             ).fetchone()[0]
+            total_count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
         return {
             "configured": bool(key),
             "key_masked": masked,
             "model": self.get_model(),
             "uncategorized_count": int(uncat_count),
+            "total_transactions": int(total_count),
         }
 
-    def _collect_uncategorized_groups(self, max_groups: int = 35) -> list[dict[str, Any]]:
+    def list_available_models(self) -> list[str]:
+        api_key = self.get_api_key()
+        if not api_key:
+            raise AICategorizerError("Clé API Gemini non configurée.")
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.get(GEMINI_API_BASE, params={"key": api_key})
+        except httpx.HTTPError as exc:
+            raise AICategorizerError(f"Erreur réseau Gemini : {exc}") from exc
+        if resp.status_code >= 400:
+            raise AICategorizerError(f"Gemini HTTP {resp.status_code} : {resp.text}")
+        models = []
+        for m in resp.json().get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            name = str(m.get("name") or "")
+            if "generateContent" in methods and "gemini" in name.lower():
+                models.append(name.replace("models/", ""))
+        return sorted(set(models), reverse=True)
+
+    def _collect_groups(
+        self,
+        scope: str = "uncategorized",
+        offset: int = 0,
+        max_groups: int = 35,
+    ) -> tuple[list[dict[str, Any]], int]:
         with self.db.session() as conn:
-            uncat_row = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()
-            uncat_id = uncat_row["id"] if uncat_row else -1
-            rows = conn.execute(
-                """
-                SELECT id, booking_date, amount, counterparty, description
-                FROM transactions
-                WHERE category_id IS NULL OR category_id = ?
-                ORDER BY booking_date DESC
-                LIMIT 2000
-                """,
-                (uncat_id,),
-            ).fetchall()
+            if scope == "all":
+                rows = conn.execute(
+                    """
+                    SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                           COALESCE(c.name, 'Non catégorisé') AS current_category
+                    FROM transactions t
+                    LEFT JOIN categories c ON t.category_id = c.id
+                    ORDER BY t.booking_date DESC
+                    LIMIT 10000
+                    """
+                ).fetchall()
+            else:
+                uncat_row = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()
+                uncat_id = uncat_row["id"] if uncat_row else -1
+                rows = conn.execute(
+                    """
+                    SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                           'Non catégorisé' AS current_category
+                    FROM transactions t
+                    WHERE t.category_id IS NULL OR t.category_id = ?
+                    ORDER BY t.booking_date DESC
+                    LIMIT 10000
+                    """,
+                    (uncat_id,),
+                ).fetchall()
 
         groups: dict[tuple[str, str, str], dict[str, Any]] = {}
         for r in rows:
@@ -137,7 +167,6 @@ class GeminiCategorizerService:
             anon_cp = anonymize_text(r["counterparty"] or "")
             anon_desc = anonymize_text(r["description"] or "")
 
-            # Group by merchant unless generic (Amazon/PayPal -> group by description too so each product is classified!)
             cp_low = anon_cp.lower()
             is_generic = not anon_cp or any(g in cp_low for g in GENERIC_NO_RULE_MERCHANTS)
             group_key = (
@@ -153,56 +182,178 @@ class GeminiCategorizerService:
                     "direction": direction,
                     "tx_ids": [],
                     "sample_date": r["booking_date"],
+                    "current_category": r["current_category"],
                     "is_generic": is_generic,
                 }
             groups[group_key]["tx_ids"].append(r["id"])
 
         ordered = sorted(groups.values(), key=lambda g: len(g["tx_ids"]), reverse=True)
-        return ordered[:max_groups]
+        total_groups = len(ordered)
+        return ordered[offset : offset + max_groups], total_groups
 
-    def _call_gemini(self, prompt: str) -> list[dict[str, Any]]:
+    def _call_gemini_json(self, prompt: str) -> tuple[Any, str]:
+        """Call Gemini REST API with automatic retry and fallback models on 503/429/404."""
         api_key = self.get_api_key()
         if not api_key:
             raise AICategorizerError("Clé API Gemini non configurée.")
-        model = self.get_model()
-        url = f"{GEMINI_API_BASE}/{model}:generateContent"
 
+        primary = self.get_model()
+        candidates = [primary] + [m for m in FALLBACK_MODELS if m != primary]
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
-                "temperature": 0.1,
+                "temperature": 0.15,
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            with httpx.Client(timeout=45.0) as client:
-                resp = client.post(url, params={"key": api_key}, json=payload)
-        except httpx.HTTPError as exc:
-            raise AICategorizerError(f"Erreur réseau Gemini : {exc}") from exc
 
-        if resp.status_code >= 400:
-            try:
-                err_msg = resp.json().get("error", {}).get("message", resp.text)
-            except Exception:
-                err_msg = resp.text
-            raise AICategorizerError(f"Gemini HTTP {resp.status_code} : {err_msg}")
+        last_err = ""
+        for model in candidates:
+            url = f"{GEMINI_API_BASE}/{model}:generateContent"
+            for attempt in range(2):
+                try:
+                    with httpx.Client(timeout=40.0) as client:
+                        resp = client.post(url, params={"key": api_key}, json=payload)
+                except httpx.HTTPError as exc:
+                    last_err = f"Erreur réseau ({model}) : {exc}"
+                    time.sleep(1.0)
+                    continue
 
-        data = resp.json()
-        try:
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            if isinstance(parsed, dict) and "items" in parsed:
-                parsed = parsed["items"]
-            if not isinstance(parsed, list):
-                raise ValueError("JSON retourné n'est pas une liste.")
-            return parsed
-        except Exception as exc:
-            raise AICategorizerError(f"Réponse Gemini illisible : {exc}") from exc
+                if resp.status_code == 200:
+                    data = resp.json()
+                    try:
+                        text = data["candidates"][0]["content"]["parts"][0]["text"]
+                        return json.loads(text), model
+                    except Exception as exc:
+                        raise AICategorizerError(f"Réponse Gemini illisible ({model}) : {exc}") from exc
 
-    def preview_categorization(self, max_groups: int = 35) -> dict[str, Any]:
-        groups = self._collect_uncategorized_groups(max_groups=max_groups)
+                try:
+                    err_msg = resp.json().get("error", {}).get("message", resp.text)
+                except Exception:
+                    err_msg = resp.text
+                last_err = f"Gemini HTTP {resp.status_code} ({model}) : {err_msg}"
+
+                if resp.status_code in (503, 429):
+                    logger.warning("%s — retry/fallback", last_err)
+                    if attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break  # move to next fallback model
+                if resp.status_code == 404:
+                    logger.warning("%s — trying fallback model", last_err)
+                    break  # model unavailable, try next candidate
+                raise AICategorizerError(last_err)
+
+        raise AICategorizerError(last_err or "Aucun modèle Gemini disponible pour le moment (503/429).")
+
+    def _call_gemini(self, prompt: str) -> list[dict[str, Any]]:
+        parsed, _ = self._call_gemini_json(prompt)
+        if isinstance(parsed, dict) and "items" in parsed:
+            parsed = parsed["items"]
+        if not isinstance(parsed, list):
+            raise AICategorizerError("JSON retourné par Gemini n'est pas une liste.")
+        return parsed
+
+    # ------------------------------------------------------------------
+    # Phase A: Analyze ALL transactions & propose new tailored categories
+    # ------------------------------------------------------------------
+    def propose_taxonomy(self, max_sample_groups: int = 120) -> dict[str, Any]:
+        groups, total_groups = self._collect_groups(scope="all", offset=0, max_groups=max_sample_groups)
         if not groups:
-            return {"proposals": [], "sent_items_count": 0, "message": "Toutes tes transactions sont déjà catégorisées !"}
+            return {
+                "summary": "Aucune transaction à analyser pour le moment.",
+                "suggested_categories": [],
+                "analyzed_groups": 0,
+                "total_groups": 0,
+            }
+
+        with self.db.session() as conn:
+            categories = [dict(r) for r in conn.execute("SELECT id, name, kind, color FROM categories ORDER BY name").fetchall()]
+
+        existing_names_lower = {c["name"].lower() for c in categories}
+        cat_list_str = "\n".join(f"- {c['name']} ({c['kind']})" for c in categories)
+
+        sample_payload = [
+            {
+                "merchant": g["anon_counterparty"],
+                "description": g["anon_description"][:90],
+                "direction": g["direction"],
+                "count": len(g["tx_ids"]),
+            }
+            for g in groups
+        ]
+
+        prompt = (
+            "Tu es un conseiller financier personnel franco-allemand.\n"
+            "Voici les catégories existantes de l'utilisateur :\n"
+            f"{cat_list_str}\n\n"
+            "Voici un échantillon anonymisé de ses marchands et libellés (sans montants, sans dates, sans IBAN) :\n"
+            f"{json.dumps(sample_payload, ensure_ascii=False)}\n\n"
+            "Analyse ses habitudes de dépenses/revenus et propose entre 0 et 8 NOUVELLES catégories pertinentes en français "
+            "qui manquent vraiment (ex: Enfants & Crèche, Santé & Pharmacie, Bricolage & Jardin, Cadeaux, Animaux, Frais bancaires, etc.), "
+            "sans faire doublon avec les catégories existantes.\n"
+            "Renvoie uniquement un objet JSON de la forme :\n"
+            "{\n"
+            '  "summary": "Court diagnostic en 2 phrases de son profil de transactions",\n'
+            '  "suggested_categories": [\n'
+            '    {"name": "Enfants & Scolarité", "kind": "expense", "color": "#f43f5e", "reason": "Plusieurs achats crèche / fournitures détectés"}\n'
+            "  ]\n"
+            "}\n"
+            "Valeurs autorisées pour kind : expense, income, transfer, investment."
+        )
+
+        parsed, used_model = self._call_gemini_json(prompt)
+        if not isinstance(parsed, dict):
+            raise AICategorizerError("Format inattendu pour la proposition de catégories.")
+
+        suggestions = []
+        valid_kinds = {"expense", "income", "transfer", "investment"}
+        for s in parsed.get("suggested_categories") or []:
+            name = str(s.get("name") or "").strip()[:60]
+            if not name or name.lower() in existing_names_lower:
+                continue
+            kind = str(s.get("kind") or "expense").strip().lower()
+            if kind not in valid_kinds:
+                kind = "expense"
+            color = str(s.get("color") or "#3b82f6").strip()
+            if not re.match(r"^#[0-9a-fA-F]{6}$", color):
+                color = "#3b82f6"
+            suggestions.append(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "color": color,
+                    "reason": str(s.get("reason") or "").strip(),
+                }
+            )
+
+        return {
+            "summary": str(parsed.get("summary") or "").strip(),
+            "suggested_categories": suggestions,
+            "analyzed_groups": len(groups),
+            "total_groups": total_groups,
+            "model": used_model,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase B: Classify a batch of groups (all or uncategorized)
+    # ------------------------------------------------------------------
+    def preview_categorization(
+        self,
+        max_groups: int = 35,
+        scope: str = "uncategorized",
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        groups, total_groups = self._collect_groups(scope=scope, offset=offset, max_groups=max_groups)
+        if not groups:
+            return {
+                "proposals": [],
+                "sent_items_count": 0,
+                "offset": offset,
+                "total_groups": total_groups,
+                "has_more": False,
+                "message": "Aucune transaction à analyser dans ce lot.",
+            }
 
         with self.db.session() as conn:
             categories = [dict(r) for r in conn.execute("SELECT id, name, kind FROM categories ORDER BY name").fetchall()]
@@ -210,7 +361,6 @@ class GeminiCategorizerService:
         cat_by_name = {c["name"]: c for c in categories}
         cat_list_str = "\n".join(f"- {c['name']} ({c['kind']})" for c in categories)
 
-        # Strictly anonymized payload sent to Gemini (NO dates, NO exact amounts, NO IBANs)
         anon_payload = [
             {
                 "id": idx,
@@ -249,25 +399,32 @@ class GeminiCategorizerService:
 
             proposals.append(
                 {
-                    "id": idx,
+                    "id": offset + idx,
                     "anon_counterparty": g["anon_counterparty"],
                     "anon_description": g["anon_description"],
                     "direction": g["direction"],
                     "tx_count": len(g["tx_ids"]),
                     "tx_ids": g["tx_ids"],
                     "sample_date": g["sample_date"],
+                    "current_category": g["current_category"],
                     "suggested_category_id": cat_obj["id"] if cat_obj else None,
                     "suggested_category_name": cat_obj["name"] if cat_obj else "Non catégorisé",
+                    "changed": (cat_obj["name"] if cat_obj else "Non catégorisé") != g["current_category"],
                     "confidence": str(res.get("confidence") or "medium").lower(),
                     "rule_pattern": rule_pat,
                 }
             )
 
+        next_offset = offset + len(groups)
         return {
             "proposals": proposals,
             "sent_items_count": len(anon_payload),
+            "offset": offset,
+            "next_offset": next_offset,
+            "total_groups": total_groups,
+            "has_more": next_offset < total_groups,
             "model": self.get_model(),
-            "message": f"{len(proposals)} groupe(s) analysé(s) par {self.get_model()} (données anonymisées).",
+            "message": f"Lot {offset + 1}–{next_offset} / {total_groups} groupes analysé (données anonymisées).",
         }
 
     def apply_proposals(self, items: list[dict[str, Any]]) -> dict[str, int]:

@@ -89,6 +89,7 @@ export const api = {
 
   categories: () => apiRequest("api/categories"),
   createCategory: (payload) => apiRequest("api/categories", { method: "POST", body: payload }),
+  createCategoriesBulk: (categories) => apiRequest("api/categories/bulk", { method: "POST", body: { categories } }),
   rules: () => apiRequest("api/rules"),
   createRule: (payload) => apiRequest("api/rules", { method: "POST", body: payload }),
   deleteRule: (id) => apiRequest(`api/rules/${id}`, { method: "DELETE" }),
@@ -98,7 +99,12 @@ export const api = {
   aiModels: () => apiRequest("api/ai/models"),
   aiSaveConfig: (payload) => apiRequest("api/ai/config", { method: "POST", body: payload }),
   aiClearKey: () => apiRequest("api/ai/key", { method: "DELETE" }),
-  aiPreview: (maxGroups = 35) => apiRequest(`api/ai/categorize/preview?max_groups=${maxGroups}`, { method: "POST" }),
+  aiProposeTaxonomy: () => apiRequest("api/ai/propose-taxonomy", { method: "POST" }),
+  aiPreview: ({ maxGroups = 35, scope = "uncategorized", offset = 0 } = {}) =>
+    apiRequest(
+      `api/ai/categorize/preview?max_groups=${maxGroups}&scope=${encodeURIComponent(scope)}&offset=${offset}`,
+      { method: "POST" }
+    ),
   aiApply: (items) => apiRequest("api/ai/categorize/apply", { method: "POST", body: { items } }),
 
   ebStatus: () => apiRequest("api/enablebanking/status"),
