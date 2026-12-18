@@ -628,12 +628,12 @@ async function renderSync() {
     api.syncRuns(),
   ]);
 
-  const checkAccOpts = accounts
-    .filter((a) => a.account_type === "checking" || a.account_type === "savings")
+  const checkAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
+  const invAccounts = accounts.filter((a) => a.account_type === "investment");
+  const checkAccOpts = checkAccounts
     .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
     .join("");
-  const invAccOpts = accounts
-    .filter((a) => a.account_type === "investment")
+  const invAccOpts = invAccounts
     .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
     .join("");
   const catOpts = categories.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
