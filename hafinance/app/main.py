@@ -265,7 +265,14 @@ def get_dashboard() -> dict[str, Any]:
         accounts = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM accounts WHERE is_active = 1 ORDER BY account_type, institution, name"
+                """
+                SELECT a.*,
+                    (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id) AS tx_count,
+                    (SELECT COUNT(*) FROM investment_trades it WHERE it.account_id = a.id) AS trade_count
+                FROM accounts a
+                WHERE a.is_active = 1
+                ORDER BY a.account_type, a.institution, a.name
+                """
             ).fetchall()
         ]
 
@@ -337,8 +344,82 @@ def get_dashboard() -> dict[str, Any]:
 def list_accounts() -> list[dict[str, Any]]:
     _compute_summary_numbers()
     with db.session() as conn:
-        rows = conn.execute("SELECT * FROM accounts ORDER BY account_type, institution, name").fetchall()
+        rows = conn.execute(
+            """
+            SELECT a.*,
+                (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id) AS tx_count,
+                (SELECT COUNT(*) FROM investment_trades it WHERE it.account_id = a.id) AS trade_count
+            FROM accounts a
+            ORDER BY a.account_type, a.institution, a.name
+            """
+        ).fetchall()
     return [dict(r) for r in rows]
+
+
+class AccountMergePayload(BaseModel):
+    target_account_id: int
+
+
+@app.post("/api/accounts/{source_id}/merge")
+def merge_accounts(source_id: int, payload: AccountMergePayload) -> dict[str, Any]:
+    target_id = payload.target_account_id
+    if source_id == target_id:
+        raise HTTPException(status_code=400, detail="Impossible de fusionner un compte avec lui-même.")
+
+    moved_tx = 0
+    skipped_tx = 0
+    moved_trades = 0
+    with db.session() as conn:
+        src = conn.execute("SELECT id, name FROM accounts WHERE id = ?", (source_id,)).fetchone()
+        dst = conn.execute("SELECT id, name FROM accounts WHERE id = ?", (target_id,)).fetchone()
+        if not src or not dst:
+            raise HTTPException(status_code=404, detail="Compte source ou cible introuvable.")
+
+        # Existing target (booking_date, amount) counts for overlap safety
+        existing_keys = {
+            (r["booking_date"], f"{float(r['amount']):.2f}", r["counterparty"])
+            for r in conn.execute(
+                "SELECT booking_date, amount, counterparty FROM transactions WHERE account_id = ?",
+                (target_id,),
+            ).fetchall()
+        }
+
+        src_txs = conn.execute("SELECT * FROM transactions WHERE account_id = ?", (source_id,)).fetchall()
+        for t in src_txs:
+            key = (t["booking_date"], f"{float(t['amount']):.2f}", t["counterparty"])
+            if key in existing_keys:
+                skipped_tx += 1
+                continue
+            new_hash = make_hash("merged", target_id, t["dedup_hash"])
+            cur = conn.execute(
+                "UPDATE OR IGNORE transactions SET account_id = ?, dedup_hash = ? WHERE id = ?",
+                (target_id, new_hash, t["id"]),
+            )
+            if cur.rowcount > 0:
+                moved_tx += 1
+                existing_keys.add(key)
+            else:
+                skipped_tx += 1
+
+        src_trades = conn.execute("SELECT id, dedup_hash FROM investment_trades WHERE account_id = ?", (source_id,)).fetchall()
+        for tr in src_trades:
+            new_h = make_hash("merged_tr", target_id, tr["dedup_hash"])
+            cur = conn.execute(
+                "UPDATE OR IGNORE investment_trades SET account_id = ?, dedup_hash = ? WHERE id = ?",
+                (target_id, new_h, tr["id"]),
+            )
+            if cur.rowcount > 0:
+                moved_trades += 1
+
+        conn.execute("DELETE FROM accounts WHERE id = ?", (source_id,))
+
+    MarketPriceService(db).recalculate_investment_account_balances()
+    return {
+        "merged": True,
+        "moved_transactions": moved_tx,
+        "skipped_duplicates": skipped_tx,
+        "moved_trades": moved_trades,
+    }
 
 
 @app.post("/api/accounts")

@@ -346,4 +346,14 @@ def test_amazon_csv_parser_and_reconciliation(tmp_path: Path, monkeypatch: pytes
         assert "LEGO Technic" in by_amt[-49.9]["description"]
         assert by_amt[-49.9]["category_name"] == "Loisirs & Voyages"
 
+        # Test account merge & delete
+        acc2 = client.post("/api/accounts", json={"name": "DKB Doublon", "institution": "DKB", "account_type": "checking"}).json()
+        assert acc2["id"] != acc_id
+        merge_res = client.post(f"/api/accounts/{acc_id}/merge", json={"target_account_id": acc2["id"]})
+        assert merge_res.status_code == 200
+        assert merge_res.json()["moved_transactions"] == 2
+        remaining_accs = client.get("/api/accounts").json()
+        assert len(remaining_accs) == 1
+        assert remaining_accs[0]["tx_count"] == 2
+
 

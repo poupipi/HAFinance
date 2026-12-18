@@ -784,6 +784,59 @@ async function renderSync() {
       </form>
     </div>
 
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h3>Gérer mes comptes (${accounts.length}) — Supprimer les doublons ou fusionner</h3>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Compte</th>
+              <th>Type</th>
+              <th>IBAN</th>
+              <th class="num">Opérations</th>
+              <th class="num">Solde</th>
+              <th class="num">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              accounts.length
+                ? accounts
+                    .map((a) => {
+                      const count = (a.tx_count || 0) + (a.trade_count || 0);
+                      const mergeTargets = accounts
+                        .filter((other) => other.id !== a.id && other.account_type === a.account_type)
+                        .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
+                        .join("");
+                      return `
+                  <tr>
+                    <td><strong>${esc(a.name)}</strong><div class="muted" style="font-size:0.75rem;">${esc(a.institution)}</div></td>
+                    <td><span class="badge badge-${esc(a.account_type)}">${accountTypeLabel(a.account_type)}</span></td>
+                    <td><code style="font-size:0.76rem;">${esc(a.iban || "—")}</code></td>
+                    <td class="num"><span class="badge">${count} op.</span></td>
+                    <td class="num ${a.balance < 0 ? "negative" : ""}">${fmtEur(a.balance)}</td>
+                    <td class="num" style="white-space:nowrap;">
+                      ${
+                        mergeTargets
+                          ? `<select class="merge-target-select" data-source-id="${a.id}" style="width:auto;max-width:165px;padding:4px 6px;font-size:0.78rem;margin-right:4px;">
+                              <option value="">⇄ Fusionner vers...</option>${mergeTargets}
+                            </select>`
+                          : ""
+                      }
+                      <button class="btn btn-danger btn-sm btn-del-account" data-id="${a.id}" data-name="${esc(a.name)}" data-count="${count}">🗑 Supprimer</button>
+                    </td>
+                  </tr>`;
+                    })
+                    .join("")
+                : `<tr><td colspan="6" class="muted" style="text-align:center;">Aucun compte.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <div class="section-header"><h3>Créer un compte manuel (ING Depot, SG CTO, DKB...)</h3></div>
@@ -1015,6 +1068,47 @@ async function renderSync() {
     } catch (err) {
       toast(err.message, "error");
     }
+  });
+
+  document.querySelectorAll(".btn-del-account").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const count = Number(btn.dataset.count || 0);
+      const msg =
+        count > 0
+          ? `Supprimer le compte "${btn.dataset.name}" et ses ${count} opération(s) ?`
+          : `Supprimer le compte vide "${btn.dataset.name}" ?`;
+      if (!window.confirm(msg)) return;
+      try {
+        await api.deleteAccount(btn.dataset.id);
+        toast(`Compte "${btn.dataset.name}" supprimé.`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll(".merge-target-select").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const targetId = sel.value;
+      if (!targetId) return;
+      const targetLabel = sel.options[sel.selectedIndex].text;
+      if (!window.confirm(`Fusionner ce compte dans "${targetLabel}" (les doublons seront ignorés) puis le supprimer ?`)) {
+        sel.value = "";
+        return;
+      }
+      try {
+        const res = await api.mergeAccount(sel.dataset.sourceId, targetId);
+        toast(
+          `Fusion terminée : ${res.moved_transactions} opération(s) déplacée(s), ${res.skipped_duplicates} doublon(s) ignoré(s).`,
+          "success"
+        );
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+        sel.value = "";
+      }
+    });
   });
 
   document.getElementById("form-new-account")?.addEventListener("submit", async (e) => {

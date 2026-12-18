@@ -71,6 +71,11 @@ export const api = {
   accounts: () => apiRequest("api/accounts"),
   createAccount: (payload) => apiRequest("api/accounts", { method: "POST", body: payload }),
   deleteAccount: (id) => apiRequest(`api/accounts/${id}`, { method: "DELETE" }),
+  mergeAccount: (sourceId, targetAccountId) =>
+    apiRequest(`api/accounts/${sourceId}/merge`, {
+      method: "POST",
+      body: { target_account_id: Number(targetAccountId) },
+    }),
 
   transactions: (params = {}) => {
     const qs = new URLSearchParams();
