@@ -1,0 +1,963 @@
+"""HAFinance FastAPI backend & Home Assistant Add-on server."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app import __version__
+from app.config import settings
+from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
+from app.database import db, make_hash, utc_now_iso
+from app.importers.csv_importer import parse_bank_csv
+from app.importers.ing_pdf import parse_ing_pdf_bytes
+from app.importers.sg_cto import parse_sg_cto_csv
+from app.services.categorizer import CategorizerService
+from app.services.demo_seed import clear_demo_data, seed_demo_data
+from app.services.ha_notifier import HomeAssistantNotifier
+from app.services.loan_engine import LoanService
+from app.services.market_prices import MarketPriceService
+
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("hafinance")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+scheduler = BackgroundScheduler(timezone="UTC")
+
+
+# ------------------------------------------------------------------
+# Background Jobs
+# ------------------------------------------------------------------
+def _compute_summary_numbers() -> dict[str, float]:
+    MarketPriceService(db).recalculate_investment_account_balances()
+    LoanService(db).get_all_loans_with_schedule()
+
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT account_type, balance FROM accounts WHERE is_active = 1"
+        ).fetchall()
+
+    cash_total = sum(r["balance"] for r in rows if r["account_type"] in ("checking", "savings"))
+    investments_total = sum(r["balance"] for r in rows if r["account_type"] == "investment")
+    loans_total = sum(abs(r["balance"]) for r in rows if r["account_type"] == "loan")
+    net_worth = cash_total + investments_total - loans_total
+    return {
+        "cash_total": round(cash_total, 2),
+        "investments_total": round(investments_total, 2),
+        "loans_total": round(loans_total, 2),
+        "net_worth": round(net_worth, 2),
+    }
+
+
+def _record_net_worth_snapshot(summary: dict[str, float]) -> None:
+    today = datetime.now(timezone.utc).date().isoformat()
+    with db.session() as conn:
+        conn.execute(
+            """
+            INSERT INTO net_worth_snapshots (snapshot_date, cash_total, investments_total, loans_total, net_worth)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(snapshot_date) DO UPDATE SET
+                cash_total = excluded.cash_total,
+                investments_total = excluded.investments_total,
+                loans_total = excluded.loans_total,
+                net_worth = excluded.net_worth
+            """,
+            (
+                today,
+                summary["cash_total"],
+                summary["investments_total"],
+                summary["loans_total"],
+                summary["net_worth"],
+            ),
+        )
+
+
+def scheduled_bank_sync() -> None:
+    eb = EnableBankingConnector(db)
+    notifier = HomeAssistantNotifier()
+    if eb.get_status()["configured"]:
+        try:
+            eb.sync_all(days_back=90)
+        except Exception as exc:
+            logger.exception("Erreur job synchro Enable Banking: %s", exc)
+
+    expiring = eb.get_expiring_connections(within_days=7)
+    for item in expiring:
+        notifier.send_notification(
+            "HAFinance — Renouvellement bancaire DSP2",
+            f"Le consentement {item['aspsp_name']} expire dans {item['days_left']} jour(s). "
+            "Ouvre HAFinance → Synchro pour le renouveler.",
+        )
+
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+    notifier.publish_sensors(summary)
+
+
+def scheduled_market_sync() -> None:
+    try:
+        MarketPriceService(db).refresh_all_prices()
+        summary = _compute_summary_numbers()
+        _record_net_worth_snapshot(summary)
+        HomeAssistantNotifier().publish_sensors(summary)
+    except Exception as exc:
+        logger.exception("Erreur job cours boursiers: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init_db()
+    if not scheduler.running:
+        scheduler.add_job(
+            scheduled_bank_sync,
+            "interval",
+            hours=max(1, settings.sync_interval_hours),
+            id="bank_sync",
+            replace_existing=True,
+        )
+        scheduler.add_job(
+            scheduled_market_sync,
+            "cron",
+            hour=settings.market_sync_hour,
+            minute=15,
+            id="market_sync",
+            replace_existing=True,
+        )
+        scheduler.start()
+        logger.info("HAFinance v%s démarré (data_dir=%s, haos=%s)", __version__, settings.data_dir, settings.is_haos)
+    try:
+        yield
+    finally:
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+
+
+app = FastAPI(title="HAFinance", version=__version__, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ------------------------------------------------------------------
+# Pydantic Models
+# ------------------------------------------------------------------
+class AccountCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    institution: str = Field(..., min_length=1, max_length=120)
+    account_type: str = Field(..., pattern="^(checking|savings|investment|loan)$")
+    iban: str = ""
+    currency: str = "EUR"
+    balance: float = 0.0
+
+
+class TransactionCategoryPatch(BaseModel):
+    category_id: int
+
+
+class RuleCreate(BaseModel):
+    name: str
+    pattern: str
+    match_field: str = Field("any", pattern="^(any|counterparty|description)$")
+    category_id: int
+    priority: int = 50
+    is_regex: bool = False
+
+
+class EnableBankingConfigPayload(BaseModel):
+    app_id: str | None = None
+    redirect_url: str | None = None
+
+
+class EnableBankingAuthStart(BaseModel):
+    aspsp_name: str
+    aspsp_country: str = "DE"
+    valid_days: int = 90
+    redirect_url: str | None = None
+
+
+class EnableBankingAuthComplete(BaseModel):
+    code_or_url: str
+
+
+class ManualTradeCreate(BaseModel):
+    account_id: int
+    isin: str
+    security_name: str
+    ticker: str | None = None
+    asset_class: str = "ETF"
+    trade_date: str
+    trade_type: str = Field("buy", pattern="^(buy|sell|dividend|fee|transfer_in)$")
+    quantity: float = 0.0
+    unit_price: float = 0.0
+    fees: float = 0.0
+    taxes: float = 0.0
+    total_amount: float = 0.0
+    currency: str = "EUR"
+    notes: str = ""
+
+
+class LoanCreate(BaseModel):
+    name: str
+    institution: str = "ING"
+    initial_principal: float = Field(..., gt=0)
+    annual_interest_rate: float = Field(..., ge=0, le=30)
+    monthly_payment: float = Field(..., gt=0)
+    start_date: str
+    fixed_rate_end_date: str | None = None
+    payment_day: int = Field(1, ge=1, le=28)
+    linked_checking_account_id: int | None = None
+    match_keyword: str = "ING"
+    notes: str = ""
+
+
+class LoanEventCreate(BaseModel):
+    event_date: str
+    event_type: str = Field(..., pattern="^(sondertilgung|rate_change|payment_change)$")
+    amount: float = 0.0
+    new_value: float | None = None
+    notes: str = ""
+
+
+# ------------------------------------------------------------------
+# Root / PWA Entry
+# ------------------------------------------------------------------
+@app.get("/", response_class=FileResponse)
+def serve_index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/manifest.json", response_class=FileResponse)
+def serve_manifest() -> FileResponse:
+    return FileResponse(STATIC_DIR / "manifest.json")
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "version": __version__,
+        "is_haos": settings.is_haos,
+        "data_dir": str(settings.data_dir),
+    }
+
+
+# ------------------------------------------------------------------
+# Dashboard Overview
+# ------------------------------------------------------------------
+@app.get("/api/dashboard")
+def get_dashboard() -> dict[str, Any]:
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+
+    with db.session() as conn:
+        accounts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM accounts WHERE is_active = 1 ORDER BY account_type, institution, name"
+            ).fetchall()
+        ]
+
+        # Monthly cashflow (last 6 months)
+        cashflow_rows = conn.execute(
+            """
+            SELECT
+                substr(booking_date, 1, 7) AS month,
+                ROUND(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 2) AS income,
+                ROUND(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 2) AS expenses
+            FROM transactions
+            GROUP BY substr(booking_date, 1, 7)
+            ORDER BY month DESC
+            LIMIT 6
+            """
+        ).fetchall()
+        monthly_cashflow = [dict(r) for r in reversed(cashflow_rows)]
+
+        # Latest month expenses by category
+        latest_month = monthly_cashflow[-1]["month"] if monthly_cashflow else datetime.now(timezone.utc).strftime("%Y-%m")
+        cat_rows = conn.execute(
+            """
+            SELECT
+                COALESCE(c.name, 'Non catégorisé') AS name,
+                COALESCE(c.color, '#64748b') AS color,
+                ROUND(SUM(ABS(t.amount)), 2) AS total
+            FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE t.amount < 0 AND substr(t.booking_date, 1, 7) = ?
+            GROUP BY COALESCE(c.name, 'Non catégorisé'), COALESCE(c.color, '#64748b')
+            ORDER BY total DESC
+            """,
+            (latest_month,),
+        ).fetchall()
+
+        snapshots = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM net_worth_snapshots ORDER BY snapshot_date ASC LIMIT 90"
+            ).fetchall()
+        ]
+        has_demo = conn.execute("SELECT COUNT(*) FROM accounts WHERE is_demo = 1").fetchone()[0] > 0
+
+    recurring = CategorizerService(db).detect_recurring()
+    expiring = EnableBankingConnector(db).get_expiring_connections(within_days=14)
+
+    return {
+        "summary": summary,
+        "accounts": accounts,
+        "monthly_cashflow": monthly_cashflow,
+        "active_month": latest_month,
+        "category_breakdown": [dict(r) for r in cat_rows],
+        "recurring": recurring,
+        "snapshots": snapshots,
+        "expiring_connections": expiring,
+        "has_demo_data": has_demo,
+        "is_haos": settings.is_haos,
+    }
+
+
+# ------------------------------------------------------------------
+# Accounts, Categories, Rules & Transactions
+# ------------------------------------------------------------------
+@app.get("/api/accounts")
+def list_accounts() -> list[dict[str, Any]]:
+    _compute_summary_numbers()
+    with db.session() as conn:
+        rows = conn.execute("SELECT * FROM accounts ORDER BY account_type, institution, name").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/accounts")
+def create_account(payload: AccountCreate) -> dict[str, Any]:
+    now = utc_now_iso()
+    with db.session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO accounts (name, institution, account_type, iban, currency, balance, balance_updated_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.name.strip(),
+                payload.institution.strip(),
+                payload.account_type,
+                payload.iban.strip(),
+                payload.currency.upper(),
+                payload.balance,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+@app.delete("/api/accounts/{account_id}")
+def delete_account(account_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Compte introuvable")
+    return {"deleted": True}
+
+
+@app.get("/api/transactions")
+def list_transactions(
+    account_id: int | None = None,
+    category_id: int | None = None,
+    month: str | None = None,
+    search: str | None = None,
+    limit: int = Query(150, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    clauses = ["1=1"]
+    params: list[Any] = []
+    if account_id is not None:
+        clauses.append("t.account_id = ?")
+        params.append(account_id)
+    if category_id is not None:
+        clauses.append("t.category_id = ?")
+        params.append(category_id)
+    if month:
+        clauses.append("substr(t.booking_date, 1, 7) = ?")
+        params.append(month)
+    if search:
+        clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ?)")
+        like = f"%{search.lower().strip()}%"
+        params.extend([like, like])
+
+    where_sql = " AND ".join(clauses)
+    with db.session() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM transactions t WHERE {where_sql}", params).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT
+                t.id, t.account_id, a.name AS account_name, a.institution,
+                t.booking_date, t.value_date, t.amount, t.currency,
+                t.counterparty, t.description, t.status,
+                t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
+                COALESCE(c.color, '#64748b') AS category_color
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE {where_sql}
+            ORDER BY t.booking_date DESC, t.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+    return {"total": total, "items": [dict(r) for r in rows]}
+
+
+@app.patch("/api/transactions/{tx_id}")
+def update_transaction_category(tx_id: int, payload: TransactionCategoryPatch) -> dict[str, Any]:
+    with db.session() as conn:
+        cur = conn.execute(
+            "UPDATE transactions SET category_id = ? WHERE id = ?",
+            (payload.category_id, tx_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Transaction introuvable")
+    return {"updated": True}
+
+
+@app.get("/api/categories")
+def list_categories() -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute("SELECT * FROM categories ORDER BY kind, name").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/rules")
+def list_rules() -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute(
+            """
+            SELECT r.*, c.name AS category_name, c.color AS category_color
+            FROM categorization_rules r
+            JOIN categories c ON r.category_id = c.id
+            ORDER BY r.priority ASC, r.id ASC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/rules")
+def create_rule(payload: RuleCreate) -> dict[str, Any]:
+    with db.session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO categorization_rules (name, pattern, match_field, category_id, priority, is_regex, enabled)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                payload.name.strip(),
+                payload.pattern.strip(),
+                payload.match_field,
+                payload.category_id,
+                payload.priority,
+                1 if payload.is_regex else 0,
+            ),
+        )
+        row = conn.execute("SELECT * FROM categorization_rules WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+@app.delete("/api/rules/{rule_id}")
+def delete_rule(rule_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        conn.execute("DELETE FROM categorization_rules WHERE id = ?", (rule_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/rules/apply")
+def apply_rules(only_uncategorized: bool = False) -> dict[str, Any]:
+    updated = CategorizerService(db).recategorize_all(only_uncategorized=only_uncategorized)
+    return {"updated": updated}
+
+
+# ------------------------------------------------------------------
+# Enable Banking Endpoints (DKB + EU DSP2)
+# ------------------------------------------------------------------
+@app.get("/api/enablebanking/status")
+def eb_status() -> dict[str, Any]:
+    return EnableBankingConnector(db).get_status()
+
+
+@app.post("/api/enablebanking/config")
+def eb_save_config(payload: EnableBankingConfigPayload) -> dict[str, Any]:
+    eb = EnableBankingConnector(db)
+    eb.save_config(app_id=payload.app_id, redirect_url=payload.redirect_url)
+    return eb.get_status()
+
+
+@app.post("/api/enablebanking/key")
+async def eb_upload_key(file: UploadFile = File(...)) -> dict[str, Any]:
+    content = await file.read()
+    eb = EnableBankingConnector(db)
+    try:
+        eb.save_private_key(content)
+    except EnableBankingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return eb.get_status()
+
+
+@app.get("/api/enablebanking/aspsps")
+def eb_list_aspsps(country: str = "DE", search: str = "") -> list[dict[str, Any]]:
+    try:
+        return EnableBankingConnector(db).list_aspsps(country=country, search=search)
+    except EnableBankingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/enablebanking/auth/start")
+def eb_start_auth(payload: EnableBankingAuthStart) -> dict[str, Any]:
+    try:
+        return EnableBankingConnector(db).start_auth(
+            aspsp_name=payload.aspsp_name,
+            aspsp_country=payload.aspsp_country,
+            valid_days=payload.valid_days,
+            redirect_url=payload.redirect_url,
+        )
+    except EnableBankingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/enablebanking/callback", response_class=HTMLResponse)
+def eb_callback(code: str | None = None, error: str | None = None, error_description: str | None = None) -> HTMLResponse:
+    if error:
+        return HTMLResponse(
+            f"<h2>Autorisation refusée</h2><p>{error}: {error_description or ''}</p>"
+            "<p>Tu peux fermer cet onglet et revenir dans HAFinance.</p>",
+            status_code=400,
+        )
+    if not code:
+        return HTMLResponse("<h2>Paramètre code manquant</h2>", status_code=400)
+    try:
+        res = EnableBankingConnector(db).complete_session(code)
+        sync_res = EnableBankingConnector(db).sync_all(days_back=90)
+        return HTMLResponse(
+            f"<h2>Connexion réussie : {res['aspsp_name']}</h2>"
+            f"<p>{len(res['accounts'])} compte(s) relié(s). {sync_res['imported']} opération(s) importée(s).</p>"
+            "<p>Tu peux fermer cet onglet et revenir dans HAFinance.</p>"
+        )
+    except EnableBankingError as exc:
+        return HTMLResponse(f"<h2>Erreur Enable Banking</h2><pre>{exc}</pre>", status_code=400)
+
+
+@app.post("/api/enablebanking/auth/complete")
+def eb_complete_auth(payload: EnableBankingAuthComplete) -> dict[str, Any]:
+    eb = EnableBankingConnector(db)
+    try:
+        conn_res = eb.complete_session(payload.code_or_url)
+        sync_res = eb.sync_all(days_back=90)
+        summary = _compute_summary_numbers()
+        HomeAssistantNotifier().publish_sensors(summary)
+        return {"connection": conn_res, "sync": sync_res}
+    except EnableBankingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/enablebanking/connections")
+def eb_list_connections() -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT id, provider, aspsp_name, aspsp_country, session_id, valid_until, status, created_at "
+            "FROM bank_connections ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.delete("/api/enablebanking/connections/{connection_id}")
+def eb_delete_connection(connection_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        conn.execute("UPDATE bank_connections SET status = 'revoked' WHERE id = ?", (connection_id,))
+    return {"revoked": True}
+
+
+@app.post("/api/enablebanking/sync")
+def eb_sync(days_back: int = 90) -> dict[str, Any]:
+    try:
+        res = EnableBankingConnector(db).sync_all(days_back=days_back)
+        summary = _compute_summary_numbers()
+        _record_net_worth_snapshot(summary)
+        HomeAssistantNotifier().publish_sensors(summary)
+        return res
+    except EnableBankingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ------------------------------------------------------------------
+# Investments (ING ETF + SG CTO + Market Prices)
+# ------------------------------------------------------------------
+def _upsert_security_and_trade(account_id: int, trade: dict[str, Any]) -> bool:
+    now = utc_now_iso()
+    isin = trade["isin"].strip().upper()
+    with db.session() as conn:
+        sec = conn.execute("SELECT id FROM securities WHERE isin = ?", (isin,)).fetchone()
+        if sec:
+            sec_id = sec["id"]
+            if trade.get("ticker"):
+                conn.execute("UPDATE securities SET ticker = COALESCE(ticker, ?) WHERE id = ?", (trade["ticker"], sec_id))
+        else:
+            c = conn.execute(
+                """
+                INSERT INTO securities (isin, ticker, name, asset_class, currency)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    isin,
+                    trade.get("ticker"),
+                    trade.get("security_name") or f"Titre {isin}",
+                    trade.get("asset_class") or ("ETF" if "etf" in (trade.get("security_name") or "").lower() else "Stock"),
+                    trade.get("currency") or "EUR",
+                ),
+            )
+            sec_id = int(c.lastrowid)
+
+        h = make_hash(
+            "trade",
+            account_id,
+            isin,
+            trade["trade_date"],
+            trade["trade_type"],
+            f"{float(trade['quantity']):.6f}",
+            f"{float(trade['total_amount']):.2f}",
+        )
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO investment_trades
+                (account_id, security_id, trade_date, trade_type, quantity, unit_price,
+                 fees, taxes, total_amount, currency, source_file, dedup_hash, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account_id,
+                sec_id,
+                trade["trade_date"],
+                trade["trade_type"],
+                float(trade["quantity"]),
+                float(trade["unit_price"]),
+                float(trade.get("fees") or 0.0),
+                float(trade.get("taxes") or 0.0),
+                float(trade["total_amount"]),
+                trade.get("currency") or "EUR",
+                trade.get("source_file") or "",
+                h,
+                trade.get("notes") or "",
+                now,
+            ),
+        )
+        return cur.rowcount > 0
+
+
+@app.get("/api/investments/portfolio")
+def get_portfolio(account_id: int | None = None) -> dict[str, Any]:
+    svc = MarketPriceService(db)
+    holdings = svc.get_portfolio_holdings(account_id=account_id)
+    total_value = round(sum(h["market_value"] for h in holdings), 2)
+    total_cost = round(sum(h["cost_basis"] for h in holdings), 2)
+    total_pnl = round(total_value - total_cost, 2)
+    total_pnl_pct = round((total_pnl / total_cost) * 100, 2) if total_cost > 0 else 0.0
+    total_dividends = round(sum(h["dividends"] for h in holdings), 2)
+    return {
+        "total_value": total_value,
+        "total_cost": total_cost,
+        "total_pnl": total_pnl,
+        "total_pnl_pct": total_pnl_pct,
+        "total_dividends": total_dividends,
+        "holdings": holdings,
+    }
+
+
+@app.get("/api/investments/trades")
+def list_trades(account_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    query = """
+        SELECT t.*, a.name AS account_name, s.isin, s.name AS security_name, s.ticker
+        FROM investment_trades t
+        JOIN accounts a ON t.account_id = a.id
+        JOIN securities s ON t.security_id = s.id
+    """
+    params: list[Any] = []
+    if account_id is not None:
+        query += " WHERE t.account_id = ?"
+        params.append(account_id)
+    query += " ORDER BY t.trade_date DESC, t.id DESC LIMIT ?"
+    params.append(limit)
+    with db.session() as conn:
+        return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+
+@app.post("/api/investments/trades")
+def create_manual_trade(payload: ManualTradeCreate) -> dict[str, Any]:
+    total = payload.total_amount
+    if total == 0.0 and payload.quantity > 0 and payload.unit_price > 0:
+        total = round(payload.quantity * payload.unit_price + payload.fees, 2)
+    inserted = _upsert_security_and_trade(
+        payload.account_id,
+        {**payload.model_dump(), "total_amount": total, "source_file": "manual"},
+    )
+    MarketPriceService(db).recalculate_investment_account_balances()
+    return {"inserted": inserted}
+
+
+@app.delete("/api/investments/trades/{trade_id}")
+def delete_trade(trade_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        conn.execute("DELETE FROM investment_trades WHERE id = ?", (trade_id,))
+    MarketPriceService(db).recalculate_investment_account_balances()
+    return {"deleted": True}
+
+
+@app.post("/api/investments/prices/refresh")
+def refresh_market_prices() -> dict[str, Any]:
+    res = MarketPriceService(db).refresh_all_prices()
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+    HomeAssistantNotifier().publish_sensors(summary)
+    return res
+
+
+# ------------------------------------------------------------------
+# File Imports (ING PDF, SG CTO CSV, Bank / Finanzguru CSV)
+# ------------------------------------------------------------------
+@app.post("/api/imports/ing-pdf")
+async def import_ing_pdfs(
+    account_id: int = Form(...),
+    files: list[UploadFile] = File(...),
+) -> dict[str, Any]:
+    imported = 0
+    skipped = 0
+    parsed_items: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for f in files:
+        raw = await f.read()
+        fname = f.filename or "ing.pdf"
+        # Keep archive copy in /data/imports/
+        safe_name = f"ing_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+        (settings.imports_dir / safe_name).write_bytes(raw)
+        try:
+            trade = parse_ing_pdf_bytes(raw, filename=safe_name)
+            was_inserted = _upsert_security_and_trade(account_id, trade.to_dict())
+            if was_inserted:
+                imported += 1
+            else:
+                skipped += 1
+            parsed_items.append({**trade.to_dict(), "inserted": was_inserted})
+        except Exception as exc:
+            errors.append(f"{fname}: {exc}")
+
+    MarketPriceService(db).recalculate_investment_account_balances()
+    db.log_sync_run(
+        source="ing_pdf",
+        status="success" if not errors else ("partial" if imported > 0 else "error"),
+        items_imported=imported,
+        items_skipped=skipped,
+        message=f"{imported} PDF ING importé(s), {skipped} doublon(s).",
+        details={"errors": errors},
+    )
+    return {"imported": imported, "skipped": skipped, "items": parsed_items, "errors": errors}
+
+
+@app.post("/api/imports/sg-csv")
+async def import_sg_csv(
+    account_id: int = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    raw = await file.read()
+    fname = file.filename or "sg_cto.csv"
+    safe_name = f"sg_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+    (settings.imports_dir / safe_name).write_bytes(raw)
+
+    trades = parse_sg_cto_csv(raw, filename=safe_name)
+    imported = 0
+    skipped = 0
+    for t in trades:
+        if _upsert_security_and_trade(account_id, t):
+            imported += 1
+        else:
+            skipped += 1
+
+    MarketPriceService(db).recalculate_investment_account_balances()
+    db.log_sync_run(
+        source="sg_csv",
+        status="success" if trades else "warning",
+        items_imported=imported,
+        items_skipped=skipped,
+        message=f"{imported} ligne(s) SG CTO importée(s), {skipped} doublon(s).",
+    )
+    return {"imported": imported, "skipped": skipped, "parsed_count": len(trades), "items": trades[:25]}
+
+
+@app.post("/api/imports/bank-csv")
+async def import_bank_csv(
+    account_id: int = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    raw = await file.read()
+    fname = file.filename or "bank.csv"
+    safe_name = f"csv_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+    (settings.imports_dir / safe_name).write_bytes(raw)
+
+    txs = parse_bank_csv(raw)
+    categorizer = CategorizerService(db)
+    imported = 0
+    skipped = 0
+    now = utc_now_iso()
+
+    with db.session() as conn:
+        for tx in txs:
+            h = make_hash(
+                "csv",
+                account_id,
+                tx["booking_date"],
+                f"{tx['amount']:.2f}",
+                tx["counterparty"],
+                tx["description"],
+            )
+            cat_id = categorizer.match_category_id(tx["counterparty"], tx["description"], tx["amount"])
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO transactions
+                    (account_id, dedup_hash, booking_date, value_date, amount, currency,
+                     counterparty, description, category_id, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?)
+                """,
+                (
+                    account_id,
+                    h,
+                    tx["booking_date"],
+                    tx["value_date"],
+                    tx["amount"],
+                    tx["currency"],
+                    tx["counterparty"],
+                    tx["description"],
+                    cat_id,
+                    now,
+                ),
+            )
+            if cur.rowcount > 0:
+                imported += 1
+            else:
+                skipped += 1
+
+    db.log_sync_run(
+        source="bank_csv",
+        status="success" if txs else "warning",
+        items_imported=imported,
+        items_skipped=skipped,
+        message=f"{imported} opération(s) CSV importée(s), {skipped} doublon(s).",
+    )
+    return {"imported": imported, "skipped": skipped, "parsed_count": len(txs)}
+
+
+# ------------------------------------------------------------------
+# Loans (ING Baufinanzierung)
+# ------------------------------------------------------------------
+@app.get("/api/loans")
+def list_loans() -> list[dict[str, Any]]:
+    return LoanService(db).get_all_loans_with_schedule()
+
+
+@app.post("/api/loans")
+def create_loan(payload: LoanCreate) -> dict[str, Any]:
+    now = utc_now_iso()
+    with db.session() as conn:
+        acc_cur = conn.execute(
+            """
+            INSERT INTO accounts (name, institution, account_type, currency, balance, balance_updated_at, created_at)
+            VALUES (?, ?, 'loan', 'EUR', ?, ?, ?)
+            """,
+            (payload.name.strip(), payload.institution.strip(), -abs(payload.initial_principal), now, now),
+        )
+        account_id = int(acc_cur.lastrowid)
+        cur = conn.execute(
+            """
+            INSERT INTO loans
+                (account_id, name, institution, initial_principal, annual_interest_rate,
+                 monthly_payment, start_date, fixed_rate_end_date, payment_day,
+                 linked_checking_account_id, match_keyword, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account_id,
+                payload.name.strip(),
+                payload.institution.strip(),
+                payload.initial_principal,
+                payload.annual_interest_rate,
+                payload.monthly_payment,
+                payload.start_date,
+                payload.fixed_rate_end_date,
+                payload.payment_day,
+                payload.linked_checking_account_id,
+                payload.match_keyword,
+                payload.notes,
+            ),
+        )
+        loan_id = int(cur.lastrowid)
+
+    all_loans = LoanService(db).get_all_loans_with_schedule()
+    return next(l for l in all_loans if l["id"] == loan_id)
+
+
+@app.delete("/api/loans/{loan_id}")
+def delete_loan(loan_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        row = conn.execute("SELECT account_id FROM loans WHERE id = ?", (loan_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Crédit introuvable")
+        if row["account_id"]:
+            conn.execute("DELETE FROM accounts WHERE id = ?", (row["account_id"],))
+        else:
+            conn.execute("DELETE FROM loans WHERE id = ?", (loan_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/loans/{loan_id}/events")
+def add_loan_event(loan_id: int, payload: LoanEventCreate) -> dict[str, Any]:
+    with db.session() as conn:
+        conn.execute(
+            """
+            INSERT INTO loan_events (loan_id, event_date, event_type, amount, new_value, notes)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (loan_id, payload.event_date, payload.event_type, payload.amount, payload.new_value, payload.notes),
+        )
+    all_loans = LoanService(db).get_all_loans_with_schedule()
+    return next((l for l in all_loans if l["id"] == loan_id), {"updated": True})
+
+
+@app.delete("/api/loans/events/{event_id}")
+def delete_loan_event(event_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        conn.execute("DELETE FROM loan_events WHERE id = ?", (event_id,))
+    LoanService(db).get_all_loans_with_schedule()
+    return {"deleted": True}
+
+
+# ------------------------------------------------------------------
+# Sync Logs & Demo Data Controls
+# ------------------------------------------------------------------
+@app.get("/api/sync-runs")
+def list_sync_runs(limit: int = 30) -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/demo/seed")
+def api_seed_demo() -> dict[str, Any]:
+    return seed_demo_data(db)
+
+
+@app.post("/api/demo/clear")
+def api_clear_demo() -> dict[str, Any]:
+    return clear_demo_data(db)

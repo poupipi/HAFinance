@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>HAFinance — Patrimoine Souverain</title>
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="stylesheet" href="static/css/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">HF</div>
+        <div>
+          <div class="brand-title">HAFinance</div>
+          <div class="brand-sub">Patrimoine souverain</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="desktop-nav">
+        <button class="nav-item active" data-tab="dashboard">📊 Vue globale</button>
+        <button class="nav-item" data-tab="transactions">💳 Transactions</button>
+        <button class="nav-item" data-tab="investments">📈 Investissements</button>
+        <button class="nav-item" data-tab="loans">🏠 Crédit immo</button>
+        <button class="nav-item" data-tab="sync">🔄 Synchro & Imports</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-secondary btn-sm full-width" id="btn-quick-sync">↻ Synchroniser DKB</button>
+        <button class="btn btn-ghost btn-sm full-width" id="btn-theme-toggle">☀︎ / ☾ Thème</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Vue globale</h1>
+          <p id="page-subtitle" class="muted">DKB • ING ETF & Crédit • Société Générale CTO</p>
+        </div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+
+      <div id="alert-banner" class="alert-banner hidden"></div>
+      <div id="toast-container" class="toast-container"></div>
+
+      <section id="view-root" class="view-root">
+        <div class="loading-state">Chargement de HAFinance...</div>
+      </section>
+    </main>
+  </div>
+
+  <nav class="mobile-nav" id="mobile-nav">
+    <button class="mobile-nav-item active" data-tab="dashboard">📊<span>Global</span></button>
+    <button class="mobile-nav-item" data-tab="transactions">💳<span>Dépenses</span></button>
+    <button class="mobile-nav-item" data-tab="investments">📈<span>Bourse</span></button>
+    <button class="mobile-nav-item" data-tab="loans">🏠<span>Crédit</span></button>
+    <button class="mobile-nav-item" data-tab="sync">🔄<span>Synchro</span></button>
+  </nav>
+
+  <script type="module" src="static/js/app.js"></script>
+</body>
+</html>

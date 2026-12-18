@@ -1,0 +1,9 @@
+{
+  "name": "HAFinance — Patrimoine Souverain",
+  "short_name": "HAFinance",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "description": "Gestionnaire financier et patrimonial souverain auto-hébergé (DKB, ING, Société Générale)"
+}

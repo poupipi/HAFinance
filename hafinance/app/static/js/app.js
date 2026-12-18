@@ -1,0 +1,1056 @@
+import { api } from "./api.js";
+import { fmtEur, renderAmortizationChart, renderCashflowChart, renderDonutChart } from "./charts.js";
+
+const state = {
+  tab: "dashboard",
+  categories: [],
+  accounts: [],
+  txFilters: { account_id: "", category_id: "", search: "" },
+};
+
+const TAB_META = {
+  dashboard: ["Vue globale", "Patrimoine net unifié : DKB • ING ETF & Crédit • Société Générale CTO"],
+  transactions: ["Transactions & Budget", "Comptes courants DKB, filtres et catégorisation"],
+  investments: ["Investissements", "ING Direkt-Depot (ETF) & Société Générale Compte-Titres"],
+  loans: ["Crédit Immobilier", "Suivi d'amortissement ING Baufinanzierung & Sondertilgungen"],
+  sync: ["Synchro, Imports & Règles", "Enable Banking (DKB), PDF ING, CSV SG / Finanzguru et règles"],
+};
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function toast(msg, type = "info") {
+  const box = document.getElementById("toast-container");
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 4800);
+}
+
+function setBanner(html) {
+  const b = document.getElementById("alert-banner");
+  if (!html) {
+    b.classList.add("hidden");
+    b.innerHTML = "";
+  } else {
+    b.classList.remove("hidden");
+    b.innerHTML = html;
+  }
+}
+
+function accountTypeLabel(t) {
+  return { checking: "Courant", savings: "Épargne", investment: "Bourse", loan: "Crédit" }[t] || t;
+}
+
+// ------------------------------------------------------------------
+// TAB 1: DASHBOARD
+// ------------------------------------------------------------------
+async function renderDashboard() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  const data = await api.dashboard();
+  state.accounts = data.accounts;
+
+  actions.innerHTML = data.has_demo_data
+    ? `<button class="btn btn-danger btn-sm" id="btn-clear-demo">🗑 Effacer données démo</button>`
+    : (!data.accounts.length
+      ? `<button class="btn btn-secondary btn-sm" id="btn-seed-demo">✨ Charger données démo</button>`
+      : `<button class="btn btn-secondary btn-sm" id="btn-refresh-dash">↻ Actualiser</button>`);
+
+  if (data.expiring_connections.length) {
+    const items = data.expiring_connections
+      .map((c) => `<strong>${esc(c.aspsp_name)}</strong> (${c.days_left} j restants)`)
+      .join(", ");
+    setBanner(`<span>⚠️ Consentement DSP2 bientôt expiré : ${items}</span>
+      <button class="btn btn-sm" id="btn-go-sync-banner">Renouveler</button>`);
+    document.getElementById("btn-go-sync-banner")?.addEventListener("click", () => switchTab("sync"));
+  } else if (data.has_demo_data) {
+    setBanner(`<span>🧪 <strong>Mode démonstration actif</strong> (DKB ×2, ING ETF, ING Baufinanzierung, SG CTO fictifs). Efface-le en 1 clic quand tu connectes tes vrais comptes.</span>`);
+  } else {
+    setBanner("");
+  }
+
+  const s = data.summary;
+  const accountsHtml = data.accounts.length
+    ? data.accounts
+        .map(
+          (a) => `
+      <div class="account-row">
+        <div>
+          <div class="account-name">${esc(a.name)}</div>
+          <div class="account-meta">
+            <span class="badge badge-${esc(a.account_type)}">${accountTypeLabel(a.account_type)}</span>
+            ${esc(a.institution)} ${a.iban ? `• ${esc(a.iban.slice(-6))}` : ""}
+          </div>
+        </div>
+        <div class="num ${a.balance < 0 ? "negative" : ""}" style="font-weight:700;font-size:1rem;">
+          ${fmtEur(a.balance)}
+        </div>
+      </div>`
+        )
+        .join("")
+    : `<div class="muted" style="padding:18px 0;">
+        Aucun compte configuré. Clique sur <strong>Charger données démo</strong> pour prévisualiser,
+        ou va dans <strong>Synchro & Imports</strong> pour brancher Enable Banking (DKB).
+      </div>`;
+
+  const recurringHtml = data.recurring.length
+    ? data.recurring
+        .slice(0, 7)
+        .map(
+          (r) => `
+      <div class="account-row">
+        <div>
+          <div class="account-name">${esc(r.counterparty)}</div>
+          <div class="account-meta">
+            <span class="dot" style="background:${esc(r.category_color)}"></span>
+            ${esc(r.category_name)} • ${r.occurrences} mois
+          </div>
+        </div>
+        <div class="num negative" style="font-weight:600;">-${fmtEur(r.monthly_amount)}/mois</div>
+      </div>`
+        )
+        .join("")
+    : `<div class="muted" style="padding:16px 0;">Les abonnements récurrents apparaîtront après 2 mois d'historique.</div>`;
+
+  root.innerHTML = `
+    <div class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">Patrimoine Net</div>
+        <div class="kpi-value ${s.net_worth >= 0 ? "positive" : "negative"}">${fmtEur(s.net_worth)}</div>
+        <div class="kpi-sub">Actifs (${fmtEur(s.cash_total + s.investments_total)}) − Dettes</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Liquidités (DKB / Cash)</div>
+        <div class="kpi-value">${fmtEur(s.cash_total)}</div>
+        <div class="kpi-sub">${data.accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings").length} compte(s)</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Investissements (ING + SG)</div>
+        <div class="kpi-value positive">${fmtEur(s.investments_total)}</div>
+        <div class="kpi-sub">Valorisation aux derniers cours</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Crédit Immobilier (ING)</div>
+        <div class="kpi-value negative">-${fmtEur(s.loans_total)}</div>
+        <div class="kpi-sub">Capital restant dû calculé</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-header"><h2>Trésorerie mensuelle (6 mois)</h2></div>
+        <div class="chart-box">${renderCashflowChart(data.monthly_cashflow)}</div>
+      </div>
+      <div class="card">
+        <div class="section-header"><h2>Dépenses par catégorie (${esc(data.active_month)})</h2></div>
+        <div class="chart-box">${renderDonutChart(data.category_breakdown, "Dépenses")}</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-header">
+          <h2>Mes comptes</h2>
+          <button class="btn btn-secondary btn-sm" id="btn-dash-add-acc">+ Compte</button>
+        </div>
+        ${accountsHtml}
+      </div>
+      <div class="card">
+        <div class="section-header"><h2>Abonnements & charges récurrentes</h2></div>
+        ${recurringHtml}
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-seed-demo")?.addEventListener("click", async () => {
+    await api.seedDemo();
+    toast("Données de démonstration chargées !", "success");
+    renderCurrentTab();
+  });
+  document.getElementById("btn-clear-demo")?.addEventListener("click", async () => {
+    await api.clearDemo();
+    toast("Données de démonstration effacées.", "success");
+    renderCurrentTab();
+  });
+  document.getElementById("btn-refresh-dash")?.addEventListener("click", () => renderCurrentTab());
+  document.getElementById("btn-dash-add-acc")?.addEventListener("click", () => switchTab("sync"));
+}
+
+// ------------------------------------------------------------------
+// TAB 2: TRANSACTIONS
+// ------------------------------------------------------------------
+async function renderTransactions() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-tx-import">📥 Importer CSV</button>`;
+  document.getElementById("btn-tx-import")?.addEventListener("click", () => switchTab("sync"));
+
+  const [accounts, categories, txResp] = await Promise.all([
+    api.accounts(),
+    api.categories(),
+    api.transactions(state.txFilters),
+  ]);
+  state.accounts = accounts;
+  state.categories = categories;
+
+  const accOpts = accounts
+    .filter((a) => a.account_type === "checking" || a.account_type === "savings")
+    .map((a) => `<option value="${a.id}" ${String(a.id) === String(state.txFilters.account_id) ? "selected" : ""}>${esc(a.name)}</option>`)
+    .join("");
+
+  const catOpts = categories
+    .map((c) => `<option value="${c.id}" ${String(c.id) === String(state.txFilters.category_id) ? "selected" : ""}>${esc(c.name)}</option>`)
+    .join("");
+
+  const rowsHtml = txResp.items.length
+    ? txResp.items
+        .map((t) => {
+          const selectOpts = categories
+            .map((c) => `<option value="${c.id}" ${c.id === t.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+            .join("");
+          return `
+        <tr>
+          <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+          <td><span class="badge">${esc(t.account_name)}</span></td>
+          <td>
+            <div style="font-weight:600;">${esc(t.counterparty || "—")}</div>
+            <div class="muted" style="font-size:0.78rem;max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description)}</div>
+          </td>
+          <td>
+            <select class="tx-cat-select" data-tx-id="${t.id}" style="min-width:155px;padding:5px 8px;">
+              ${selectOpts}
+            </select>
+          </td>
+          <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:700;">
+            ${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}
+          </td>
+        </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">Aucune transaction trouvée.</td></tr>`;
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="filters-bar">
+        <input type="text" id="tx-search" placeholder="Rechercher un tiers ou un libellé..." value="${esc(state.txFilters.search)}" />
+        <select id="tx-acc-filter"><option value="">Tous les comptes</option>${accOpts}</select>
+        <select id="tx-cat-filter"><option value="">Toutes les catégories</option>${catOpts}</select>
+        <button class="btn btn-sm" id="btn-tx-filter">Filtrer</button>
+      </div>
+      <div class="muted" style="font-size:0.82rem;margin-bottom:10px;">${txResp.total} opération(s) trouvée(s)</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th></tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const applyFilter = () => {
+    state.txFilters.search = document.getElementById("tx-search").value;
+    state.txFilters.account_id = document.getElementById("tx-acc-filter").value;
+    state.txFilters.category_id = document.getElementById("tx-cat-filter").value;
+    renderTransactions();
+  };
+  document.getElementById("btn-tx-filter")?.addEventListener("click", applyFilter);
+  document.getElementById("tx-acc-filter")?.addEventListener("change", applyFilter);
+  document.getElementById("tx-cat-filter")?.addEventListener("change", applyFilter);
+  document.getElementById("tx-search")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") applyFilter();
+  });
+
+  document.querySelectorAll(".tx-cat-select").forEach((sel) => {
+    sel.addEventListener("change", async (e) => {
+      const txId = e.target.dataset.txId;
+      await api.updateTxCategory(txId, e.target.value);
+      toast("Catégorie mise à jour.", "success");
+    });
+  });
+}
+
+// ------------------------------------------------------------------
+// TAB 3: INVESTMENTS (ING ETF + SG CTO)
+// ------------------------------------------------------------------
+async function renderInvestments() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = `<button class="btn btn-sm" id="btn-refresh-prices">📈 Actualiser les cours (ISIN)</button>`;
+
+  const [portfolio, trades, accounts] = await Promise.all([api.portfolio(), api.trades(), api.accounts()]);
+  const invAccounts = accounts.filter((a) => a.account_type === "investment");
+
+  const colors = ["#3b82f6", "#10b981", "#8b5cf6", "#f59e0b", "#ec4899", "#06b6d4", "#14b8a6"];
+  const donutItems = portfolio.holdings.map((h, i) => ({
+    name: h.name.slice(0, 28),
+    total: h.market_value,
+    color: colors[i % colors.length],
+  }));
+
+  const holdingsRows = portfolio.holdings.length
+    ? portfolio.holdings
+        .map(
+          (h) => `
+      <tr>
+        <td>
+          <div style="font-weight:600;">${esc(h.name)}</div>
+          <div class="muted" style="font-size:0.76rem;">${esc(h.isin)} ${h.ticker ? `• ${esc(h.ticker)}` : ""} • ${esc(h.account_name)}</div>
+        </td>
+        <td class="num">${Number(h.quantity).toFixed(4).replace(/\.?0+$/, "")}</td>
+        <td class="num">${fmtEur(h.avg_cost)}</td>
+        <td class="num">${fmtEur(h.current_price)}</td>
+        <td class="num" style="font-weight:700;">${fmtEur(h.market_value)}</td>
+        <td class="num ${h.unrealized_pnl >= 0 ? "positive" : "negative"}" style="font-weight:600;">
+          ${h.unrealized_pnl >= 0 ? "+" : ""}${fmtEur(h.unrealized_pnl)} (${h.unrealized_pnl_pct >= 0 ? "+" : ""}${h.unrealized_pnl_pct}%)
+        </td>
+      </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">Aucune position. Importe tes PDF ING ou CSV SG dans Synchro & Imports, ou saisis un ordre ci-dessous.</td></tr>`;
+
+  const invAccOpts = invAccounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+
+  root.innerHTML = `
+    <div class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">Valeur du portefeuille</div>
+        <div class="kpi-value">${fmtEur(portfolio.total_value)}</div>
+        <div class="kpi-sub">${portfolio.holdings.length} ligne(s) active(s)</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Montant investi (PRU)</div>
+        <div class="kpi-value">${fmtEur(portfolio.total_cost)}</div>
+        <div class="kpi-sub">ING ETF + Société Générale CTO</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Plus-value latente</div>
+        <div class="kpi-value ${portfolio.total_pnl >= 0 ? "positive" : "negative"}">
+          ${portfolio.total_pnl >= 0 ? "+" : ""}${fmtEur(portfolio.total_pnl)}
+        </div>
+        <div class="kpi-sub">${portfolio.total_pnl_pct >= 0 ? "+" : ""}${portfolio.total_pnl_pct} %</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Dividendes nets reçus</div>
+        <div class="kpi-value positive">${fmtEur(portfolio.total_dividends)}</div>
+        <div class="kpi-sub">Cumul enregistré</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-header"><h2>Répartition du portefeuille</h2></div>
+        ${renderDonutChart(donutItems, "Bourse")}
+      </div>
+      <div class="card">
+        <div class="section-header"><h2>Ajouter une opération manuelle (ING / SG)</h2></div>
+        ${
+          invAccounts.length
+            ? `<form id="form-manual-trade">
+          <div class="form-grid">
+            <div class="field"><label>Compte</label><select name="account_id" required>${invAccOpts}</select></div>
+            <div class="field"><label>Date</label><input type="date" name="trade_date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
+            <div class="field"><label>Type</label>
+              <select name="trade_type">
+                <option value="buy">Achat / Sparplan</option>
+                <option value="sell">Vente</option>
+                <option value="dividend">Dividende</option>
+                <option value="transfer_in">Position initiale</option>
+              </select>
+            </div>
+            <div class="field"><label>ISIN</label><input name="isin" placeholder="IE00BK5BQT80" required /></div>
+            <div class="field"><label>Nom du titre</label><input name="security_name" placeholder="Vanguard FTSE All-World" required /></div>
+            <div class="field"><label>Quantité</label><input type="number" step="0.0001" name="quantity" placeholder="10" required /></div>
+            <div class="field"><label>Prix unitaire (€)</label><input type="number" step="0.0001" name="unit_price" placeholder="125.50" required /></div>
+            <div class="field"><label>Frais (€)</label><input type="number" step="0.01" name="fees" value="0" /></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Enregistrer l'opération</button>
+        </form>`
+            : `<div class="muted">Crée d'abord un compte de type <strong>Bourse</strong> (ING Direkt-Depot ou SG CTO) dans l'onglet <strong>Synchro & Imports</strong>.</div>`
+        }
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="section-header"><h2>Positions actuelles</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Titre / Compte</th><th class="num">Qté</th><th class="num">PRU</th><th class="num">Cours</th><th class="num">Valeur</th><th class="num">+/- Value</th></tr>
+          </thead>
+          <tbody>${holdingsRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-header"><h2>Dernières opérations (${trades.length})</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date</th><th>Compte</th><th>Type</th><th>Titre</th><th class="num">Qté</th><th class="num">Total</th><th></th></tr></thead>
+          <tbody>
+            ${trades
+              .slice(0, 25)
+              .map(
+                (tr) => `
+              <tr>
+                <td>${esc(tr.trade_date)}</td>
+                <td>${esc(tr.account_name)}</td>
+                <td><span class="badge">${esc(tr.trade_type)}</span></td>
+                <td>${esc(tr.security_name)} <span class="muted">(${esc(tr.isin)})</span></td>
+                <td class="num">${tr.quantity}</td>
+                <td class="num">${fmtEur(tr.total_amount)}</td>
+                <td class="num"><button class="btn btn-danger btn-sm btn-del-trade" data-id="${tr.id}">×</button></td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-refresh-prices")?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      const res = await api.refreshPrices();
+      toast(res.message, res.status === "error" ? "error" : "success");
+      renderInvestments();
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      e.target.disabled = false;
+    }
+  });
+
+  document.getElementById("form-manual-trade")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = {
+      account_id: Number(fd.get("account_id")),
+      trade_date: fd.get("trade_date"),
+      trade_type: fd.get("trade_type"),
+      isin: String(fd.get("isin")).trim().toUpperCase(),
+      security_name: String(fd.get("security_name")).trim(),
+      quantity: Number(fd.get("quantity")),
+      unit_price: Number(fd.get("unit_price")),
+      fees: Number(fd.get("fees") || 0),
+    };
+    await api.createTrade(payload);
+    toast("Opération boursière ajoutée !", "success");
+    renderInvestments();
+  });
+
+  document.querySelectorAll(".btn-del-trade").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api.deleteTrade(btn.dataset.id);
+      toast("Opération supprimée.", "success");
+      renderInvestments();
+    });
+  });
+}
+
+// ------------------------------------------------------------------
+// TAB 4: LOANS (ING BAUFINANZIERUNG)
+// ------------------------------------------------------------------
+async function renderLoans() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = "";
+
+  const loans = await api.loans();
+
+  const loansCards = loans
+    .map((loan) => {
+      const c = loan.computed;
+      const eventsHtml = loan.events.length
+        ? loan.events
+            .map(
+              (ev) => `
+          <div class="account-row">
+            <div>
+              <strong>${esc(ev.event_date)}</strong> — <span class="badge">${esc(ev.event_type)}</span>
+              <span class="muted">${esc(ev.notes)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <strong>${ev.event_type === "sondertilgung" ? fmtEur(ev.amount) : ev.new_value}</strong>
+              <button class="btn btn-danger btn-sm btn-del-loan-ev" data-id="${ev.id}">×</button>
+            </div>
+          </div>`
+            )
+            .join("")
+        : `<div class="muted" style="font-size:0.84rem;">Aucune Sondertilgung / modification enregistrée.</div>`;
+
+      return `
+      <div class="card" style="margin-bottom:20px;">
+        <div class="section-header">
+          <div>
+            <h2>${esc(loan.name)} <span class="muted">(${esc(loan.institution)})</span></h2>
+            <div class="muted" style="font-size:0.82rem;">
+              Taux ${c.current_rate}% • Mensualité ${fmtEur(c.monthly_payment)} • Début ${esc(loan.start_date)}
+              ${loan.fixed_rate_end_date ? ` • Fin taux fixe : ${esc(loan.fixed_rate_end_date)}` : ""}
+            </div>
+          </div>
+          <button class="btn btn-danger btn-sm btn-del-loan" data-id="${loan.id}">Supprimer</button>
+        </div>
+
+        <div class="kpi-grid" style="margin-top:12px;">
+          <div class="step-box"><div class="kpi-label">Capital restant dû</div><div style="font-size:1.35rem;font-weight:700;" class="negative">${fmtEur(c.current_balance)}</div></div>
+          <div class="step-box"><div class="kpi-label">Capital remboursé (${c.progress_pct}%)</div><div style="font-size:1.35rem;font-weight:700;" class="positive">${fmtEur(c.principal_paid_to_date)}</div></div>
+          <div class="step-box"><div class="kpi-label">Intérêts payés / restants</div><div style="font-size:1.05rem;font-weight:700;">${fmtEur(c.interest_paid_to_date)} <span class="muted">/ ${fmtEur(c.remaining_interest)}</span></div></div>
+          <div class="step-box"><div class="kpi-label">Fin estimée</div><div style="font-size:1.25rem;font-weight:700;">${esc(c.payoff_date)}</div><div class="muted" style="font-size:0.76rem;">${Math.floor(c.remaining_months / 12)} ans ${c.remaining_months % 12} mois</div></div>
+        </div>
+
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.progress_pct)}%"></div></div>
+
+        <div style="margin:18px 0;">
+          <h3 style="margin:0 0 8px;font-size:0.95rem;">Courbe d'amortissement du capital restant dû</h3>
+          ${renderAmortizationChart(c.yearly_summary)}
+        </div>
+
+        <div class="grid-2" style="margin-bottom:0;">
+          <div>
+            <h3 style="margin:0 0 8px;font-size:0.95rem;">Sondertilgungen & événements</h3>
+            ${eventsHtml}
+          </div>
+          <form class="form-loan-event step-box" data-loan-id="${loan.id}" style="margin-bottom:0;">
+            <div class="step-title">+ Ajouter une Sondertilgung / modification</div>
+            <div class="form-grid">
+              <div class="field"><label>Date</label><input type="date" name="event_date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
+              <div class="field"><label>Type</label>
+                <select name="event_type">
+                  <option value="sondertilgung">Sondertilgung (€)</option>
+                  <option value="payment_change">Nouvelle mensualité (€)</option>
+                  <option value="rate_change">Nouveau taux (%)</option>
+                </select>
+              </div>
+              <div class="field"><label>Montant / Valeur</label><input type="number" step="0.01" name="value" placeholder="5000" required /></div>
+              <div class="field"><label>Note</label><input name="notes" placeholder="Sondertilgung annuelle" /></div>
+            </div>
+            <button class="btn btn-sm" type="submit">Enregistrer</button>
+          </form>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  root.innerHTML = `
+    ${loansCards}
+    <div class="card">
+      <div class="section-header"><h2>Ajouter un crédit immobilier (ex. ING Baufinanzierung)</h2></div>
+      <form id="form-new-loan">
+        <div class="form-grid">
+          <div class="field"><label>Nom du prêt</label><input name="name" value="ING Baufinanzierung" required /></div>
+          <div class="field"><label>Banque</label><input name="institution" value="ING" required /></div>
+          <div class="field"><label>Capital initial (€)</label><input type="number" step="0.01" name="initial_principal" placeholder="300000" required /></div>
+          <div class="field"><label>Taux annuel Sollzins (%)</label><input type="number" step="0.001" name="annual_interest_rate" placeholder="3.45" required /></div>
+          <div class="field"><label>Mensualité Rate (€)</label><input type="number" step="0.01" name="monthly_payment" placeholder="1350" required /></div>
+          <div class="field"><label>Date de début</label><input type="date" name="start_date" required /></div>
+          <div class="field"><label>Fin taux fixe (Sollzinsbindung)</label><input type="date" name="fixed_rate_end_date" /></div>
+        </div>
+        <button class="btn" type="submit">+ Créer le suivi de crédit</button>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("form-new-loan")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.createLoan({
+      name: fd.get("name"),
+      institution: fd.get("institution"),
+      initial_principal: Number(fd.get("initial_principal")),
+      annual_interest_rate: Number(fd.get("annual_interest_rate")),
+      monthly_payment: Number(fd.get("monthly_payment")),
+      start_date: fd.get("start_date"),
+      fixed_rate_end_date: fd.get("fixed_rate_end_date") || null,
+    });
+    toast("Crédit immobilier créé et calculé !", "success");
+    renderLoans();
+  });
+
+  document.querySelectorAll(".form-loan-event").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const etype = fd.get("event_type");
+      const val = Number(fd.get("value"));
+      await api.addLoanEvent(form.dataset.loanId, {
+        event_date: fd.get("event_date"),
+        event_type: etype,
+        amount: etype === "sondertilgung" ? val : 0,
+        new_value: etype !== "sondertilgung" ? val : null,
+        notes: fd.get("notes") || "",
+      });
+      toast("Événement ajouté à l'échéancier !", "success");
+      renderLoans();
+    });
+  });
+
+  document.querySelectorAll(".btn-del-loan").forEach((b) =>
+    b.addEventListener("click", async () => {
+      await api.deleteLoan(b.dataset.id);
+      toast("Crédit supprimé.", "success");
+      renderLoans();
+    })
+  );
+  document.querySelectorAll(".btn-del-loan-ev").forEach((b) =>
+    b.addEventListener("click", async () => {
+      await api.deleteLoanEvent(b.dataset.id);
+      toast("Événement supprimé.", "success");
+      renderLoans();
+    })
+  );
+}
+
+// ------------------------------------------------------------------
+// TAB 5: SYNC, IMPORTS & RULES
+// ------------------------------------------------------------------
+async function renderSync() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = "";
+
+  const [ebStatus, ebConns, accounts, categories, rules, syncRuns] = await Promise.all([
+    api.ebStatus(),
+    api.ebConnections(),
+    api.accounts(),
+    api.categories(),
+    api.rules(),
+    api.syncRuns(),
+  ]);
+
+  const checkAccOpts = accounts
+    .filter((a) => a.account_type === "checking" || a.account_type === "savings")
+    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
+    .join("");
+  const invAccOpts = accounts
+    .filter((a) => a.account_type === "investment")
+    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
+    .join("");
+  const catOpts = categories.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+
+  const connsHtml = ebConns.length
+    ? ebConns
+        .map(
+          (c) => `
+      <div class="account-row">
+        <div>
+          <strong>${esc(c.aspsp_name)}</strong> (${esc(c.aspsp_country)})
+          <span class="badge">${esc(c.status)}</span>
+          <div class="muted" style="font-size:0.78rem;">Valide jusqu'au : ${esc((c.valid_until || "—").slice(0, 10))}</div>
+        </div>
+      </div>`
+        )
+        .join("")
+    : `<div class="muted" style="font-size:0.85rem;">Aucune banque Enable Banking connectée pour l'instant.</div>`;
+
+  root.innerHTML = `
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h2>1. Synchronisation automatique DKB — Enable Banking (API DSP2 gratuite)</h2>
+        <span class="badge ${ebStatus.configured ? "badge-investment" : "badge-loan"}">
+          ${ebStatus.configured ? "✓ Clé & App ID configurés" : "Non configuré"}
+        </span>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:0;">
+        <div class="step-box">
+          <div class="step-title">Étape A — Identifiants de ton app Enable Banking</div>
+          <form id="form-eb-config">
+            <div class="field" style="margin-bottom:8px;">
+              <label>Application ID (UUID dans le Control Panel Enable Banking)</label>
+              <input name="app_id" value="${esc(ebStatus.app_id)}" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>Redirect URL (doit correspondre à celle déclarée dans Enable Banking, en https://)</label>
+              <input name="redirect_url" value="${esc(ebStatus.redirect_url)}" />
+            </div>
+            <button class="btn btn-sm" type="submit">Enregistrer App ID & URL</button>
+          </form>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0;" />
+
+          <form id="form-eb-key">
+            <div class="field" style="margin-bottom:8px;">
+              <label>Clé privée RSA (.pem) — stockée uniquement localement (${ebStatus.has_private_key ? "✓ présente" : "absente"})</label>
+              <input type="file" name="file" accept=".pem,.key" required />
+            </div>
+            <button class="btn btn-secondary btn-sm" type="submit">Importer la clé .pem</button>
+          </form>
+        </div>
+
+        <div class="step-box">
+          <div class="step-title">Étape B — Connecter tes 2 comptes DKB (zéro port ouvert requis)</div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="field"><label>Pays</label><input id="eb-country" value="DE" /></div>
+            <div class="field"><label>Rechercher banque</label><input id="eb-search" value="DKB" /></div>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" id="btn-eb-find">🔎 Chercher banque</button>
+            <button class="btn btn-sm" id="btn-eb-sync-now">↻ Synchroniser maintenant</button>
+          </div>
+          <div id="eb-aspsp-results" style="margin-bottom:10px;"></div>
+          <div id="eb-auth-link-box" class="hidden" style="margin-bottom:10px;"></div>
+
+          <form id="form-eb-complete">
+            <div class="field" style="margin-bottom:8px;">
+              <label>Après validation dans la DKB-App, colle ici l'URL de retour (contenant <code>?code=...</code>) ou juste le code</label>
+              <input name="code_or_url" placeholder="https://localhost:8099/api/enablebanking/callback?code=..." required />
+            </div>
+            <button class="btn btn-success btn-sm" type="submit">✓ Finaliser la connexion & synchroniser</button>
+          </form>
+        </div>
+      </div>
+
+      <div style="margin-top:12px;">
+        <h3 style="font-size:0.9rem;margin:0 0 6px;">Connexions actives</h3>
+        ${connsHtml}
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="card">
+        <div class="section-header"><h3>2. Import PDF ING (ETF)</h3></div>
+        <p class="muted" style="font-size:0.82rem;margin-top:0;">
+          Importe tes relevés PDF ING (<em>Wertpapierabrechnung Kauf/Verkauf, Sparplan, Ertragsabrechnung</em>). Multi-fichiers supporté.
+        </p>
+        ${
+          invAccounts.length
+            ? `<form id="form-ing-pdf">
+          <div class="field" style="margin-bottom:8px;"><label>Compte ING Depot</label><select name="account_id">${invAccOpts}</select></div>
+          <div class="dropzone"><input type="file" name="files" accept=".pdf" multiple required /></div>
+          <button class="btn btn-sm full-width" type="submit">📄 Importer les PDF ING</button>
+        </form>`
+            : `<div class="muted" style="font-size:0.83rem;">Crée d'abord ton compte <strong>ING Direkt-Depot</strong> (type Bourse) ci-dessous.</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="section-header"><h3>3. Import CSV Société Générale CTO</h3></div>
+        <p class="muted" style="font-size:0.82rem;margin-top:0;">
+          Importe ton export CSV d'opérations ou de positions SG CTO (détection auto ISIN, quantité, PRU, cours).
+        </p>
+        ${
+          invAccounts.length
+            ? `<form id="form-sg-csv">
+          <div class="field" style="margin-bottom:8px;"><label>Compte SG CTO</label><select name="account_id">${invAccOpts}</select></div>
+          <div class="dropzone"><input type="file" name="file" accept=".csv,.txt" required /></div>
+          <button class="btn btn-sm full-width" type="submit">📊 Importer CSV SG CTO</button>
+        </form>`
+            : `<div class="muted" style="font-size:0.83rem;">Crée d'abord ton compte <strong>Société Générale CTO</strong> (type Bourse) ci-dessous.</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="section-header"><h3>4. Historique CSV (Finanzguru / DKB)</h3></div>
+        <p class="muted" style="font-size:0.82rem;margin-top:0;">
+          Importe ton historique Finanzguru ou DKB CSV avec dédoublonnage et catégorisation automatiques.
+        </p>
+        ${
+          checkAccOpts
+            ? `<form id="form-bank-csv">
+          <div class="field" style="margin-bottom:8px;"><label>Compte courant cible</label><select name="account_id">${checkAccOpts}</select></div>
+          <div class="dropzone"><input type="file" name="file" accept=".csv" required /></div>
+          <button class="btn btn-sm full-width" type="submit">📥 Importer CSV bancaire</button>
+        </form>`
+            : `<div class="muted" style="font-size:0.83rem;">Crée ou connecte d'abord un compte courant DKB.</div>`
+        }
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-header"><h3>Créer un compte manuel (ING Depot, SG CTO, DKB...)</h3></div>
+        <form id="form-new-account">
+          <div class="form-grid">
+            <div class="field"><label>Nom</label><input name="name" placeholder="ING Direkt-Depot" required /></div>
+            <div class="field"><label>Banque</label><input name="institution" placeholder="ING / Société Générale / DKB" required /></div>
+            <div class="field"><label>Type</label>
+              <select name="account_type">
+                <option value="investment">Bourse (ETF / CTO)</option>
+                <option value="checking">Compte courant</option>
+                <option value="savings">Épargne / Livret</option>
+              </select>
+            </div>
+            <div class="field"><label>IBAN / Réf (optionnel)</label><input name="iban" placeholder="DE..." /></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Créer le compte</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="section-header">
+          <h3>Règles de catégorisation auto (${rules.length})</h3>
+          <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
+        </div>
+        <form id="form-new-rule" style="margin-bottom:12px;">
+          <div class="form-grid">
+            <div class="field"><label>Nom</label><input name="name" placeholder="Ex: Boulangerie" required /></div>
+            <div class="field"><label>Mot-clé ou Regex</label><input name="pattern" placeholder="BÄCKEREI|PAUL" required /></div>
+            <div class="field"><label>Catégorie</label><select name="category_id">${catOpts}</select></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Ajouter la règle</button>
+        </form>
+        <div style="max-height:180px;overflow-y:auto;">
+          ${rules
+            .map(
+              (r) => `
+            <div class="account-row" style="padding:6px 0;">
+              <div><strong>${esc(r.name)}</strong> <code style="font-size:0.75rem;color:var(--text-muted);">${esc(r.pattern)}</code> → <span class="badge">${esc(r.category_name)}</span></div>
+              <button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}">×</button>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-header"><h3>Journal des synchronisations & imports</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date (UTC)</th><th>Source</th><th>Statut</th><th class="num">Importés</th><th class="num">Doublons</th><th>Détail</th></tr></thead>
+          <tbody>
+            ${
+              syncRuns.length
+                ? syncRuns
+                    .map(
+                      (sr) => `
+                  <tr>
+                    <td>${esc((sr.finished_at || sr.started_at || "").replace("T", " ").slice(0, 19))}</td>
+                    <td><code>${esc(sr.source)}</code></td>
+                    <td><span class="badge">${esc(sr.status)}</span></td>
+                    <td class="num">${sr.items_imported}</td>
+                    <td class="num">${sr.items_skipped}</td>
+                    <td class="muted">${esc(sr.message)}</td>
+                  </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="6" class="muted" style="text-align:center;">Aucune exécution enregistrée.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  // Event bindings
+  document.getElementById("form-eb-config")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.ebSaveConfig({ app_id: fd.get("app_id"), redirect_url: fd.get("redirect_url") });
+    toast("Configuration Enable Banking enregistrée.", "success");
+    renderSync();
+  });
+
+  document.getElementById("form-eb-key")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = e.target.querySelector("input[type=file]").files[0];
+    try {
+      await api.ebUploadKey(file);
+      toast("Clé privée .pem validée et enregistrée localement !", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-eb-find")?.addEventListener("click", async () => {
+    const country = document.getElementById("eb-country").value;
+    const search = document.getElementById("eb-search").value;
+    const box = document.getElementById("eb-aspsp-results");
+    try {
+      const list = await api.ebAspsps(country, search);
+      if (!list.length) {
+        box.innerHTML = `<div class="muted">Aucune banque trouvée pour "${esc(search)}" (${esc(country)}).</div>`;
+        return;
+      }
+      box.innerHTML = list
+        .slice(0, 6)
+        .map(
+          (b) => `
+        <div class="account-row" style="padding:6px 0;">
+          <span><strong>${esc(b.name)}</strong> (${esc(b.country)})</span>
+          <button class="btn btn-sm btn-start-aspsp" data-name="${esc(b.name)}" data-country="${esc(b.country)}">Connecter →</button>
+        </div>`
+        )
+        .join("");
+
+      box.querySelectorAll(".btn-start-aspsp").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await api.ebStartAuth({
+              aspsp_name: btn.dataset.name,
+              aspsp_country: btn.dataset.country,
+            });
+            const linkBox = document.getElementById("eb-auth-link-box");
+            linkBox.classList.remove("hidden");
+            linkBox.innerHTML = `<a class="btn btn-success btn-sm" href="${esc(res.auth_url)}" target="_blank" rel="noopener">
+              🔐 Ouvrir la page d'autorisation ${esc(btn.dataset.name)}
+            </a>`;
+            toast("Lien d'autorisation généré ! Valide dans la DKB-App puis colle l'URL de retour.", "success");
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-eb-complete")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await api.ebCompleteAuth(fd.get("code_or_url"));
+      toast(
+        `Banque connectée (${res.connection.accounts.length} compte(s)) — ${res.sync.imported} opération(s) importée(s) !`,
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-eb-sync-now")?.addEventListener("click", async () => {
+    try {
+      const res = await api.ebSync();
+      toast(res.message, res.status === "error" ? "error" : "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-ing-pdf")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accId = e.target.querySelector("select").value;
+    const files = e.target.querySelector("input[type=file]").files;
+    const res = await api.importIngPdfs(accId, files);
+    toast(`${res.imported} PDF ING importé(s), ${res.skipped} doublon(s).`, res.errors.length ? "error" : "success");
+    renderSync();
+  });
+
+  document.getElementById("form-sg-csv")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accId = e.target.querySelector("select").value;
+    const file = e.target.querySelector("input[type=file]").files[0];
+    const res = await api.importSgCsv(accId, file);
+    toast(`${res.imported} ligne(s) SG CTO importée(s), ${res.skipped} doublon(s).`, "success");
+    renderSync();
+  });
+
+  document.getElementById("form-bank-csv")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accId = e.target.querySelector("select").value;
+    const file = e.target.querySelector("input[type=file]").files[0];
+    const res = await api.importBankCsv(accId, file);
+    toast(`${res.imported} opération(s) CSV importée(s), ${res.skipped} doublon(s).`, "success");
+    renderSync();
+  });
+
+  document.getElementById("form-new-account")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.createAccount({
+      name: fd.get("name"),
+      institution: fd.get("institution"),
+      account_type: fd.get("account_type"),
+      iban: fd.get("iban") || "",
+    });
+    toast("Compte créé !", "success");
+    renderSync();
+  });
+
+  document.getElementById("form-new-rule")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.createRule({
+      name: fd.get("name"),
+      pattern: fd.get("pattern"),
+      category_id: Number(fd.get("category_id")),
+      is_regex: String(fd.get("pattern")).includes("|"),
+    });
+    toast("Règle ajoutée !", "success");
+    renderSync();
+  });
+
+  document.getElementById("btn-apply-rules")?.addEventListener("click", async () => {
+    const res = await api.applyRules();
+    toast(`${res.updated} opération(s) recatégorisée(s).`, "success");
+  });
+
+  document.querySelectorAll(".btn-del-rule").forEach((b) =>
+    b.addEventListener("click", async () => {
+      await api.deleteRule(b.dataset.id);
+      toast("Règle supprimée.", "success");
+      renderSync();
+    })
+  );
+}
+
+// ------------------------------------------------------------------
+// NAVIGATION & BOOTSTRAP
+// ------------------------------------------------------------------
+async function renderCurrentTab() {
+  const [title, subtitle] = TAB_META[state.tab] || ["HAFinance", ""];
+  document.getElementById("page-title").textContent = title;
+  document.getElementById("page-subtitle").textContent = subtitle;
+  document.querySelectorAll("[data-tab]").forEach((el) => {
+    el.classList.toggle("active", el.dataset.tab === state.tab);
+  });
+
+  try {
+    if (state.tab === "dashboard") await renderDashboard();
+    else if (state.tab === "transactions") await renderTransactions();
+    else if (state.tab === "investments") await renderInvestments();
+    else if (state.tab === "loans") await renderLoans();
+    else if (state.tab === "sync") await renderSync();
+  } catch (err) {
+    document.getElementById("view-root").innerHTML = `<div class="card negative">Erreur : ${esc(err.message)}</div>`;
+    toast(err.message, "error");
+  }
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  renderCurrentTab();
+}
+
+function init() {
+  if (localStorage.getItem("hf_theme") === "light") document.body.classList.add("light");
+
+  document.querySelectorAll("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  document.getElementById("btn-theme-toggle")?.addEventListener("click", () => {
+    document.body.classList.toggle("light");
+    localStorage.setItem("hf_theme", document.body.classList.contains("light") ? "light" : "dark");
+  });
+
+  document.getElementById("btn-quick-sync")?.addEventListener("click", async () => {
+    try {
+      const res = await api.ebSync();
+      toast(res.message, res.status === "error" ? "error" : "success");
+      renderCurrentTab();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  renderCurrentTab();
+}
+
+init();
