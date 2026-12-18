@@ -568,6 +568,14 @@ def ai_status() -> dict[str, Any]:
     return GeminiCategorizerService(db).get_status()
 
 
+@app.get("/api/ai/models")
+def ai_list_models() -> list[str]:
+    try:
+        return GeminiCategorizerService(db).list_available_models()
+    except AICategorizerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/ai/config")
 def ai_save_config(payload: AIConfigPayload) -> dict[str, Any]:
     svc = GeminiCategorizerService(db)

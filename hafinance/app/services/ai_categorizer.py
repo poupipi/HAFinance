@@ -19,8 +19,9 @@ from app.database import Database, db as default_db
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+DEPRECATED_MODELS = {"gemini-2.5-flash", "gemini-2.0-flash"}
 
 # Regex patterns stripped locally before any external API call
 _RE_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]){11,30}\b", re.IGNORECASE)
@@ -65,7 +66,29 @@ class GeminiCategorizerService:
         return self.db.get_setting("gemini_api_key", "").strip()
 
     def get_model(self) -> str:
-        return self.db.get_setting("gemini_model", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        saved = self.db.get_setting("gemini_model", "").strip()
+        if not saved or saved in DEPRECATED_MODELS:
+            return DEFAULT_GEMINI_MODEL
+        return saved
+
+    def list_available_models(self) -> list[str]:
+        api_key = self.get_api_key()
+        if not api_key:
+            raise AICategorizerError("Clé API Gemini non configurée.")
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.get(GEMINI_API_BASE, params={"key": api_key})
+        except httpx.HTTPError as exc:
+            raise AICategorizerError(f"Erreur réseau Gemini : {exc}") from exc
+        if resp.status_code >= 400:
+            raise AICategorizerError(f"Gemini HTTP {resp.status_code} : {resp.text}")
+        models = []
+        for m in resp.json().get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            name = str(m.get("name") or "")
+            if "generateContent" in methods and "gemini" in name.lower():
+                models.append(name.replace("models/", ""))
+        return sorted(set(models), reverse=True)
 
     def save_config(self, api_key: str | None = None, model: str | None = None) -> None:
         if api_key is not None and api_key.strip():

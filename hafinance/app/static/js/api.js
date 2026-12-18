@@ -95,6 +95,7 @@ export const api = {
   applyRules: () => apiRequest("api/rules/apply", { method: "POST" }),
 
   aiStatus: () => apiRequest("api/ai/status"),
+  aiModels: () => apiRequest("api/ai/models"),
   aiSaveConfig: (payload) => apiRequest("api/ai/config", { method: "POST", body: payload }),
   aiClearKey: () => apiRequest("api/ai/key", { method: "DELETE" }),
   aiPreview: (maxGroups = 35) => apiRequest(`api/ai/categorize/preview?max_groups=${maxGroups}`, { method: "POST" }),

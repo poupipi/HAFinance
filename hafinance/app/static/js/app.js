@@ -807,15 +807,18 @@ async function renderSync() {
           <input type="password" name="api_key" placeholder="${aiStatus.configured ? "Laisser vide pour garder la clé actuelle" : "AIzaSy..."}" />
         </div>
         <div class="field">
-          <label>Modèle Gemini</label>
-          <select name="model">
-            <option value="gemini-2.5-flash" ${aiStatus.model === "gemini-2.5-flash" ? "selected" : ""}>gemini-2.5-flash (recommandé)</option>
-            <option value="gemini-2.5-flash-lite" ${aiStatus.model === "gemini-2.5-flash-lite" ? "selected" : ""}>gemini-2.5-flash-lite (ultra rapide)</option>
-            <option value="gemini-2.0-flash" ${aiStatus.model === "gemini-2.0-flash" ? "selected" : ""}>gemini-2.0-flash</option>
-          </select>
+          <label>Modèle Gemini (libre ou depuis la liste)</label>
+          <input name="model" id="ai-model-input" list="gemini-models-list" value="${esc(aiStatus.model)}" placeholder="gemini-3.5-flash-lite" />
+          <datalist id="gemini-models-list">
+            <option value="gemini-3.5-flash-lite"></option>
+            <option value="gemini-3.5-flash"></option>
+            <option value="gemini-3-flash-preview"></option>
+            <option value="gemini-2.5-flash-lite"></option>
+          </datalist>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-secondary btn-sm" type="submit">Enregistrer clé & modèle</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="btn-ai-models" ${aiStatus.configured ? "" : "disabled"}>↻ Modèles dispo</button>
           <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
             🤖 Analyser les non-classés (${Math.min(35, aiStatus.uncategorized_count)} groupes max)
           </button>
@@ -1118,6 +1121,17 @@ async function renderSync() {
       await api.aiSaveConfig({ api_key: fd.get("api_key") || null, model: fd.get("model") });
       toast("Configuration Gemini enregistrée localement.", "success");
       renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-ai-models")?.addEventListener("click", async () => {
+    try {
+      const models = await api.aiModels();
+      const dl = document.getElementById("gemini-models-list");
+      dl.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+      toast(`${models.length} modèle(s) Gemini disponible(s) chargés dans la liste !`, "success");
     } catch (err) {
       toast(err.message, "error");
     }
