@@ -40,6 +40,32 @@ export async function apiRequest(path, options = {}) {
   return data;
 }
 
+const CHUNK_SIZE = 256 * 1024; // 256 KB per request -> bypasses Nginx / HA Ingress 413 limits
+
+async function uploadFileChunked(file, target, meta = {}) {
+  const { upload_id } = await apiRequest("api/uploads/init", { method: "POST" });
+  for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
+    const slice = file.slice(offset, offset + CHUNK_SIZE);
+    const buf = await slice.arrayBuffer();
+    const resp = await fetch(apiUrl(`api/uploads/${upload_id}/chunk`), {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: buf,
+    });
+    if (!resp.ok) {
+      throw new Error(`Échec envoi morceau (${resp.status})`);
+    }
+  }
+  return apiRequest(`api/uploads/${upload_id}/finalize`, {
+    method: "POST",
+    body: {
+      target,
+      filename: file.name,
+      ...meta,
+    },
+  });
+}
+
 export const api = {
   dashboard: () => apiRequest("api/dashboard"),
   accounts: () => apiRequest("api/accounts"),
@@ -83,31 +109,30 @@ export const api = {
   deleteTrade: (id) => apiRequest(`api/investments/trades/${id}`, { method: "DELETE" }),
   refreshPrices: () => apiRequest("api/investments/prices/refresh", { method: "POST" }),
 
-  importIngPdfs: (accountId, files) => {
-    const fd = new FormData();
-    fd.append("account_id", String(accountId));
-    for (const f of files) fd.append("files", f);
-    return apiRequest("api/imports/ing-pdf", { method: "POST", body: fd });
+  importIngPdfs: async (accountId, files) => {
+    let imported = 0;
+    let skipped = 0;
+    const errors = [];
+    for (const f of files) {
+      try {
+        const r = await uploadFileChunked(f, "ing_pdf", { account_id: Number(accountId) });
+        imported += r.imported || 0;
+        skipped += r.skipped || 0;
+      } catch (err) {
+        errors.push(`${f.name}: ${err.message}`);
+      }
+    }
+    return { imported, skipped, errors };
   },
-  importSgCsv: (accountId, file) => {
-    const fd = new FormData();
-    fd.append("account_id", String(accountId));
-    fd.append("file", file);
-    return apiRequest("api/imports/sg-csv", { method: "POST", body: fd });
-  },
-  importBankCsv: (accountId, file) => {
-    const fd = new FormData();
-    fd.append("account_id", String(accountId));
-    fd.append("file", file);
-    return apiRequest("api/imports/bank-csv", { method: "POST", body: fd });
-  },
-  importFinanzguruXlsx: (file, fallbackAccountId = "") => {
-    const fd = new FormData();
-    fd.append("file", file);
-    if (fallbackAccountId) fd.append("fallback_account_id", String(fallbackAccountId));
-    fd.append("auto_create_accounts", "true");
-    return apiRequest("api/imports/finanzguru-xlsx", { method: "POST", body: fd });
-  },
+  importSgCsv: (accountId, file) =>
+    uploadFileChunked(file, "sg_csv", { account_id: Number(accountId) }),
+  importBankCsv: (accountId, file) =>
+    uploadFileChunked(file, "bank_csv", { account_id: Number(accountId) }),
+  importFinanzguruXlsx: (file, fallbackAccountId = "") =>
+    uploadFileChunked(file, "finanzguru_xlsx", {
+      fallback_account_id: fallbackAccountId ? Number(fallbackAccountId) : null,
+      auto_create_accounts: true,
+    }),
 
   loans: () => apiRequest("api/loans"),
   createLoan: (payload) => apiRequest("api/loans", { method: "POST", body: payload }),

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -268,22 +268,24 @@ def get_dashboard() -> dict[str, Any]:
             ).fetchall()
         ]
 
-        # Monthly cashflow (last 6 months)
+        # Monthly cashflow (last 6 months, excluding internal transfers)
         cashflow_rows = conn.execute(
             """
             SELECT
-                substr(booking_date, 1, 7) AS month,
-                ROUND(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 2) AS income,
-                ROUND(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 2) AS expenses
-            FROM transactions
-            GROUP BY substr(booking_date, 1, 7)
+                substr(t.booking_date, 1, 7) AS month,
+                ROUND(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 2) AS income,
+                ROUND(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 2) AS expenses
+            FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE COALESCE(c.kind, 'expense') != 'transfer'
+            GROUP BY substr(t.booking_date, 1, 7)
             ORDER BY month DESC
             LIMIT 6
             """
         ).fetchall()
         monthly_cashflow = [dict(r) for r in reversed(cashflow_rows)]
 
-        # Latest month expenses by category
+        # Latest month expenses by category (excluding internal transfers)
         latest_month = monthly_cashflow[-1]["month"] if monthly_cashflow else datetime.now(timezone.utc).strftime("%Y-%m")
         cat_rows = conn.execute(
             """
@@ -293,7 +295,9 @@ def get_dashboard() -> dict[str, Any]:
                 ROUND(SUM(ABS(t.amount)), 2) AS total
             FROM transactions t
             LEFT JOIN categories c ON t.category_id = c.id
-            WHERE t.amount < 0 AND substr(t.booking_date, 1, 7) = ?
+            WHERE t.amount < 0
+              AND COALESCE(c.kind, 'expense') != 'transfer'
+              AND substr(t.booking_date, 1, 7) = ?
             GROUP BY COALESCE(c.name, 'Non catégorisé'), COALESCE(c.color, '#64748b')
             ORDER BY total DESC
             """,
@@ -727,57 +731,25 @@ def refresh_market_prices() -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------
-# File Imports (ING PDF, SG CTO CSV, Bank / Finanzguru CSV)
+# File Imports (ING PDF, SG CTO CSV, Bank CSV, Finanzguru XLSX + Chunked Upload)
 # ------------------------------------------------------------------
-@app.post("/api/imports/ing-pdf")
-async def import_ing_pdfs(
-    account_id: int = Form(...),
-    files: list[UploadFile] = File(...),
-) -> dict[str, Any]:
-    imported = 0
-    skipped = 0
-    parsed_items: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    for f in files:
-        raw = await f.read()
-        fname = f.filename or "ing.pdf"
-        # Keep archive copy in /data/imports/
-        safe_name = f"ing_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
-        (settings.imports_dir / safe_name).write_bytes(raw)
-        try:
-            trade = parse_ing_pdf_bytes(raw, filename=safe_name)
-            was_inserted = _upsert_security_and_trade(account_id, trade.to_dict())
-            if was_inserted:
-                imported += 1
-            else:
-                skipped += 1
-            parsed_items.append({**trade.to_dict(), "inserted": was_inserted})
-        except Exception as exc:
-            errors.append(f"{fname}: {exc}")
-
+def _process_ing_pdf_bytes(account_id: int, raw: bytes, fname: str) -> dict[str, Any]:
+    safe_name = f"ing_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+    (settings.imports_dir / safe_name).write_bytes(raw)
+    trade = parse_ing_pdf_bytes(raw, filename=safe_name)
+    was_inserted = _upsert_security_and_trade(account_id, trade.to_dict())
     MarketPriceService(db).recalculate_investment_account_balances()
-    db.log_sync_run(
-        source="ing_pdf",
-        status="success" if not errors else ("partial" if imported > 0 else "error"),
-        items_imported=imported,
-        items_skipped=skipped,
-        message=f"{imported} PDF ING importé(s), {skipped} doublon(s).",
-        details={"errors": errors},
-    )
-    return {"imported": imported, "skipped": skipped, "items": parsed_items, "errors": errors}
+    return {
+        "imported": 1 if was_inserted else 0,
+        "skipped": 0 if was_inserted else 1,
+        "items": [{**trade.to_dict(), "inserted": was_inserted}],
+        "errors": [],
+    }
 
 
-@app.post("/api/imports/sg-csv")
-async def import_sg_csv(
-    account_id: int = Form(...),
-    file: UploadFile = File(...),
-) -> dict[str, Any]:
-    raw = await file.read()
-    fname = file.filename or "sg_cto.csv"
+def _process_sg_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str, Any]:
     safe_name = f"sg_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
     (settings.imports_dir / safe_name).write_bytes(raw)
-
     trades = parse_sg_cto_csv(raw, filename=safe_name)
     imported = 0
     skipped = 0
@@ -786,7 +758,6 @@ async def import_sg_csv(
             imported += 1
         else:
             skipped += 1
-
     MarketPriceService(db).recalculate_investment_account_balances()
     db.log_sync_run(
         source="sg_csv",
@@ -798,13 +769,7 @@ async def import_sg_csv(
     return {"imported": imported, "skipped": skipped, "parsed_count": len(trades), "items": trades[:25]}
 
 
-@app.post("/api/imports/bank-csv")
-async def import_bank_csv(
-    account_id: int = Form(...),
-    file: UploadFile = File(...),
-) -> dict[str, Any]:
-    raw = await file.read()
-    fname = file.filename or "bank.csv"
+def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str, Any]:
     safe_name = f"csv_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
     (settings.imports_dir / safe_name).write_bytes(raw)
 
@@ -860,16 +825,14 @@ async def import_bank_csv(
     return {"imported": imported, "skipped": skipped, "parsed_count": len(txs)}
 
 
-@app.post("/api/imports/finanzguru-xlsx")
-async def import_finanzguru_xlsx(
-    file: UploadFile = File(...),
-    fallback_account_id: int | None = Form(None),
-    auto_create_accounts: bool = Form(True),
+def _process_finanzguru_xlsx_bytes(
+    raw: bytes,
+    fname: str,
+    fallback_account_id: int | None = None,
+    auto_create_accounts: bool = True,
 ) -> dict[str, Any]:
     import json as _json
 
-    raw = await file.read()
-    fname = file.filename or "finanzguru.xlsx"
     safe_name = f"fg_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
     (settings.imports_dir / safe_name).write_bytes(raw)
 
@@ -886,7 +849,6 @@ async def import_finanzguru_xlsx(
     now = utc_now_iso()
 
     with db.session() as conn:
-        # Build lookup maps for existing accounts (by normalized IBAN and by lowercase name)
         existing_accounts = conn.execute("SELECT id, name, iban, institution FROM accounts").fetchall()
         iban_to_id: dict[str, int] = {}
         name_to_id: dict[str, int] = {}
@@ -895,14 +857,11 @@ async def import_finanzguru_xlsx(
                 iban_to_id["".join(a["iban"].split()).upper()] = a["id"]
             name_to_id[a["name"].strip().lower()] = a["id"]
 
-        # Category name -> id map
         cat_name_to_id = {
             r["name"]: r["id"]
             for r in conn.execute("SELECT id, name FROM categories").fetchall()
         }
 
-        # Preload counts of Enable Banking synced transactions per (account_id, booking_date, amount)
-        # so overlapping Finanzguru history never duplicates live DSP2 transactions
         eb_overlap_remaining: dict[tuple[int, str, str], int] = {}
         for r in conn.execute(
             "SELECT account_id, booking_date, amount, COUNT(*) AS cnt "
@@ -943,7 +902,6 @@ async def import_finanzguru_xlsx(
                 skipped += 1
                 continue
 
-            # Overlap check against live Enable Banking transactions
             overlap_key = (target_account_id, tx["booking_date"], f"{tx['amount']:.2f}")
             if eb_overlap_remaining.get(overlap_key, 0) > 0:
                 eb_overlap_remaining[overlap_key] -= 1
@@ -1021,6 +979,144 @@ async def import_finanzguru_xlsx(
         "routed_accounts": routed_accounts,
         "message": msg,
     }
+
+
+@app.post("/api/imports/ing-pdf")
+async def import_ing_pdfs(
+    account_id: int = Form(...),
+    files: list[UploadFile] = File(...),
+) -> dict[str, Any]:
+    imported = 0
+    skipped = 0
+    parsed_items: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for f in files:
+        raw = await f.read()
+        fname = f.filename or "ing.pdf"
+        try:
+            res = _process_ing_pdf_bytes(account_id, raw, fname)
+            imported += res["imported"]
+            skipped += res["skipped"]
+            parsed_items.extend(res["items"])
+        except Exception as exc:
+            errors.append(f"{fname}: {exc}")
+
+    db.log_sync_run(
+        source="ing_pdf",
+        status="success" if not errors else ("partial" if imported > 0 else "error"),
+        items_imported=imported,
+        items_skipped=skipped,
+        message=f"{imported} PDF ING importé(s), {skipped} doublon(s).",
+        details={"errors": errors},
+    )
+    return {"imported": imported, "skipped": skipped, "items": parsed_items, "errors": errors}
+
+
+@app.post("/api/imports/sg-csv")
+async def import_sg_csv(
+    account_id: int = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    return _process_sg_csv_bytes(account_id, await file.read(), file.filename or "sg_cto.csv")
+
+
+@app.post("/api/imports/bank-csv")
+async def import_bank_csv(
+    account_id: int = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    return _process_bank_csv_bytes(account_id, await file.read(), file.filename or "bank.csv")
+
+
+@app.post("/api/imports/finanzguru-xlsx")
+async def import_finanzguru_xlsx(
+    file: UploadFile = File(...),
+    fallback_account_id: int | None = Form(None),
+    auto_create_accounts: bool = Form(True),
+) -> dict[str, Any]:
+    return _process_finanzguru_xlsx_bytes(
+        await file.read(),
+        file.filename or "finanzguru.xlsx",
+        fallback_account_id=fallback_account_id,
+        auto_create_accounts=auto_create_accounts,
+    )
+
+
+class ChunkFinalizePayload(BaseModel):
+    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf)$")
+    filename: str
+    account_id: int | None = None
+    fallback_account_id: int | None = None
+    auto_create_accounts: bool = True
+
+
+def _chunk_tmp_path(upload_id: str) -> Path:
+    if not upload_id.isalnum() or len(upload_id) > 64:
+        raise HTTPException(status_code=400, detail="upload_id invalide")
+    return settings.imports_dir / f".chunk_{upload_id}.tmp"
+
+
+@app.post("/api/uploads/init")
+def chunk_upload_init() -> dict[str, str]:
+    import secrets as _secrets
+
+    upload_id = _secrets.token_hex(16)
+    _chunk_tmp_path(upload_id).write_bytes(b"")
+    return {"upload_id": upload_id}
+
+
+@app.post("/api/uploads/{upload_id}/chunk")
+async def chunk_upload_append(upload_id: str, request: Request) -> dict[str, int]:
+    tmp = _chunk_tmp_path(upload_id)
+    if not tmp.exists():
+        raise HTTPException(status_code=404, detail="Session d'upload introuvable")
+    chunk = await request.body()
+    with tmp.open("ab") as fh:
+        fh.write(chunk)
+    return {"received": len(chunk), "total_size": tmp.stat().st_size}
+
+
+@app.post("/api/uploads/{upload_id}/finalize")
+def chunk_upload_finalize(upload_id: str, payload: ChunkFinalizePayload) -> dict[str, Any]:
+    tmp = _chunk_tmp_path(upload_id)
+    if not tmp.exists():
+        raise HTTPException(status_code=404, detail="Session d'upload introuvable")
+    try:
+        raw = tmp.read_bytes()
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if payload.target == "finanzguru_xlsx":
+        return _process_finanzguru_xlsx_bytes(
+            raw,
+            payload.filename,
+            fallback_account_id=payload.fallback_account_id,
+            auto_create_accounts=payload.auto_create_accounts,
+        )
+    if payload.account_id is None:
+        raise HTTPException(status_code=400, detail="account_id requis pour ce type d'import")
+    if payload.target == "bank_csv":
+        return _process_bank_csv_bytes(payload.account_id, raw, payload.filename)
+    if payload.target == "sg_csv":
+        return _process_sg_csv_bytes(payload.account_id, raw, payload.filename)
+    if payload.target == "ing_pdf":
+        try:
+            res = _process_ing_pdf_bytes(payload.account_id, raw, payload.filename)
+            db.log_sync_run(
+                source="ing_pdf",
+                status="success",
+                items_imported=res["imported"],
+                items_skipped=res["skipped"],
+                message=f"{res['imported']} PDF ING importé(s), {res['skipped']} doublon(s).",
+            )
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"{payload.filename}: {exc}") from exc
+    raise HTTPException(status_code=400, detail="Type d'import non supporté")
 
 
 # ------------------------------------------------------------------

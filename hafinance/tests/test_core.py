@@ -264,3 +264,23 @@ def test_finanzguru_xlsx_parser_and_api(tmp_path: Path, monkeypatch: pytest.Monk
         assert body["skipped"] == 1
         assert body["accounts_created"] == 1
 
+        # Also test chunked upload flow (split in 3 pieces -> bypasses Nginx 413 limits)
+        init_res = client.post("/api/uploads/init")
+        assert init_res.status_code == 200
+        uid = init_res.json()["upload_id"]
+        step = max(1, len(xlsx_bytes) // 3)
+        for i in range(0, len(xlsx_bytes), step):
+            r_c = client.post(
+                f"/api/uploads/{uid}/chunk",
+                content=xlsx_bytes[i : i + step],
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert r_c.status_code == 200
+        fin_res = client.post(
+            f"/api/uploads/{uid}/finalize",
+            json={"target": "finanzguru_xlsx", "filename": "finanzguru_chunked.xlsx"},
+        )
+        assert fin_res.status_code == 200
+        assert fin_res.json()["imported"] == 0
+        assert fin_res.json()["skipped"] == 3
+
