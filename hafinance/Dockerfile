@@ -1,5 +1,4 @@
-ARG BUILD_FROM=python:3.12-slim-bookworm
-FROM ${BUILD_FROM}
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -16,7 +15,7 @@ RUN pip install --no-cache-dir -r /opt/hafinance/requirements.txt
 
 COPY app /opt/hafinance/app
 COPY run.sh /opt/hafinance/run.sh
-RUN chmod +x /opt/hafinance/run.sh
+RUN sed -i 's/\r$//' /opt/hafinance/run.sh && chmod +x /opt/hafinance/run.sh
 
 EXPOSE 8099
 

@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
-import pdfplumber
+from pypdf import PdfReader
 
 
 @dataclass
@@ -190,8 +190,8 @@ def parse_ing_text(text: str, source_file: str = "") -> ParsedIngTrade:
 
 
 def parse_ing_pdf_bytes(pdf_bytes: bytes, filename: str = "") -> ParsedIngTrade:
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        pages_text = [page.extract_text() or "" for page in pdf.pages]
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    pages_text = [page.extract_text() or "" for page in reader.pages]
     full_text = "\n".join(pages_text).strip()
     if not full_text:
         raise ValueError(
