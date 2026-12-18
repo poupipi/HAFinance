@@ -191,6 +191,22 @@ CREATE TABLE IF NOT EXISTS net_worth_snapshots (
     net_worth REAL NOT NULL DEFAULT 0.0,
     details_json TEXT
 );
+
+CREATE TABLE IF NOT EXISTS amazon_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    order_date TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    quantity REAL NOT NULL DEFAULT 1.0,
+    item_total REAL NOT NULL DEFAULT 0.0,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    matched_transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    dedup_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_amazon_order_id ON amazon_orders(order_id);
+CREATE INDEX IF NOT EXISTS idx_amazon_date ON amazon_orders(order_date DESC);
 """
 
 DEFAULT_CATEGORIES = [

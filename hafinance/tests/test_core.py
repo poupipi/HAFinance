@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.connectors.enable_banking import EnableBankingConnector
 from app.database import Database
+from app.importers.amazon_csv import parse_amazon_csv
 from app.importers.csv_importer import parse_bank_csv
 from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_german_number, parse_ing_text
@@ -283,4 +284,66 @@ def test_finanzguru_xlsx_parser_and_api(tmp_path: Path, monkeypatch: pytest.Monk
         assert fin_res.status_code == 200
         assert fin_res.json()["imported"] == 0
         assert fin_res.json()["skipped"] == 3
+
+
+def test_amazon_csv_parser_and_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+    from app.config import settings
+
+    gdpr_csv = (
+        "Website,Order ID,Order Date,Purchase Order Number,Currency,Unit Price,Unit Price Tax,"
+        "Shipping Charge,Total Discounts,Total Owed,Shipment Item Subtotal,Quantity,Order Status,Product Name\n"
+        "Amazon.de,304-1111111-2222222,2026-11-10T10:15:00Z,,EUR,18.99,0,0,0,18.99,18.99,1,Closed,Lavazza Kaffee Bohnen 1kg\n"
+        "Amazon.de,304-1111111-2222222,2026-11-10T10:15:00Z,,EUR,11.01,0,0,0,11.01,11.01,1,Closed,Pampers Baby-Dry Windeln\n"
+        "Amazon.de,304-3333333-4444444,2026-11-14T14:00:00Z,,EUR,49.90,0,0,0,49.90,49.90,1,Closed,LEGO Technic Rennwagen\n"
+        "Amazon.de,304-5555555-6666666,2026-11-16T09:00:00Z,,EUR,15.00,0,0,0,15.00,15.00,1,Cancelled,Canceled Item\n"
+    ).encode("utf-8")
+
+    parsed = parse_amazon_csv(gdpr_csv)
+    assert len(parsed) == 3  # Cancelled order skipped
+
+    test_db = Database(tmp_path / "amz_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(settings, "imports_dir", tmp_path / "imports")
+    (tmp_path / "imports").mkdir()
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB Perso', 'DKB', 'checking', 'EUR', 2000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+        # Tx 1 matches Tier 1 (exact Order ID in bank description)
+        conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'h1', '2026-11-12', -30.00, 'EUR', 'AMAZON EU S.A.R.L.', 'AMZN Mktp DE 304-1111111-2222222', ?, 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc_id, uncat_id),
+        )
+        # Tx 2 matches Tier 2 (amount + date window, no Order ID in description)
+        conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'h2', '2026-11-16', -49.90, 'EUR', 'Amazon Payments Europe', 'Einkauf Amazon', ?, 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc_id, uncat_id),
+        )
+
+    with TestClient(main_mod.app) as client:
+        resp = client.post(
+            "/api/imports/amazon-csv",
+            files={"file": ("Retail.OrderHistory.1.csv", gdpr_csv, "text/csv")},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["imported"] == 3
+        assert body["matched_transactions"] == 2
+        assert body["categorized"] == 2
+
+        txs = client.get("/api/transactions").json()["items"]
+        by_amt = {t["amount"]: t for t in txs}
+        assert "Lavazza Kaffee" in by_amt[-30.0]["description"]
+        assert by_amt[-30.0]["category_name"] == "Courses & Alimentation"
+        assert "LEGO Technic" in by_amt[-49.9]["description"]
+        assert by_amt[-49.9]["category_name"] == "Loisirs & Voyages"
+
 

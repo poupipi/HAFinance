@@ -769,6 +769,21 @@ async function renderSync() {
       </div>
     </div>
 
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h3>5. Enrichissement & Catégorisation Amazon (.csv)</h3>
+        <button class="btn btn-secondary btn-sm" id="btn-amazon-reconcile">↻ Re-rapprocher avec DKB / PayPal</button>
+      </div>
+      <p class="muted" style="font-size:0.83rem;margin-top:0;">
+        Importe ton export CSV Amazon (<strong>RGPD officiel</strong> <code>Retail.OrderHistory.1.csv</code> ou extension <strong>Amazon Order History Reporter</strong>).
+        HAFinance associe automatiquement les achats Amazon aux débits DKB / PayPal (par n° de commande ou montant ± date), remplace le libellé générique par le <strong>nom des articles</strong> et catégorise automatiquement.
+      </p>
+      <form id="form-amazon-csv" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <input type="file" name="file" accept=".csv,.txt" required style="flex:1 1 260px;" />
+        <button class="btn btn-sm" type="submit">📦 Importer & Rapprocher Amazon CSV</button>
+      </form>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <div class="section-header"><h3>Créer un compte manuel (ING Depot, SG CTO, DKB...)</h3></div>
@@ -970,6 +985,32 @@ async function renderSync() {
         const res = await api.importBankCsv(accId, file);
         toast(`${res.imported} opération(s) CSV importée(s), ${res.skipped} doublon(s).`, "success");
       }
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-amazon-csv")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = e.target.querySelector("input[type=file]").files[0];
+    if (!file) return;
+    try {
+      const res = await api.importAmazonCsv(file);
+      toast(res.message, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-amazon-reconcile")?.addEventListener("click", async () => {
+    try {
+      const res = await api.reconcileAmazon();
+      toast(
+        `${res.matched_transactions} transaction(s) enrichie(s), ${res.categorized} catégorisée(s) (${res.unmatched_items} article(s) en attente).`,
+        "success"
+      );
       renderSync();
     } catch (err) {
       toast(err.message, "error");

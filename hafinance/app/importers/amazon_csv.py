@@ -1,0 +1,412 @@
+"""Amazon Order History CSV parser and bank transaction reconciler.
+
+Supports:
+1. Official Amazon GDPR export (Retail.OrderHistory.1.csv / .2.csv)
+2. Amazon Order History Reporter browser extension CSV (Items or Orders)
+
+Reconciles against DKB / PayPal transactions by:
+- Tier 1: Exact Amazon Order ID (e.g. 304-1234567-8901234) in bank description
+- Tier 2: Order total amount (±0.02 EUR) within [-2, +10] days of order date
+- Tier 3: Individual shipment/item total (±0.02 EUR) within [-2, +10] days of order date
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from collections import defaultdict
+from datetime import date, datetime
+from typing import Any
+
+from app.database import Database, db as default_db, make_hash, utc_now_iso
+from app.importers.ing_pdf import parse_german_number
+from app.importers.sg_cto import _decode_bytes, _normalize_header
+from app.services.categorizer import CategorizerService
+
+AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
+
+# Product keyword heuristics (DE / FR / EN) -> HAFinance category name
+AMAZON_PRODUCT_CATEGORY_HINTS: list[tuple[tuple[str, ...], str]] = [
+    (
+        (
+            "kaffee", "coffee", "cafe", "tee", "tea", "schokolade", "snack", "bio ", "müsli", "protein",
+            "pampers", "windel", "couche", "shampoo", "duschgel", "zahnbürste", "zahnpasta", "seife",
+            "waschmittel", "spülmaschinen", "toilettenpapier", "küchenrolle", "creme", "deo", "rasier",
+            "katzenfutter", "hundefutter", "tierfutter", "nahrung", "lebensmittel",
+        ),
+        "Courses & Alimentation",
+    ),
+    (
+        (
+            "buch", "book", "livre", "roman", "kindle", "lego", "playmobil", "spiel", "puzzle", "brettspiel",
+            "fahrrad", "camping", "zelt", "wandern", "fitness", "hantel", "yoga", "schwimm", "koffer",
+            "reisetasche", "kamera", "gitarre", "playstation", "nintendo", "xbox", "kopfhörer",
+        ),
+        "Loisirs & Voyages",
+    ),
+    (
+        (
+            "vitamin", "magnesium", "pflaster", "verband", "fieberthermometer", "apotheke", "medizin",
+            "maske", "blutdruck", "nasenspray", "desinfekt", "salbe", "omega", "nahrungsergänzung",
+        ),
+        "Assurances & Santé",
+    ),
+    (
+        (
+            "auto", "scheibenwischer", "motoröl", "reifendruck", "kfz", "kindersitz", "fahrradhelm",
+            "fahrradschloss", "e-bike", "ladegerät auto", "dashcam",
+        ),
+        "Transports & Mobilité",
+    ),
+    (
+        (
+            "usb", "kabel", "cable", "adapter", "ssd", "festplatte", "ram", "raspberry", "monitor",
+            "tastatur", "maus", "drucker", "tinte", "toner", "akku", "batterie", "lampe", "led",
+            "werkzeug", "bohrer", "schrauben", "pfanne", "topf", "messer", "kissen", "bettwäsche",
+            "handtuch", "kleidung", "t-shirt", "hose", "schuhe", "jacke", "socken", "regal", "möbel",
+            "staubsauger", "filter", "thermostat", "smart home", "zigbee", "steckdose",
+        ),
+        "Shopping & Maison",
+    ),
+]
+
+
+def _parse_amazon_date(raw: str) -> str | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    # Strip ISO timestamp suffix
+    iso_part = s[:10]
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(iso_part, fmt).date().isoformat()
+        except ValueError:
+            continue
+    # Handle verbose English/German dates like "2026-10-12T18:24:11Z" or "12 Oct 2026"
+    for fmt in ("%d %b %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_amazon_amount(raw: str) -> float:
+    s = (raw or "").strip()
+    if not s or s.lower() in ("not available", "n/a", "-"):
+        return 0.0
+    # Amazon GDPR uses standard decimal dot (e.g. "29.99" or "'29.99'")
+    s = s.strip("'\"")
+    return round(abs(parse_german_number(s)), 2)
+
+
+def parse_amazon_csv(raw_bytes: bytes) -> list[dict[str, Any]]:
+    """Parse either Amazon GDPR Retail.OrderHistory CSV or Order History Reporter CSV."""
+    text = _decode_bytes(raw_bytes)
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return []
+
+    sample = "\n".join(lines[:10])
+    delimiter = ";" if sample.count(";") > sample.count(",") else ","
+    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delimiter)
+
+    items: list[dict[str, Any]] = []
+    for row in reader:
+        norm = {_normalize_header(k): (v or "").strip() for k, v in row.items() if k}
+        if not any(norm.values()):
+            continue
+
+        def pick(*candidates: str, exact_first: bool = True) -> str:
+            if exact_first:
+                for c in candidates:
+                    if c in norm and norm[c]:
+                        return norm[c]
+            for c in candidates:
+                for k, v in norm.items():
+                    if c in k and v:
+                        return v
+            return ""
+
+        status = pick("order_status", "status").lower()
+        if any(bad in status for bad in ("cancel", "storniert", "annul")):
+            continue
+
+        order_id = pick("order_id", "bestellnummer", "numero_de_commande")
+        order_date = _parse_amazon_date(pick("order_date", "date", "bestelldatum"))
+        if not order_date:
+            continue
+
+        product_name = pick(
+            "product_name", "description", "title", "items", "item_name", "artikel", "produit"
+        )
+        if not product_name or product_name.lower() == "not available":
+            continue
+
+        qty_raw = pick("quantity", "menge", "quantite")
+        qty = parse_german_number(qty_raw) if qty_raw else 1.0
+        if qty <= 0:
+            qty = 1.0
+
+        # GDPR: Total Owed (per line), Order History Reporter: item_total or total
+        amount_raw = pick("total_owed", "item_total", "shipment_item_subtotal", "total", "unit_price", "price")
+        item_total = _parse_amazon_amount(amount_raw)
+        currency = (pick("currency", "wahrung", "devise") or "EUR").upper()[:3]
+
+        if not order_id:
+            order_id = f"AMZ-{order_date}-{len(items) + 1}"
+
+        items.append(
+            {
+                "order_id": order_id.strip(),
+                "order_date": order_date,
+                "product_name": re.sub(r"\s+", " ", product_name).strip()[:220],
+                "quantity": round(qty, 3),
+                "item_total": item_total,
+                "currency": currency,
+            }
+        )
+    return items
+
+
+def suggest_amazon_category(product_names: list[str]) -> str | None:
+    haystack = " ".join(product_names).lower()
+    for keywords, category_name in AMAZON_PRODUCT_CATEGORY_HINTS:
+        if any(kw in haystack for kw in keywords):
+            return category_name
+    return None
+
+
+def import_and_reconcile_amazon_csv(
+    raw_bytes: bytes,
+    database: Database | None = None,
+) -> dict[str, Any]:
+    d = database or default_db
+    parsed = parse_amazon_csv(raw_bytes)
+    now = utc_now_iso()
+    imported = 0
+    skipped = 0
+
+    with d.session() as conn:
+        for item in parsed:
+            h = make_hash(
+                "amz",
+                item["order_id"],
+                item["order_date"],
+                item["product_name"],
+                f"{item['item_total']:.2f}",
+                item["quantity"],
+            )
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO amazon_orders
+                    (order_id, order_date, product_name, quantity, item_total, currency, dedup_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["order_id"],
+                    item["order_date"],
+                    item["product_name"],
+                    item["quantity"],
+                    item["item_total"],
+                    item["currency"],
+                    h,
+                    now,
+                ),
+            )
+            if cur.rowcount > 0:
+                imported += 1
+            else:
+                skipped += 1
+
+    rec = reconcile_amazon_orders(d)
+    msg = (
+        f"{imported} article(s) Amazon importé(s) ({skipped} doublon(s)), "
+        f"{rec['matched_transactions']} transaction(s) bancaire(s) enrichie(s) et catégorisée(s)."
+    )
+    d.log_sync_run(
+        source="amazon_csv",
+        status="success" if parsed else "warning",
+        items_imported=imported,
+        items_skipped=skipped,
+        message=msg,
+        details=rec,
+    )
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "parsed_count": len(parsed),
+        **rec,
+        "message": msg,
+    }
+
+
+def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
+    """Match stored Amazon orders against Amazon-related bank transactions and enrich/categorize them."""
+    d = database or default_db
+    categorizer = CategorizerService(d)
+    matched_tx_count = 0
+    categorized_count = 0
+
+    with d.session() as conn:
+        cat_name_to_id = {
+            r["name"]: r["id"]
+            for r in conn.execute("SELECT id, name FROM categories").fetchall()
+        }
+        uncat_id = cat_name_to_id.get("Non catégorisé")
+        shopping_id = cat_name_to_id.get("Shopping & Maison")
+
+        # Load unmatched Amazon order rows
+        order_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM amazon_orders WHERE matched_transaction_id IS NULL ORDER BY order_date DESC"
+            ).fetchall()
+        ]
+        if not order_rows:
+            return {"matched_transactions": 0, "categorized": 0, "unmatched_items": 0}
+
+        # Group items by order_id
+        by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in order_rows:
+            by_order[row["order_id"]].append(row)
+
+        # Load candidate Amazon bank transactions (debit transactions mentioning Amazon/AMZN)
+        tx_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, booking_date, amount, counterparty, description, category_id, raw_json
+                FROM transactions
+                WHERE amount < 0
+                  AND (
+                    LOWER(counterparty) LIKE '%amazon%'
+                    OR LOWER(counterparty) LIKE '%amzn%'
+                    OR LOWER(description) LIKE '%amazon%'
+                    OR LOWER(description) LIKE '%amzn%'
+                  )
+                ORDER BY booking_date DESC
+                """
+            ).fetchall()
+        ]
+
+        # Exclude transactions already linked to an amazon_order
+        already_matched_tx_ids = {
+            r["matched_transaction_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT matched_transaction_id FROM amazon_orders WHERE matched_transaction_id IS NOT NULL"
+            ).fetchall()
+        }
+        available_txs = [t for t in tx_rows if t["id"] not in already_matched_tx_ids]
+        used_tx_ids: set[int] = set()
+
+        def apply_match(tx: dict[str, Any], matched_items: list[dict[str, Any]], method: str) -> None:
+            nonlocal matched_tx_count, categorized_count
+            used_tx_ids.add(tx["id"])
+            matched_tx_count += 1
+
+            order_id = matched_items[0]["order_id"]
+            names = [it["product_name"] for it in matched_items]
+            summary_names = " ; ".join(names[:4])
+            if len(names) > 4:
+                summary_names += f" (+{len(names) - 4})"
+            enriched_desc = f"Amazon [{order_id}] : {summary_names}"
+
+            # Preserve original description inside raw_json
+            try:
+                raw_obj = json.loads(tx["raw_json"]) if tx["raw_json"] else {}
+            except Exception:
+                raw_obj = {}
+            raw_obj.setdefault("original_description", tx["description"])
+            raw_obj["amazon_match"] = {
+                "order_id": order_id,
+                "method": method,
+                "items": names,
+            }
+
+            # Determine best category from enriched product names
+            new_cat_id = tx["category_id"]
+            if new_cat_id in (None, uncat_id, shopping_id):
+                # 1. User's custom rules on product names first
+                rule_cat = categorizer.match_category_id("Amazon", summary_names, tx["amount"])
+                if rule_cat and rule_cat != uncat_id:
+                    new_cat_id = rule_cat
+                else:
+                    # 2. Built-in FR/DE/EN Amazon product hints
+                    hint_name = suggest_amazon_category(names)
+                    if hint_name and hint_name in cat_name_to_id:
+                        new_cat_id = cat_name_to_id[hint_name]
+                    elif shopping_id:
+                        new_cat_id = shopping_id
+                if new_cat_id != tx["category_id"]:
+                    categorized_count += 1
+
+            conn.execute(
+                "UPDATE transactions SET description = ?, category_id = ?, raw_json = ? WHERE id = ?",
+                (enriched_desc, new_cat_id, json.dumps(raw_obj, ensure_ascii=False), tx["id"]),
+            )
+            for it in matched_items:
+                conn.execute(
+                    "UPDATE amazon_orders SET matched_transaction_id = ? WHERE id = ?",
+                    (tx["id"], it["id"]),
+                )
+
+        # TIER 1: Exact Order ID inside bank description
+        matched_order_ids: set[str] = set()
+        for tx in available_txs:
+            if tx["id"] in used_tx_ids:
+                continue
+            m = AMAZON_ORDER_ID_RE.search(f"{tx['description']} {tx['counterparty']}")
+            if m and m.group(1) in by_order and m.group(1) not in matched_order_ids:
+                oid = m.group(1)
+                apply_match(tx, by_order[oid], "order_id")
+                matched_order_ids.add(oid)
+
+        def find_tx_by_amount_and_date(target_amount: float, order_date_str: str) -> dict[str, Any] | None:
+            if target_amount <= 0:
+                return None
+            od = date.fromisoformat(order_date_str[:10])
+            best_tx = None
+            best_delta = 999
+            for tx in available_txs:
+                if tx["id"] in used_tx_ids:
+                    continue
+                if abs(abs(float(tx["amount"])) - target_amount) > 0.02:
+                    continue
+                td = date.fromisoformat(tx["booking_date"][:10])
+                delta = (td - od).days
+                if -2 <= delta <= 10 and abs(delta) < best_delta:
+                    best_delta = abs(delta)
+                    best_tx = tx
+            return best_tx
+
+        # TIER 2: Full order total + date window
+        for oid, items in by_order.items():
+            if oid in matched_order_ids:
+                continue
+            order_total = round(sum(float(it["item_total"]) for it in items), 2)
+            tx = find_tx_by_amount_and_date(order_total, items[0]["order_date"])
+            if tx:
+                apply_match(tx, items, "order_amount_date")
+                matched_order_ids.add(oid)
+
+        # TIER 3: Split shipment / single item total + date window
+        for oid, items in by_order.items():
+            if oid in matched_order_ids:
+                continue
+            for it in items:
+                tx = find_tx_by_amount_and_date(float(it["item_total"]), it["order_date"])
+                if tx:
+                    apply_match(tx, [it], "item_amount_date")
+
+        unmatched_remaining = conn.execute(
+            "SELECT COUNT(*) FROM amazon_orders WHERE matched_transaction_id IS NULL"
+        ).fetchone()[0]
+
+    return {
+        "matched_transactions": matched_tx_count,
+        "categorized": categorized_count,
+        "unmatched_items": int(unmatched_remaining),
+    }

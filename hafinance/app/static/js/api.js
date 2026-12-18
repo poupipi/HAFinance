@@ -133,6 +133,8 @@ export const api = {
       fallback_account_id: fallbackAccountId ? Number(fallbackAccountId) : null,
       auto_create_accounts: true,
     }),
+  importAmazonCsv: (file) => uploadFileChunked(file, "amazon_csv"),
+  reconcileAmazon: () => apiRequest("api/amazon/reconcile", { method: "POST" }),
 
   loans: () => apiRequest("api/loans"),
   createLoan: (payload) => apiRequest("api/loans", { method: "POST", body: payload }),

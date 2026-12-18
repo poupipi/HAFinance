@@ -18,6 +18,7 @@ from app import __version__
 from app.config import settings
 from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
 from app.database import db, make_hash, utc_now_iso
+from app.importers.amazon_csv import import_and_reconcile_amazon_csv, reconcile_amazon_orders
 from app.importers.csv_importer import parse_bank_csv
 from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_ing_pdf_bytes
@@ -1043,8 +1044,24 @@ async def import_finanzguru_xlsx(
     )
 
 
+def _process_amazon_csv_bytes(raw: bytes, fname: str) -> dict[str, Any]:
+    safe_name = f"amz_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+    (settings.imports_dir / safe_name).write_bytes(raw)
+    return import_and_reconcile_amazon_csv(raw, db)
+
+
+@app.post("/api/imports/amazon-csv")
+async def import_amazon_csv(file: UploadFile = File(...)) -> dict[str, Any]:
+    return _process_amazon_csv_bytes(await file.read(), file.filename or "amazon.csv")
+
+
+@app.post("/api/amazon/reconcile")
+def api_reconcile_amazon() -> dict[str, Any]:
+    return reconcile_amazon_orders(db)
+
+
 class ChunkFinalizePayload(BaseModel):
-    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf)$")
+    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf|amazon_csv)$")
     filename: str
     account_id: int | None = None
     fallback_account_id: int | None = None
@@ -1097,6 +1114,8 @@ def chunk_upload_finalize(upload_id: str, payload: ChunkFinalizePayload) -> dict
             fallback_account_id=payload.fallback_account_id,
             auto_create_accounts=payload.auto_create_accounts,
         )
+    if payload.target == "amazon_csv":
+        return _process_amazon_csv_bytes(raw, payload.filename)
     if payload.account_id is None:
         raise HTTPException(status_code=400, detail="account_id requis pour ce type d'import")
     if payload.target == "bank_csv":
