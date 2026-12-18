@@ -1,0 +1,201 @@
+"""Native Finanzguru Excel (.xlsx) export parser.
+
+Handles multi-account Finanzguru PLUS exports:
+- Reads Excel dates (datetime/date objects or DD.MM.YYYY / YYYY-MM-DD strings)
+- Handles German/English numeric cells and formatted strings
+- Extracts Referenzkonto + IBAN Referenzkonto for automatic account routing
+- Maps Finanzguru Hauptkategorie / Unterkategorie / Vertrag metadata
+"""
+
+from __future__ import annotations
+
+import io
+import re
+from datetime import date, datetime
+from typing import Any
+
+from openpyxl import load_workbook
+
+from app.importers.ing_pdf import parse_german_number
+from app.importers.sg_cto import _normalize_header
+
+# Map Finanzguru German Hauptkategorie keywords -> HAFinance French category names
+FINANZGURU_CATEGORY_MAP: list[tuple[tuple[str, ...], str]] = [
+    (("gehalt", "einkommen", "lohn", "einnahmen", "bonus", "erstattung"), "Salaire & Revenus"),
+    (("wohnen", "miete", "immobilie", "baufinanzierung", "kredit", "haus"), "Logement & Crédit"),
+    (("lebensmittel", "supermarkt", "drogerie", "einkauf"), "Courses & Alimentation"),
+    (("restaurant", "gastronomie", "essen", "café", "cafe", "bar", "lieferdienst"), "Restaurants & Sorties"),
+    (("strom", "gas", "energie", "wasser", "heizung"), "Énergie & Charges"),
+    (("telekommunikation", "internet", "mobilfunk", "handy", "streaming", "medien", "abo"), "Télécom & Abonnements"),
+    (("mobilität", "mobilitaet", "verkehr", "auto", "tanken", "bahn", "öpnv", "transport"), "Transports & Mobilité"),
+    (("versicherung", "gesundheit", "arzt", "apotheke", "krankenkasse"), "Assurances & Santé"),
+    (("steuer", "finanzamt", "abgaben", "gebühren", "gebuehren"), "Impôts & Taxes"),
+    (("shopping", "kleidung", "elektronik", "möbel", "moebel", "haushalt"), "Shopping & Maison"),
+    (("freizeit", "urlaub", "reise", "sport", "hobby", "kultur"), "Loisirs & Voyages"),
+    (("sparen", "investieren", "geldanlage", "wertpapier", "depot", "etf", "aktien"), "Épargne & Investissement"),
+    (("umbuchung", "übertrag", "uebertrag", "eigenüberweisung", "transfer"), "Virements internes"),
+]
+
+
+def map_finanzguru_category(hauptkategorie: str, unterkategorie: str = "") -> str | None:
+    combined = f"{hauptkategorie} {unterkategorie}".strip().lower()
+    if not combined:
+        return None
+    for keywords, target in FINANZGURU_CATEGORY_MAP:
+        if any(kw in combined for kw in keywords):
+            return target
+    return None
+
+
+def _parse_cell_date(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s[:10], fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_cell_amount(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return round(float(val), 2)
+    return round(parse_german_number(str(val)), 2)
+
+
+def _clean_iban(raw: Any) -> str:
+    if not raw:
+        return ""
+    return re.sub(r"\s+", "", str(raw)).upper()
+
+
+def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
+    """Parse a Finanzguru .xlsx workbook and return normalized transaction dicts."""
+    wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        # Prefer sheet named 'Buchungen' if present, else active / first sheet
+        sheet_name = wb.sheetnames[0]
+        for name in wb.sheetnames:
+            if "buchung" in name.lower() or "transact" in name.lower():
+                sheet_name = name
+                break
+        ws = wb[sheet_name]
+
+        rows_iter = ws.iter_rows(values_only=True)
+        headers: list[str] = []
+        header_found = False
+
+        header_hints = ("buchungstag", "buchungsdatum", "betrag", "verwendungszweck", "referenzkonto", "datum")
+        buffered_rows: list[tuple[Any, ...]] = []
+        for idx, row in enumerate(rows_iter):
+            vals = [("" if c is None else str(c).strip()) for c in row]
+            if not any(vals):
+                continue
+            if not header_found:
+                norm_line = " ".join(_normalize_header(v) for v in vals)
+                if sum(1 for h in header_hints if h in norm_line) >= 2:
+                    headers = [_normalize_header(v) for v in vals]
+                    header_found = True
+                    continue
+                if idx > 20:
+                    break
+            else:
+                buffered_rows.append(row)
+
+        if not header_found:
+            raise ValueError(
+                "En-têtes Finanzguru introuvables dans ce fichier .xlsx "
+                "(colonnes attendues : Buchungstag, Betrag, Referenzkonto, Verwendungszweck...)."
+            )
+
+        results: list[dict[str, Any]] = []
+        for row in buffered_rows:
+            row_map = {
+                headers[i]: row[i]
+                for i in range(min(len(headers), len(row)))
+                if headers[i]
+            }
+
+            def pick(*candidates: str, exclude: tuple[str, ...] = ()) -> Any:
+                for cand in candidates:
+                    for k, v in row_map.items():
+                        if cand in k and not any(ex in k for ex in exclude):
+                            if v is not None and str(v).strip() != "":
+                                return v
+                return None
+
+            booking_date = _parse_cell_date(
+                pick("buchungstag", "buchungsdatum", "datum", "booking_date", "date")
+            )
+            if not booking_date:
+                continue
+
+            amount = _parse_cell_amount(pick("betrag", "amount", "montant"))
+            if amount is None:
+                continue
+
+            value_date = _parse_cell_date(pick("wertstellung", "valuta", "value_date")) or booking_date
+            currency = str(pick("waehrung", "wahrung", "currency", "devise") or "EUR").strip().upper()[:3]
+
+            # Account identification (Referenzkonto vs Gegenkonto/Begünstigter)
+            account_iban = _clean_iban(
+                pick("iban_referenzkonto", "referenzkonto_iban", "konto_iban", "iban", exclude=("beguenstigt", "begunstigt", "auftraggeber", "gegen"))
+            )
+            account_name = str(
+                pick("name_referenzkonto", "referenzkonto", "kontoname", "konto", exclude=("iban", "stand", "gegen"))
+                or ""
+            ).strip()
+
+            counterparty = str(
+                pick(
+                    "beguenstigter",
+                    "begunstigter",
+                    "auftraggeber",
+                    "zahlungsempfaenger",
+                    "zahlungsempfanger",
+                    "empfaenger",
+                    "empfanger",
+                    "counterparty",
+                    "name",
+                    exclude=("referenzkonto", "konto", "iban"),
+                )
+                or ""
+            ).strip()
+
+            description = str(
+                pick("verwendungszweck", "buchungstext", "description", "notiz", "bemerkung") or ""
+            ).strip()
+            hauptkat = str(pick("analyse_hauptkategorie", "hauptkategorie", "kategorie", "category") or "").strip()
+            unterkat = str(pick("analyse_unterkategorie", "unterkategorie") or "").strip()
+            vertrag = str(pick("analyse_vertrag", "vertrag") or "").strip()
+
+            if vertrag and vertrag.lower() not in description.lower():
+                description = f"{description} | Vertrag: {vertrag}".strip(" |")
+
+            results.append(
+                {
+                    "booking_date": booking_date,
+                    "value_date": value_date,
+                    "amount": amount,
+                    "currency": currency,
+                    "counterparty": re.sub(r"\s+", " ", counterparty),
+                    "description": re.sub(r"\s+", " ", description),
+                    "account_iban": account_iban,
+                    "account_name": account_name,
+                    "hauptkategorie": hauptkat,
+                    "unterkategorie": unterkat,
+                    "vertrag": vertrag,
+                    "mapped_category": map_finanzguru_category(hauptkat, unterkat),
+                }
+            )
+        return results
+    finally:
+        wb.close()

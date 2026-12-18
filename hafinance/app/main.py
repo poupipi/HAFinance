@@ -19,6 +19,7 @@ from app.config import settings
 from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
 from app.database import db, make_hash, utc_now_iso
 from app.importers.csv_importer import parse_bank_csv
+from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_ing_pdf_bytes
 from app.importers.sg_cto import parse_sg_cto_csv
 from app.services.categorizer import CategorizerService
@@ -857,6 +858,169 @@ async def import_bank_csv(
         message=f"{imported} opération(s) CSV importée(s), {skipped} doublon(s).",
     )
     return {"imported": imported, "skipped": skipped, "parsed_count": len(txs)}
+
+
+@app.post("/api/imports/finanzguru-xlsx")
+async def import_finanzguru_xlsx(
+    file: UploadFile = File(...),
+    fallback_account_id: int | None = Form(None),
+    auto_create_accounts: bool = Form(True),
+) -> dict[str, Any]:
+    import json as _json
+
+    raw = await file.read()
+    fname = file.filename or "finanzguru.xlsx"
+    safe_name = f"fg_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+    (settings.imports_dir / safe_name).write_bytes(raw)
+
+    try:
+        txs = parse_finanzguru_xlsx(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    categorizer = CategorizerService(db)
+    imported = 0
+    skipped = 0
+    accounts_created = 0
+    routed_accounts: dict[str, int] = {}
+    now = utc_now_iso()
+
+    with db.session() as conn:
+        # Build lookup maps for existing accounts (by normalized IBAN and by lowercase name)
+        existing_accounts = conn.execute("SELECT id, name, iban, institution FROM accounts").fetchall()
+        iban_to_id: dict[str, int] = {}
+        name_to_id: dict[str, int] = {}
+        for a in existing_accounts:
+            if a["iban"]:
+                iban_to_id["".join(a["iban"].split()).upper()] = a["id"]
+            name_to_id[a["name"].strip().lower()] = a["id"]
+
+        # Category name -> id map
+        cat_name_to_id = {
+            r["name"]: r["id"]
+            for r in conn.execute("SELECT id, name FROM categories").fetchall()
+        }
+
+        # Preload counts of Enable Banking synced transactions per (account_id, booking_date, amount)
+        # so overlapping Finanzguru history never duplicates live DSP2 transactions
+        eb_overlap_remaining: dict[tuple[int, str, str], int] = {}
+        for r in conn.execute(
+            "SELECT account_id, booking_date, amount, COUNT(*) AS cnt "
+            "FROM transactions WHERE external_id IS NOT NULL GROUP BY account_id, booking_date, amount"
+        ).fetchall():
+            eb_overlap_remaining[(r["account_id"], r["booking_date"], f"{float(r['amount']):.2f}")] = int(r["cnt"])
+
+        for tx in txs:
+            acc_iban = tx["account_iban"]
+            acc_name = tx["account_name"]
+            target_account_id: int | None = None
+
+            if acc_iban and acc_iban in iban_to_id:
+                target_account_id = iban_to_id[acc_iban]
+            elif acc_name and acc_name.lower() in name_to_id:
+                target_account_id = name_to_id[acc_name.lower()]
+            elif fallback_account_id is not None and not acc_iban:
+                target_account_id = fallback_account_id
+            elif auto_create_accounts and (acc_iban or acc_name):
+                display_name = acc_name or f"Compte {acc_iban[-6:]}"
+                institution = "DKB" if "dkb" in display_name.lower() else ("ING" if "ing" in display_name.lower() else "Import Finanzguru")
+                c_acc = conn.execute(
+                    """
+                    INSERT INTO accounts (name, institution, account_type, iban, currency, balance, balance_updated_at, created_at)
+                    VALUES (?, ?, 'checking', ?, ?, 0.0, ?, ?)
+                    """,
+                    (display_name, institution, acc_iban, tx["currency"], now, now),
+                )
+                target_account_id = int(c_acc.lastrowid)
+                accounts_created += 1
+                if acc_iban:
+                    iban_to_id[acc_iban] = target_account_id
+                name_to_id[display_name.lower()] = target_account_id
+            elif fallback_account_id is not None:
+                target_account_id = fallback_account_id
+
+            if target_account_id is None:
+                skipped += 1
+                continue
+
+            # Overlap check against live Enable Banking transactions
+            overlap_key = (target_account_id, tx["booking_date"], f"{tx['amount']:.2f}")
+            if eb_overlap_remaining.get(overlap_key, 0) > 0:
+                eb_overlap_remaining[overlap_key] -= 1
+                skipped += 1
+                continue
+
+            cat_id = (
+                cat_name_to_id.get(tx["mapped_category"])
+                if tx["mapped_category"]
+                else None
+            )
+            if not cat_id:
+                cat_id = categorizer.match_category_id(tx["counterparty"], tx["description"], tx["amount"])
+
+            h = make_hash(
+                "fg_xlsx",
+                target_account_id,
+                tx["booking_date"],
+                f"{tx['amount']:.2f}",
+                tx["counterparty"],
+                tx["description"],
+            )
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO transactions
+                    (account_id, dedup_hash, booking_date, value_date, amount, currency,
+                     counterparty, description, category_id, status, raw_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?, ?)
+                """,
+                (
+                    target_account_id,
+                    h,
+                    tx["booking_date"],
+                    tx["value_date"],
+                    tx["amount"],
+                    tx["currency"],
+                    tx["counterparty"],
+                    tx["description"],
+                    cat_id,
+                    _json.dumps(
+                        {
+                            "source": "finanzguru_xlsx",
+                            "hauptkategorie": tx["hauptkategorie"],
+                            "unterkategorie": tx["unterkategorie"],
+                            "vertrag": tx["vertrag"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+            if cur.rowcount > 0:
+                imported += 1
+                label = acc_name or acc_iban or f"Compte #{target_account_id}"
+                routed_accounts[label] = routed_accounts.get(label, 0) + 1
+            else:
+                skipped += 1
+
+    msg = f"{imported} opération(s) Finanzguru importée(s), {skipped} doublon(s)"
+    if accounts_created:
+        msg += f", {accounts_created} compte(s) créé(s)"
+    db.log_sync_run(
+        source="finanzguru_xlsx",
+        status="success" if txs else "warning",
+        items_imported=imported,
+        items_skipped=skipped,
+        message=msg,
+        details={"routed_accounts": routed_accounts, "accounts_created": accounts_created},
+    )
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "parsed_count": len(txs),
+        "accounts_created": accounts_created,
+        "routed_accounts": routed_accounts,
+        "message": msg,
+    }
 
 
 # ------------------------------------------------------------------

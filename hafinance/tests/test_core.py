@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.connectors.enable_banking import EnableBankingConnector
 from app.database import Database
 from app.importers.csv_importer import parse_bank_csv
+from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_german_number, parse_ing_text
 from app.importers.sg_cto import parse_sg_cto_csv
 from app.services.loan_engine import compute_amortization_schedule
@@ -193,3 +194,73 @@ def test_api_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         dash2 = client.get("/api/dashboard").json()
         assert dash2["has_demo_data"] is False
         assert len(dash2["accounts"]) == 0
+
+
+def test_finanzguru_xlsx_parser_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import io
+    from openpyxl import Workbook
+    import app.main as main_mod
+    from app.config import settings
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Buchungen"
+    ws.append([
+        "Buchungstag", "Name Referenzkonto", "IBAN Referenzkonto", "Betrag", "Waehrung",
+        "Beguenstigter/Auftraggeber", "Verwendungszweck", "Analyse-Hauptkategorie",
+        "Analyse-Unterkategorie", "Analyse-Vertrag",
+    ])
+    ws.append([
+        date(2026, 10, 15), "DKB Perso", "DE89 3704 0044 0532 0130 00", -64.80, "EUR",
+        "REWE Markt", "Einkauf Berlin", "Lebensmittel", "Supermarkt", "",
+    ])
+    ws.append([
+        date(2026, 10, 28), "DKB Perso", "DE89 3704 0044 0532 0130 00", 4200.00, "EUR",
+        "Arbeitgeber GmbH", "Gehalt Oktober", "Gehalt", "Lohn", "",
+    ])
+    ws.append([
+        date(2026, 10, 5), "DKB Commun", "DE75 5121 0800 1245 1261 99", -125.00, "EUR",
+        "Vattenfall", "Abschlag Strom", "Energie", "Strom", "Vattenfall Strom",
+    ])
+    buf = io.BytesIO()
+    wb.save(buf)
+    xlsx_bytes = buf.getvalue()
+
+    parsed = parse_finanzguru_xlsx(xlsx_bytes)
+    assert len(parsed) == 3
+    assert parsed[0]["account_iban"] == "DE89370400440532013000"
+    assert parsed[0]["mapped_category"] == "Courses & Alimentation"
+    assert parsed[1]["mapped_category"] == "Salaire & Revenus"
+    assert "Vertrag: Vattenfall Strom" in parsed[2]["description"]
+
+    test_db = Database(tmp_path / "fg_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(settings, "imports_dir", tmp_path / "imports")
+    (tmp_path / "imports").mkdir()
+
+    # Pre-create one DKB account with an Enable Banking synced tx on 2026-10-15 (-64.80) to test overlap dedup
+    with test_db.session() as conn:
+        c = conn.execute(
+            "INSERT INTO accounts (external_id, name, institution, account_type, iban, currency, balance, created_at) "
+            "VALUES ('eb:acc1', 'DKB Giro 1', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 1000, '2026-12-01T00:00:00Z')"
+        )
+        acc1_id = c.lastrowid
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, created_at) "
+            "VALUES (?, 'eb_ref_999', 'eb_hash_999', '2026-10-15', -64.80, 'EUR', 'REWE', 'Einkauf', 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc1_id,),
+        )
+
+    with TestClient(main_mod.app) as client:
+        resp = client.post(
+            "/api/imports/finanzguru-xlsx",
+            files={"file": ("finanzguru_export.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        # 1 skipped due to Enable Banking overlap, 2 imported across 2 accounts (1 existing + 1 auto-created)
+        assert body["imported"] == 2
+        assert body["skipped"] == 1
+        assert body["accounts_created"] == 1
+

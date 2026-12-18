@@ -101,6 +101,13 @@ export const api = {
     fd.append("file", file);
     return apiRequest("api/imports/bank-csv", { method: "POST", body: fd });
   },
+  importFinanzguruXlsx: (file, fallbackAccountId = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (fallbackAccountId) fd.append("fallback_account_id", String(fallbackAccountId));
+    fd.append("auto_create_accounts", "true");
+    return apiRequest("api/imports/finanzguru-xlsx", { method: "POST", body: fd });
+  },
 
   loans: () => apiRequest("api/loans"),
   createLoan: (payload) => apiRequest("api/loans", { method: "POST", body: payload }),

@@ -751,19 +751,21 @@ async function renderSync() {
       </div>
 
       <div class="card">
-        <div class="section-header"><h3>4. Historique CSV (Finanzguru / DKB)</h3></div>
+        <div class="section-header"><h3>4. Historique Finanzguru (.xlsx) / DKB (.csv)</h3></div>
         <p class="muted" style="font-size:0.82rem;margin-top:0;">
-          Importe ton historique Finanzguru ou DKB CSV avec dédoublonnage et catégorisation automatiques.
+          Importe directement ton export Excel <strong>Finanzguru (.xlsx)</strong> (routage auto par IBAN + catégories + anti-doublon Enable Banking) ou un CSV DKB.
         </p>
-        ${
-          checkAccOpts
-            ? `<form id="form-bank-csv">
-          <div class="field" style="margin-bottom:8px;"><label>Compte courant cible</label><select name="account_id">${checkAccOpts}</select></div>
-          <div class="dropzone"><input type="file" name="file" accept=".csv" required /></div>
-          <button class="btn btn-sm full-width" type="submit">📥 Importer CSV bancaire</button>
-        </form>`
-            : `<div class="muted" style="font-size:0.83rem;">Crée ou connecte d'abord un compte courant DKB.</div>`
-        }
+        <form id="form-bank-history">
+          <div class="field" style="margin-bottom:8px;">
+            <label>Compte cible (pour .xlsx Finanzguru : auto par IBAN par défaut)</label>
+            <select name="account_id">
+              <option value="">✨ Auto par IBAN (recommandé pour Finanzguru .xlsx)</option>
+              ${checkAccOpts}
+            </select>
+          </div>
+          <div class="dropzone"><input type="file" name="file" accept=".xlsx,.csv" required /></div>
+          <button class="btn btn-sm full-width" type="submit">📥 Importer Finanzguru (.xlsx) / CSV</button>
+        </form>
       </div>
     </div>
 
@@ -951,13 +953,27 @@ async function renderSync() {
     renderSync();
   });
 
-  document.getElementById("form-bank-csv")?.addEventListener("submit", async (e) => {
+  document.getElementById("form-bank-history")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const accId = e.target.querySelector("select").value;
     const file = e.target.querySelector("input[type=file]").files[0];
-    const res = await api.importBankCsv(accId, file);
-    toast(`${res.imported} opération(s) CSV importée(s), ${res.skipped} doublon(s).`, "success");
-    renderSync();
+    if (!file) return;
+    try {
+      if (file.name.toLowerCase().endsWith(".xlsx")) {
+        const res = await api.importFinanzguruXlsx(file, accId);
+        toast(res.message, "success");
+      } else {
+        if (!accId) {
+          toast("Sélectionne un compte cible pour un import CSV.", "error");
+          return;
+        }
+        const res = await api.importBankCsv(accId, file);
+        toast(`${res.imported} opération(s) CSV importée(s), ${res.skipped} doublon(s).`, "success");
+      }
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
 
   document.getElementById("form-new-account")?.addEventListener("submit", async (e) => {
