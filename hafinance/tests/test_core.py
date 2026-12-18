@@ -17,6 +17,7 @@ from app.importers.csv_importer import parse_bank_csv
 from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_german_number, parse_ing_text
 from app.importers.sg_cto import parse_sg_cto_csv
+from app.services.ai_categorizer import GeminiCategorizerService, anonymize_text
 from app.services.loan_engine import compute_amortization_schedule
 
 
@@ -355,5 +356,75 @@ def test_amazon_csv_parser_and_reconciliation(tmp_path: Path, monkeypatch: pytes
         remaining_accs = client.get("/api/accounts").json()
         assert len(remaining_accs) == 1
         assert remaining_accs[0]["tx_count"] == 2
+
+
+def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+
+    cleaned = anonymize_text(
+        "SEPA Lastschrift DE89 3704 0044 0532 0130 00 EREF+987654321 MREF+12345 "
+        "15.11.2026 49,90 EUR test@example.com 304-1111111-2222222 ROSSMANN Filiale 123456"
+    )
+    assert "DE89" not in cleaned
+    assert "test@example.com" not in cleaned
+    assert "304-1111111-2222222" not in cleaned
+    assert "15.11.2026" not in cleaned
+    assert "49,90" not in cleaned
+    assert "ROSSMANN" in cleaned
+
+    test_db = Database(tmp_path / "ai_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 1000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+        conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'ai1', '2026-11-10', -24.50, 'EUR', 'DECATHLON DEUTSCHLAND', 'Kartenzahlung 10.11.2026', ?, 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc_id, uncat_id),
+        )
+
+    def fake_call_gemini(self, prompt: str):
+        assert "10.11.2026" not in prompt
+        assert "24.50" not in prompt
+        assert "DECATHLON" in prompt
+        return [{"id": 0, "category": "Loisirs & Voyages", "confidence": "high", "rule_pattern": "DECATHLON"}]
+
+    monkeypatch.setattr(GeminiCategorizerService, "_call_gemini", fake_call_gemini)
+
+    with TestClient(main_mod.app) as client:
+        cfg = client.post("/api/ai/config", json={"api_key": "AIzaSyFakeTestKey123456", "model": "gemini-2.5-flash"}).json()
+        assert cfg["configured"] is True
+        assert "AIzaSy" in cfg["key_masked"]
+
+        prev = client.post("/api/ai/categorize/preview").json()
+        assert len(prev["proposals"]) == 1
+        p0 = prev["proposals"][0]
+        assert p0["suggested_category_name"] == "Loisirs & Voyages"
+        assert p0["rule_pattern"] == "DECATHLON"
+
+        applied = client.post(
+            "/api/ai/categorize/apply",
+            json={
+                "items": [
+                    {
+                        "tx_ids": p0["tx_ids"],
+                        "category_id": p0["suggested_category_id"],
+                        "create_rule": True,
+                        "rule_pattern": "DECATHLON",
+                        "rule_name": "IA: DECATHLON",
+                    }
+                ]
+            },
+        ).json()
+        assert applied["updated_transactions"] == 1
+        assert applied["created_rules"] == 1
+        assert client.get("/api/ai/status").json()["uncategorized_count"] == 0
+
 
 

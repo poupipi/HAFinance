@@ -88,10 +88,17 @@ export const api = {
     apiRequest(`api/transactions/${txId}`, { method: "PATCH", body: { category_id: Number(categoryId) } }),
 
   categories: () => apiRequest("api/categories"),
+  createCategory: (payload) => apiRequest("api/categories", { method: "POST", body: payload }),
   rules: () => apiRequest("api/rules"),
   createRule: (payload) => apiRequest("api/rules", { method: "POST", body: payload }),
   deleteRule: (id) => apiRequest(`api/rules/${id}`, { method: "DELETE" }),
   applyRules: () => apiRequest("api/rules/apply", { method: "POST" }),
+
+  aiStatus: () => apiRequest("api/ai/status"),
+  aiSaveConfig: (payload) => apiRequest("api/ai/config", { method: "POST", body: payload }),
+  aiClearKey: () => apiRequest("api/ai/key", { method: "DELETE" }),
+  aiPreview: (maxGroups = 35) => apiRequest(`api/ai/categorize/preview?max_groups=${maxGroups}`, { method: "POST" }),
+  aiApply: (items) => apiRequest("api/ai/categorize/apply", { method: "POST", body: { items } }),
 
   ebStatus: () => apiRequest("api/enablebanking/status"),
   ebSaveConfig: (payload) => apiRequest("api/enablebanking/config", { method: "POST", body: payload }),

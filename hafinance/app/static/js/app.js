@@ -189,8 +189,11 @@ async function renderDashboard() {
 async function renderTransactions() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
-  actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-tx-import">📥 Importer CSV</button>`;
+  actions.innerHTML = `
+    <button class="btn btn-sm" id="btn-tx-go-ai">🤖 Catégoriser par IA</button>
+    <button class="btn btn-secondary btn-sm" id="btn-tx-import">📥 Importer</button>`;
   document.getElementById("btn-tx-import")?.addEventListener("click", () => switchTab("sync"));
+  document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => switchTab("sync"));
 
   const [accounts, categories, txResp] = await Promise.all([
     api.accounts(),
@@ -619,13 +622,14 @@ async function renderSync() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = "";
 
-  const [ebStatus, ebConns, accounts, categories, rules, syncRuns] = await Promise.all([
+  const [ebStatus, ebConns, accounts, categories, rules, syncRuns, aiStatus] = await Promise.all([
     api.ebStatus(),
     api.ebConnections(),
     api.accounts(),
     api.categories(),
     api.rules(),
     api.syncRuns(),
+    api.aiStatus(),
   ]);
 
   const checkAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
@@ -782,6 +786,43 @@ async function renderSync() {
         <input type="file" name="file" accept=".csv,.txt" required style="flex:1 1 260px;" />
         <button class="btn btn-sm" type="submit">📦 Importer & Rapprocher Amazon CSV</button>
       </form>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h3>6. Catégorisation IA — Gemini anonymisé</h3>
+        <span class="badge ${aiStatus.configured ? "badge-investment" : "badge-loan"}">
+          ${aiStatus.configured ? `✓ Clé configurée (${esc(aiStatus.key_masked)})` : "Clé API non configurée"}
+        </span>
+      </div>
+      <p class="muted" style="font-size:0.83rem;margin-top:0;">
+        <strong>Confidentialité stricte :</strong> avant tout appel Gemini, HAFinance supprime localement les IBAN, références, e-mails, dates et montants exacts.
+        Seuls les noms de marchands/produits anonymisés et le sens (dépense/revenu) sont envoyés.
+        <strong>${aiStatus.uncategorized_count} opération(s)</strong> actuellement non catégorisée(s).
+      </p>
+
+      <form id="form-ai-config" class="form-grid" style="align-items:end;">
+        <div class="field">
+          <label>Clé API Google AI Studio (Gemini) — stockée uniquement sur ton Pi</label>
+          <input type="password" name="api_key" placeholder="${aiStatus.configured ? "Laisser vide pour garder la clé actuelle" : "AIzaSy..."}" />
+        </div>
+        <div class="field">
+          <label>Modèle Gemini</label>
+          <select name="model">
+            <option value="gemini-2.5-flash" ${aiStatus.model === "gemini-2.5-flash" ? "selected" : ""}>gemini-2.5-flash (recommandé)</option>
+            <option value="gemini-2.5-flash-lite" ${aiStatus.model === "gemini-2.5-flash-lite" ? "selected" : ""}>gemini-2.5-flash-lite (ultra rapide)</option>
+            <option value="gemini-2.0-flash" ${aiStatus.model === "gemini-2.0-flash" ? "selected" : ""}>gemini-2.0-flash</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" type="submit">Enregistrer clé & modèle</button>
+          <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
+            🤖 Analyser les non-classés (${Math.min(35, aiStatus.uncategorized_count)} groupes max)
+          </button>
+        </div>
+      </form>
+
+      <div id="ai-preview-box" class="hidden" style="margin-top:14px;"></div>
     </div>
 
     <div class="card" style="margin-bottom:20px;">
@@ -1067,6 +1108,102 @@ async function renderSync() {
       renderSync();
     } catch (err) {
       toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-ai-config")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api.aiSaveConfig({ api_key: fd.get("api_key") || null, model: fd.get("model") });
+      toast("Configuration Gemini enregistrée localement.", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  let currentAiProposals = [];
+  document.getElementById("btn-ai-preview")?.addEventListener("click", async (e) => {
+    const btn = e.target;
+    const box = document.getElementById("ai-preview-box");
+    btn.disabled = true;
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="muted" style="padding:14px;">🤖 Analyse anonymisée par Gemini en cours...</div>`;
+    try {
+      const res = await api.aiPreview(35);
+      currentAiProposals = res.proposals || [];
+      if (!currentAiProposals.length) {
+        box.innerHTML = `<div class="muted">${esc(res.message)}</div>`;
+        return;
+      }
+      const rows = currentAiProposals
+        .map((p, idx) => {
+          const opts = categories
+            .map((c) => `<option value="${c.id}" ${c.id === p.suggested_category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+            .join("");
+          return `
+          <tr>
+            <td><input type="checkbox" class="ai-chk-apply" data-idx="${idx}" checked style="width:auto;" /></td>
+            <td>
+              <div style="font-weight:600;">${esc(p.anon_counterparty || "—")}</div>
+              <div class="muted" style="font-size:0.76rem;max-width:300px;overflow:hidden;text-overflow:ellipsis;">${esc(p.anon_description)}</div>
+            </td>
+            <td class="num"><span class="badge">${p.tx_count} op.</span></td>
+            <td><select class="ai-cat-sel" data-idx="${idx}" style="min-width:155px;padding:4px 6px;">${opts}</select></td>
+            <td>
+              ${
+                p.rule_pattern
+                  ? `<label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;cursor:pointer;">
+                      <input type="checkbox" class="ai-chk-rule" data-idx="${idx}" checked style="width:auto;" />
+                      <code>${esc(p.rule_pattern)}</code>
+                    </label>`
+                  : `<span class="muted" style="font-size:0.76rem;">—</span>`
+              }
+            </td>
+          </tr>`;
+        })
+        .join("");
+
+      box.innerHTML = `
+        <div class="section-header" style="margin-bottom:8px;">
+          <span class="muted" style="font-size:0.84rem;">${esc(res.message)} Vérifie les propositions puis valide :</span>
+          <button class="btn btn-success btn-sm" id="btn-ai-apply">✓ Appliquer la sélection</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>OK</th><th>Marchand / Libellé anonymisé</th><th class="num">Nb</th><th>Catégorie proposée</th><th>Créer règle auto</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+
+      document.getElementById("btn-ai-apply")?.addEventListener("click", async () => {
+        const itemsToApply = [];
+        currentAiProposals.forEach((p, idx) => {
+          const chk = box.querySelector(`.ai-chk-apply[data-idx="${idx}"]`);
+          if (!chk || !chk.checked) return;
+          const catSel = box.querySelector(`.ai-cat-sel[data-idx="${idx}"]`);
+          const ruleChk = box.querySelector(`.ai-chk-rule[data-idx="${idx}"]`);
+          itemsToApply.push({
+            tx_ids: p.tx_ids,
+            category_id: Number(catSel.value),
+            create_rule: Boolean(ruleChk && ruleChk.checked),
+            rule_pattern: p.rule_pattern || "",
+            rule_name: `IA: ${p.rule_pattern || p.anon_counterparty}`,
+          });
+        });
+        const applyRes = await api.aiApply(itemsToApply);
+        toast(
+          `${applyRes.updated_transactions} opération(s) catégorisée(s) et ${applyRes.created_rules} règle(s) créée(s) !`,
+          "success"
+        );
+        renderSync();
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
     }
   });
 

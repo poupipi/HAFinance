@@ -23,6 +23,7 @@ from app.importers.csv_importer import parse_bank_csv
 from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_ing_pdf_bytes
 from app.importers.sg_cto import parse_sg_cto_csv
+from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
 from app.services.categorizer import CategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
 from app.services.ha_notifier import HomeAssistantNotifier
@@ -164,6 +165,29 @@ class AccountCreate(BaseModel):
 
 class TransactionCategoryPatch(BaseModel):
     category_id: int
+
+
+class CategoryCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    kind: str = Field("expense", pattern="^(expense|income|transfer|investment)$")
+    color: str = "#3b82f6"
+
+
+class AIConfigPayload(BaseModel):
+    api_key: str | None = None
+    model: str | None = None
+
+
+class AIApplyItem(BaseModel):
+    tx_ids: list[int]
+    category_id: int
+    create_rule: bool = False
+    rule_pattern: str = ""
+    rule_name: str = ""
+
+
+class AIApplyPayload(BaseModel):
+    items: list[AIApplyItem]
 
 
 class RuleCreate(BaseModel):
@@ -520,6 +544,55 @@ def list_categories() -> list[dict[str, Any]]:
     with db.session() as conn:
         rows = conn.execute("SELECT * FROM categories ORDER BY kind, name").fetchall()
     return [dict(r) for r in rows]
+
+
+@app.post("/api/categories")
+def create_category(payload: CategoryCreate) -> dict[str, Any]:
+    with db.session() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO categories (name, kind, color, icon) VALUES (?, ?, ?, 'tag')",
+                (payload.name.strip(), payload.kind, payload.color.strip() or "#3b82f6"),
+            )
+            row = conn.execute("SELECT * FROM categories WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Impossible de créer la catégorie : {exc}") from exc
+
+
+# ------------------------------------------------------------------
+# Gemini AI Anonymized Categorizer
+# ------------------------------------------------------------------
+@app.get("/api/ai/status")
+def ai_status() -> dict[str, Any]:
+    return GeminiCategorizerService(db).get_status()
+
+
+@app.post("/api/ai/config")
+def ai_save_config(payload: AIConfigPayload) -> dict[str, Any]:
+    svc = GeminiCategorizerService(db)
+    svc.save_config(api_key=payload.api_key, model=payload.model)
+    return svc.get_status()
+
+
+@app.delete("/api/ai/key")
+def ai_clear_key() -> dict[str, Any]:
+    svc = GeminiCategorizerService(db)
+    svc.clear_api_key()
+    return svc.get_status()
+
+
+@app.post("/api/ai/categorize/preview")
+def ai_categorize_preview(max_groups: int = Query(35, ge=1, le=80)) -> dict[str, Any]:
+    try:
+        return GeminiCategorizerService(db).preview_categorization(max_groups=max_groups)
+    except AICategorizerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/categorize/apply")
+def ai_categorize_apply(payload: AIApplyPayload) -> dict[str, int]:
+    return GeminiCategorizerService(db).apply_proposals([i.model_dump() for i in payload.items])
 
 
 @app.get("/api/rules")
