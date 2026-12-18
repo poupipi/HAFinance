@@ -454,4 +454,84 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         assert prev_empty_year["total_groups"] == 0
 
 
+def test_recurring_weekly_monthly_yearly_and_confirm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "rec_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 3000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+
+        rows = [
+            # Weekly (4 consecutive weeks)
+            ("w1", "2026-11-02", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w2", "2026-11-09", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w3", "2026-11-16", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w4", "2026-11-23", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            # Monthly (3 consecutive months)
+            ("m1", "2026-09-05", -17.99, "Netflix International", "Abo Streaming"),
+            ("m2", "2026-10-05", -17.99, "Netflix International", "Abo Streaming"),
+            ("m3", "2026-11-05", -17.99, "Netflix International", "Abo Streaming"),
+            # Yearly (2 consecutive years)
+            ("y1", "2025-03-10", -120.00, "ADAC Mitgliedschaft", "Jahresbeitrag ADAC"),
+            ("y2", "2026-03-10", -120.00, "ADAC Mitgliedschaft", "Jahresbeitrag ADAC"),
+        ]
+        for h, dt, amt, cp, desc in rows:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, 'BOOK', '2026-12-01T00:00:00Z')",
+                (acc_id, h, dt, amt, cp, desc, uncat_id),
+            )
+
+    with TestClient(main_mod.app) as client:
+        ov = client.get("/api/recurring").json()
+        by_freq = {p["frequency"]: p for p in ov["proposals"]}
+        assert "weekly" in by_freq
+        assert "monthly" in by_freq
+        assert "yearly" in by_freq
+        assert by_freq["monthly"]["suggested_category_name"] == "Télécom & Abonnements"
+        assert by_freq["yearly"]["suggested_category_name"] == "Assurances & Santé"
+
+        # Confirm the yearly item -> should classify its 2 transactions + create a rule
+        y_prop = by_freq["yearly"]
+        conf = client.post(
+            "/api/recurring/confirm",
+            json={
+                "name": y_prop["name"],
+                "match_pattern": y_prop["match_pattern"],
+                "frequency": "yearly",
+                "expected_amount": y_prop["expected_amount"],
+                "category_id": y_prop["suggested_category_id"],
+                "last_date": y_prop["last_date"],
+                "occurrences": y_prop["occurrences"],
+                "tx_ids": y_prop["tx_ids"],
+                "apply_category": True,
+                "create_rule": True,
+            },
+        ).json()
+        assert conf["categorized_transactions"] == 2
+        assert conf["rule_created"] is True
+
+        # Ignore the weekly item -> should disappear from proposals
+        w_prop = by_freq["weekly"]
+        client.post(
+            "/api/recurring/ignore",
+            json={"name": w_prop["name"], "match_pattern": w_prop["match_pattern"], "frequency": "weekly"},
+        )
+
+        ov2 = client.get("/api/recurring").json()
+        assert len(ov2["confirmed"]) == 1
+        assert ov2["summary"]["monthly_total"] == pytest.approx(10.0, rel=1e-2)  # 120 / 12
+        assert len(ov2["ignored"]) == 1
+        assert len(ov2["proposals"]) == 1  # only monthly left
+
+
+
 

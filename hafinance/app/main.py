@@ -29,6 +29,7 @@ from app.services.demo_seed import clear_demo_data, seed_demo_data
 from app.services.ha_notifier import HomeAssistantNotifier
 from app.services.loan_engine import LoanService
 from app.services.market_prices import MarketPriceService
+from app.services.recurring import RecurringService
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -194,6 +195,26 @@ class AIApplyPayload(BaseModel):
     items: list[AIApplyItem]
 
 
+class RecurringConfirmPayload(BaseModel):
+    name: str
+    match_pattern: str
+    frequency: str = Field("monthly", pattern="^(weekly|monthly|quarterly|yearly)$")
+    expected_amount: float = Field(..., ge=0)
+    category_id: int | None = None
+    last_date: str | None = None
+    occurrences: int = 0
+    tx_ids: list[int] | None = None
+    apply_category: bool = True
+    create_rule: bool = True
+    notes: str = ""
+
+
+class RecurringIgnorePayload(BaseModel):
+    name: str
+    match_pattern: str
+    frequency: str = Field("monthly", pattern="^(weekly|monthly|quarterly|yearly)$")
+
+
 class RuleCreate(BaseModel):
     name: str
     pattern: str
@@ -348,7 +369,7 @@ def get_dashboard() -> dict[str, Any]:
         ]
         has_demo = conn.execute("SELECT COUNT(*) FROM accounts WHERE is_demo = 1").fetchone()[0] > 0
 
-    recurring = CategorizerService(db).detect_recurring()
+    rec_overview = RecurringService(db).get_overview()
     expiring = EnableBankingConnector(db).get_expiring_connections(within_days=14)
 
     return {
@@ -357,12 +378,44 @@ def get_dashboard() -> dict[str, Any]:
         "monthly_cashflow": monthly_cashflow,
         "active_month": latest_month,
         "category_breakdown": [dict(r) for r in cat_rows],
-        "recurring": recurring,
+        "recurring": rec_overview["confirmed"],
+        "recurring_proposals_count": rec_overview["summary"]["proposals_count"],
+        "recurring_monthly_total": rec_overview["summary"]["monthly_total"],
         "snapshots": snapshots,
         "expiring_connections": expiring,
         "has_demo_data": has_demo,
         "is_haos": settings.is_haos,
     }
+
+
+# ------------------------------------------------------------------
+# Recurring Expenses (Weekly / Monthly / Quarterly / Yearly + Confirm)
+# ------------------------------------------------------------------
+@app.get("/api/recurring")
+def get_recurring() -> dict[str, Any]:
+    return RecurringService(db).get_overview()
+
+
+@app.post("/api/recurring/confirm")
+def confirm_recurring(payload: RecurringConfirmPayload) -> dict[str, Any]:
+    return RecurringService(db).confirm_item(**payload.model_dump())
+
+
+@app.post("/api/recurring/ignore")
+def ignore_recurring(payload: RecurringIgnorePayload) -> dict[str, Any]:
+    return RecurringService(db).ignore_item(
+        name=payload.name,
+        match_pattern=payload.match_pattern,
+        frequency=payload.frequency,
+    )
+
+
+@app.delete("/api/recurring/{item_id}")
+def delete_recurring(item_id: int) -> dict[str, Any]:
+    deleted = RecurringService(db).delete_item(item_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Dépense récurrente introuvable")
+    return {"deleted": True}
 
 
 # ------------------------------------------------------------------

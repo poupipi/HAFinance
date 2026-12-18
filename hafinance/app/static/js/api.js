@@ -108,6 +108,11 @@ export const api = {
     ),
   aiApply: (items) => apiRequest("api/ai/categorize/apply", { method: "POST", body: { items } }),
 
+  recurring: () => apiRequest("api/recurring"),
+  recurringConfirm: (payload) => apiRequest("api/recurring/confirm", { method: "POST", body: payload }),
+  recurringIgnore: (payload) => apiRequest("api/recurring/ignore", { method: "POST", body: payload }),
+  recurringDelete: (id) => apiRequest(`api/recurring/${id}`, { method: "DELETE" }),
+
   ebStatus: () => apiRequest("api/enablebanking/status"),
   ebSaveConfig: (payload) => apiRequest("api/enablebanking/config", { method: "POST", body: payload }),
   ebUploadKey: (file) => {

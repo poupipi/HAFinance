@@ -207,6 +207,23 @@ CREATE TABLE IF NOT EXISTS amazon_orders (
 
 CREATE INDEX IF NOT EXISTS idx_amazon_order_id ON amazon_orders(order_id);
 CREATE INDEX IF NOT EXISTS idx_amazon_date ON amazon_orders(order_date DESC);
+
+CREATE TABLE IF NOT EXISTS recurring_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    match_pattern TEXT NOT NULL UNIQUE,
+    frequency TEXT NOT NULL CHECK(frequency IN ('weekly', 'monthly', 'quarterly', 'yearly')),
+    expected_amount REAL NOT NULL DEFAULT 0.0,
+    monthly_equivalent REAL NOT NULL DEFAULT 0.0,
+    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed', 'ignored')),
+    last_date TEXT,
+    next_expected_date TEXT,
+    occurrences INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 DEFAULT_CATEGORIES = [
