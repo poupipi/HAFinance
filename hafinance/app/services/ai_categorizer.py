@@ -101,12 +101,30 @@ class GeminiCategorizerService:
                 (uncat_id,),
             ).fetchone()[0]
             total_count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            years = [
+                {"period": r["y"], "count": int(r["cnt"])}
+                for r in conn.execute(
+                    "SELECT substr(booking_date, 1, 4) AS y, COUNT(*) AS cnt "
+                    "FROM transactions GROUP BY y ORDER BY y DESC"
+                ).fetchall()
+                if r["y"]
+            ]
+            months = [
+                {"period": r["m"], "count": int(r["cnt"])}
+                for r in conn.execute(
+                    "SELECT substr(booking_date, 1, 7) AS m, COUNT(*) AS cnt "
+                    "FROM transactions GROUP BY m ORDER BY m DESC LIMIT 36"
+                ).fetchall()
+                if r["m"]
+            ]
         return {
             "configured": bool(key),
             "key_masked": masked,
             "model": self.get_model(),
             "uncategorized_count": int(uncat_count),
             "total_transactions": int(total_count),
+            "available_years": years,
+            "available_months": months,
         }
 
     def list_available_models(self) -> list[str]:
@@ -133,33 +151,39 @@ class GeminiCategorizerService:
         scope: str = "uncategorized",
         offset: int = 0,
         max_groups: int = 35,
+        period: str = "",
     ) -> tuple[list[dict[str, Any]], int]:
+        period = (period or "").strip()
+        clauses = ["1=1"]
+        params: list[Any] = []
+
+        if len(period) == 4 and period.isdigit():
+            clauses.append("substr(t.booking_date, 1, 4) = ?")
+            params.append(period)
+        elif len(period) == 7 and period[4] == "-":
+            clauses.append("substr(t.booking_date, 1, 7) = ?")
+            params.append(period)
+
         with self.db.session() as conn:
-            if scope == "all":
-                rows = conn.execute(
-                    """
-                    SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
-                           COALESCE(c.name, 'Non catégorisé') AS current_category
-                    FROM transactions t
-                    LEFT JOIN categories c ON t.category_id = c.id
-                    ORDER BY t.booking_date DESC
-                    LIMIT 10000
-                    """
-                ).fetchall()
-            else:
+            if scope != "all":
                 uncat_row = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()
                 uncat_id = uncat_row["id"] if uncat_row else -1
-                rows = conn.execute(
-                    """
-                    SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
-                           'Non catégorisé' AS current_category
-                    FROM transactions t
-                    WHERE t.category_id IS NULL OR t.category_id = ?
-                    ORDER BY t.booking_date DESC
-                    LIMIT 10000
-                    """,
-                    (uncat_id,),
-                ).fetchall()
+                clauses.append("(t.category_id IS NULL OR t.category_id = ?)")
+                params.append(uncat_id)
+
+            where_sql = " AND ".join(clauses)
+            rows = conn.execute(
+                f"""
+                SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                       COALESCE(c.name, 'Non catégorisé') AS current_category
+                FROM transactions t
+                LEFT JOIN categories c ON t.category_id = c.id
+                WHERE {where_sql}
+                ORDER BY t.booking_date DESC
+                LIMIT 10000
+                """,
+                params,
+            ).fetchall()
 
         groups: dict[tuple[str, str, str], dict[str, Any]] = {}
         for r in rows:
@@ -257,8 +281,10 @@ class GeminiCategorizerService:
     # ------------------------------------------------------------------
     # Phase A: Analyze ALL transactions & propose new tailored categories
     # ------------------------------------------------------------------
-    def propose_taxonomy(self, max_sample_groups: int = 120) -> dict[str, Any]:
-        groups, total_groups = self._collect_groups(scope="all", offset=0, max_groups=max_sample_groups)
+    def propose_taxonomy(self, max_sample_groups: int = 120, period: str = "") -> dict[str, Any]:
+        groups, total_groups = self._collect_groups(
+            scope="all", offset=0, max_groups=max_sample_groups, period=period
+        )
         if not groups:
             return {
                 "summary": "Aucune transaction à analyser pour le moment.",
@@ -343,8 +369,11 @@ class GeminiCategorizerService:
         max_groups: int = 35,
         scope: str = "uncategorized",
         offset: int = 0,
+        period: str = "",
     ) -> dict[str, Any]:
-        groups, total_groups = self._collect_groups(scope=scope, offset=offset, max_groups=max_groups)
+        groups, total_groups = self._collect_groups(
+            scope=scope, offset=offset, max_groups=max_groups, period=period
+        )
         if not groups:
             return {
                 "proposals": [],

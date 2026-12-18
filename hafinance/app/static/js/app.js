@@ -641,6 +641,12 @@ async function renderSync() {
     .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
     .join("");
   const catOpts = categories.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  const aiYearOpts = (aiStatus.available_years || [])
+    .map((y) => `<option value="${esc(y.period)}">Année ${esc(y.period)} (${y.count} op.)</option>`)
+    .join("");
+  const aiMonthOpts = (aiStatus.available_months || [])
+    .map((m) => `<option value="${esc(m.period)}">Mois ${esc(m.period)} (${m.count} op.)</option>`)
+    .join("");
 
   const connsHtml = ebConns.length
     ? ebConns
@@ -823,10 +829,19 @@ async function renderSync() {
       </form>
 
       <div class="step-box" style="margin-top:12px;">
+        <div class="step-title">Période à analyser (s'applique aux Étapes 1 et 2)</div>
+        <select id="ai-period-select" style="max-width:360px;">
+          <option value="">Toute la période (${aiStatus.total_transactions} op.)</option>
+          ${aiYearOpts ? `<optgroup label="Par année">${aiYearOpts}</optgroup>` : ""}
+          ${aiMonthOpts ? `<optgroup label="Par mois">${aiMonthOpts}</optgroup>` : ""}
+        </select>
+      </div>
+
+      <div class="step-box">
         <div class="step-title">Étape 1 (recommandée) — Laisser l'IA proposer de nouvelles catégories adaptées à tes dépenses</div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
           <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-taxonomy" ${aiStatus.configured ? "" : "disabled"}>
-            🧠 Analyser mon historique & proposer des catégories
+            🧠 Analyser & proposer des catégories
           </button>
           <span class="muted" style="font-size:0.8rem;">Ex : Enfants, Santé & Pharmacie, Bricolage, Cadeaux... (rien n'est créé sans ta validation)</span>
         </div>
@@ -834,14 +849,14 @@ async function renderSync() {
       </div>
 
       <div class="step-box" style="margin-bottom:0;">
-        <div class="step-title">Étape 2 — Classer les transactions par lots automatiques (sans timeout)</div>
+        <div class="step-title">Étape 2 — Classer les transactions de la période choisie (par lots automatiques)</div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-          <select id="ai-scope-select" style="width:auto;min-width:250px;">
-            <option value="all">TOUTES mes transactions (${aiStatus.total_transactions} op. — re-classification complète)</option>
-            <option value="uncategorized" ${aiStatus.uncategorized_count > 0 ? "selected" : ""}>Non catégorisées uniquement (${aiStatus.uncategorized_count} op.)</option>
+          <select id="ai-scope-select" style="width:auto;min-width:260px;">
+            <option value="all">TOUTES les transactions de la période</option>
+            <option value="uncategorized" ${aiStatus.uncategorized_count > 0 ? "selected" : ""}>Non catégorisées uniquement</option>
           </select>
           <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
-            🤖 Lancer l'analyse complète par lots
+            🤖 Lancer l'analyse par lots
           </button>
         </div>
         <div id="ai-preview-box" class="hidden" style="margin-top:14px;"></div>
@@ -1160,11 +1175,12 @@ async function renderSync() {
   document.getElementById("btn-ai-taxonomy")?.addEventListener("click", async (e) => {
     const btn = e.target;
     const box = document.getElementById("ai-taxonomy-box");
+    const period = document.getElementById("ai-period-select")?.value || "";
     btn.disabled = true;
     box.classList.remove("hidden");
-    box.innerHTML = `<div class="muted" style="padding:10px;">🧠 Analyse anonymisée de l'ensemble de tes marchands par Gemini...</div>`;
+    box.innerHTML = `<div class="muted" style="padding:10px;">🧠 Analyse anonymisée (${esc(period || "toute la période")}) par Gemini...</div>`;
     try {
-      const res = await api.aiProposeTaxonomy();
+      const res = await api.aiProposeTaxonomy(period);
       const suggs = res.suggested_categories || [];
       if (!suggs.length) {
         box.innerHTML = `<div class="muted">${esc(res.summary || "Tes catégories actuelles couvrent déjà bien ton historique !")}</div>`;
@@ -1215,6 +1231,7 @@ async function renderSync() {
     const btn = e.target;
     const box = document.getElementById("ai-preview-box");
     const scope = document.getElementById("ai-scope-select")?.value || "uncategorized";
+    const period = document.getElementById("ai-period-select")?.value || "";
     btn.disabled = true;
     box.classList.remove("hidden");
     currentAiProposals = [];
@@ -1231,11 +1248,11 @@ async function renderSync() {
         const pct = totalGroups > 0 ? Math.min(99, Math.round((offset / totalGroups) * 100)) : 10;
         box.innerHTML = `
           <div class="muted" style="font-size:0.85rem;margin-bottom:6px;">
-            🤖 Analyse Gemini en cours — lot #${batchNum} (${offset}${totalGroups ? ` / ${totalGroups}` : ""} groupes anonymisés)...
+            🤖 Analyse Gemini (${esc(period || "toute la période")}) — lot #${batchNum} (${offset}${totalGroups ? ` / ${totalGroups}` : ""} groupes anonymisés)...
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
 
-        const res = await api.aiPreview({ maxGroups: batchSize, scope, offset });
+        const res = await api.aiPreview({ maxGroups: batchSize, scope, offset, period });
         totalGroups = res.total_groups || 0;
         if (res.proposals && res.proposals.length) {
           currentAiProposals.push(...res.proposals);

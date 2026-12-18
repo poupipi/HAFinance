@@ -608,9 +608,15 @@ def ai_clear_key() -> dict[str, Any]:
 
 
 @app.post("/api/ai/propose-taxonomy")
-def ai_propose_taxonomy(max_sample_groups: int = Query(120, ge=10, le=250)) -> dict[str, Any]:
+def ai_propose_taxonomy(
+    max_sample_groups: int = Query(120, ge=10, le=250),
+    period: str = Query(""),
+) -> dict[str, Any]:
     try:
-        return GeminiCategorizerService(db).propose_taxonomy(max_sample_groups=max_sample_groups)
+        return GeminiCategorizerService(db).propose_taxonomy(
+            max_sample_groups=max_sample_groups,
+            period=period,
+        )
     except AICategorizerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -620,12 +626,14 @@ def ai_categorize_preview(
     max_groups: int = Query(35, ge=1, le=60),
     scope: str = Query("uncategorized", pattern="^(uncategorized|all)$"),
     offset: int = Query(0, ge=0),
+    period: str = Query(""),
 ) -> dict[str, Any]:
     try:
         return GeminiCategorizerService(db).preview_categorization(
             max_groups=max_groups,
             scope=scope,
             offset=offset,
+            period=period,
         )
     except AICategorizerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

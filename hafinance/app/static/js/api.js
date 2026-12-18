@@ -99,10 +99,11 @@ export const api = {
   aiModels: () => apiRequest("api/ai/models"),
   aiSaveConfig: (payload) => apiRequest("api/ai/config", { method: "POST", body: payload }),
   aiClearKey: () => apiRequest("api/ai/key", { method: "DELETE" }),
-  aiProposeTaxonomy: () => apiRequest("api/ai/propose-taxonomy", { method: "POST" }),
-  aiPreview: ({ maxGroups = 35, scope = "uncategorized", offset = 0 } = {}) =>
+  aiProposeTaxonomy: (period = "") =>
+    apiRequest(`api/ai/propose-taxonomy?period=${encodeURIComponent(period)}`, { method: "POST" }),
+  aiPreview: ({ maxGroups = 35, scope = "uncategorized", offset = 0, period = "" } = {}) =>
     apiRequest(
-      `api/ai/categorize/preview?max_groups=${maxGroups}&scope=${encodeURIComponent(scope)}&offset=${offset}`,
+      `api/ai/categorize/preview?max_groups=${maxGroups}&scope=${encodeURIComponent(scope)}&offset=${offset}&period=${encodeURIComponent(period)}`,
       { method: "POST" }
     ),
   aiApply: (items) => apiRequest("api/ai/categorize/apply", { method: "POST", body: { items } }),
