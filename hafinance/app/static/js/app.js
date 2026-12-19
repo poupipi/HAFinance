@@ -1273,6 +1273,23 @@ async function openTransactionModal(txId) {
       </details>`
         : "";
 
+    const isExpense = Number(tx.amount || 0) < 0;
+    const cpAcc = tx.counterparty_account || {};
+    const ownAccountHtml = `
+      <div><strong>${esc(tx.account_name)}</strong> <span class="muted">• ${esc(tx.institution)}</span></div>
+      ${tx.account_iban ? `<div><code style="font-size:0.76rem;">${esc(tx.account_iban)}</code></div>` : ""}
+    `;
+    const cpDisplayName = cpAcc.matched_account_name
+      ? `<strong>${esc(cpAcc.matched_account_name)}</strong> <span class="badge badge-savings" style="font-size:0.7rem;">Mon compte</span>${cpAcc.matched_institution ? ` <span class="muted">• ${esc(cpAcc.matched_institution)}</span>` : ""}`
+      : `<strong>${esc(cpAcc.name || tx.counterparty || "Non renseigné")}</strong>`;
+    const cpMetaHtml = cpAcc.iban
+      ? `<div><code style="font-size:0.76rem;">${esc(cpAcc.iban)}</code>${cpAcc.bic ? ` <span class="muted">• BIC <code>${esc(cpAcc.bic)}</code></span>` : ""}</div>`
+      : `<div class="muted" style="font-size:0.75rem;">IBAN non transmis par la banque (ex. paiement carte ou export sans IBAN)</div>`;
+    const otherAccountHtml = `<div>${cpDisplayName}</div>${cpMetaHtml}`;
+
+    const senderHtml = isExpense ? ownAccountHtml : otherAccountHtml;
+    const recipientHtml = isExpense ? otherAccountHtml : ownAccountHtml;
+
     backdrop.querySelector(".modal-card").innerHTML = `
       <div class="modal-header">
         <div style="min-width:0;">
@@ -1294,6 +1311,17 @@ async function openTransactionModal(txId) {
         </div>
       </div>
       <div class="modal-body">
+        <div class="detail-grid" style="margin-bottom:2px;">
+          <div class="detail-item" style="border-left:3px solid ${isExpense ? "var(--danger, #ef4444)" : "var(--text-muted)"};">
+            <div class="detail-label">📤 Compte émetteur ${isExpense ? "(débité)" : "(origine)"}</div>
+            <div class="detail-value">${senderHtml}</div>
+          </div>
+          <div class="detail-item" style="border-left:3px solid ${!isExpense ? "var(--success, #10b981)" : "var(--primary, #3b82f6)"};">
+            <div class="detail-label">📥 Compte destinataire ${!isExpense ? "(crédité)" : "(bénéficiaire)"}</div>
+            <div class="detail-value">${recipientHtml}</div>
+          </div>
+        </div>
+
         <div class="detail-item">
           <div class="detail-label">Libellé complet</div>
           <div class="detail-value" style="white-space:pre-wrap;">${esc(tx.description || "—")}</div>
@@ -1309,10 +1337,6 @@ async function openTransactionModal(txId) {
             <div class="detail-value">
               <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;${categorySelectStyle(modalCat)}">${catOpts}</select>
             </div>
-          </div>
-          <div class="detail-item">
-            <div class="detail-label">Compte & Banque</div>
-            <div class="detail-value">${esc(tx.account_name)} • ${esc(tx.institution)}${tx.account_iban ? `<br/><code style="font-size:0.76rem;">${esc(tx.account_iban)}</code>` : ""}</div>
           </div>
           <div class="detail-item">
             <div class="detail-label">Récurrence / Coût fixe</div>

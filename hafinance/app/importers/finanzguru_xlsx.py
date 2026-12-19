@@ -165,10 +165,27 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     "empfanger",
                     "counterparty",
                     "name",
-                    exclude=("referenzkonto", "konto", "iban"),
+                    exclude=("referenzkonto", "konto", "iban", "bic"),
                 )
                 or ""
             ).strip()
+            counterparty_iban = _clean_iban(
+                pick(
+                    "iban_gegenkonto",
+                    "gegenkonto_iban",
+                    "iban_beguenstigter",
+                    "iban_begunstigter",
+                    "iban_auftraggeber",
+                    "iban_empfaenger",
+                    "iban_empfanger",
+                    "gegenkonto",
+                    exclude=("referenzkonto",),
+                )
+            )
+            counterparty_bic = str(
+                pick("bic_gegenkonto", "gegenkonto_bic", "bic_beguenstigter", "bic_auftraggeber", "bic", exclude=("referenzkonto",))
+                or ""
+            ).strip().upper()
 
             description = str(
                 pick("verwendungszweck", "buchungstext", "description", "notiz", "bemerkung") or ""
@@ -187,6 +204,8 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     "amount": amount,
                     "currency": currency,
                     "counterparty": re.sub(r"\s+", " ", counterparty),
+                    "counterparty_iban": counterparty_iban,
+                    "counterparty_bic": counterparty_bic,
                     "description": re.sub(r"\s+", " ", description),
                     "account_iban": account_iban,
                     "account_name": account_name,

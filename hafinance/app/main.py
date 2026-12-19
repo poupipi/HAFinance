@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -1130,6 +1131,116 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
         except Exception:
             raw_data = tx["raw_json"]
 
+    # Extract structured counterparty account (recipient for expenses, sender for incomes)
+    import re as _re
+
+    is_expense = float(tx.get("amount") or 0.0) < 0
+    own_iban_clean = "".join(str(tx.get("account_iban") or "").split()).upper()
+    cp_name = str(tx.get("counterparty") or "").strip()
+    cp_iban = ""
+    cp_bic = ""
+
+    if isinstance(raw_data, dict):
+        primary_party_key = "creditor" if is_expense else "debtor"
+        primary_acc_key = "creditor_account" if is_expense else "debtor_account"
+        primary_agent_key = "creditor_agent" if is_expense else "debtor_agent"
+        alt_party_key = "debtor" if is_expense else "creditor"
+        alt_acc_key = "debtor_account" if is_expense else "creditor_account"
+        alt_agent_key = "debtor_agent" if is_expense else "creditor_agent"
+
+        def _extract_eb_side(p_key: str, a_key: str, ag_key: str) -> tuple[str, str, str]:
+            p = raw_data.get(p_key) or {}
+            a = raw_data.get(a_key) or {}
+            ag = raw_data.get(ag_key) or {}
+            p_name = str(p.get("name") or "").strip() if isinstance(p, dict) else ""
+            a_iban = ""
+            if isinstance(a, dict):
+                a_iban = str(a.get("iban") or a.get("bban") or a.get("other") or "").strip()
+                if isinstance(a.get("other"), dict):
+                    a_iban = str(a.get("other", {}).get("identification") or "").strip()
+            a_bic = str(ag.get("bic_fi") or ag.get("bic") or "").strip() if isinstance(ag, dict) else ""
+            return p_name, "".join(a_iban.split()).upper(), a_bic.upper()
+
+        p_name, p_iban, p_bic = _extract_eb_side(primary_party_key, primary_acc_key, primary_agent_key)
+        if p_name and not cp_name:
+            cp_name = p_name
+        if p_iban and p_iban != own_iban_clean:
+            cp_iban = p_iban
+            cp_bic = p_bic
+        else:
+            a_name, a_iban, a_bic = _extract_eb_side(alt_party_key, alt_acc_key, alt_agent_key)
+            if a_iban and a_iban != own_iban_clean:
+                cp_iban = a_iban
+                cp_bic = a_bic
+                if a_name and not cp_name:
+                    cp_name = a_name
+
+        if not cp_iban:
+            for k in ("counterparty_iban", "iban_gegenkonto", "gegenkonto_iban", "iban_beguenstigter", "iban_auftraggeber"):
+                v = "".join(str(raw_data.get(k) or "").split()).upper()
+                if v and v != own_iban_clean:
+                    cp_iban = v
+                    break
+        if not cp_bic:
+            for k in ("counterparty_bic", "bic_gegenkonto", "bic"):
+                v = str(raw_data.get(k) or "").strip().upper()
+                if v:
+                    cp_bic = v
+                    break
+
+    # Fallback: scan description for an IBAN different from own account IBAN
+    if not cp_iban and tx.get("description"):
+        for m in _re.finditer(r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b", str(tx["description"]).upper().replace(" ", "")):
+            cand = m.group(1)
+            if cand != own_iban_clean:
+                cp_iban = cand
+                break
+
+    matched_account_id: int | None = None
+    matched_account_name: str | None = None
+    matched_institution: str | None = None
+
+    with db.session() as conn:
+        all_accs = conn.execute("SELECT id, name, institution, iban FROM accounts").fetchall()
+        if cp_iban:
+            for a in all_accs:
+                a_iban = "".join(str(a["iban"] or "").split()).upper()
+                if a_iban and a_iban == cp_iban:
+                    matched_account_id = int(a["id"])
+                    matched_account_name = a["name"]
+                    matched_institution = a["institution"]
+                    break
+        # Fallback for internal transfers without IBAN: find exact opposite transaction on another own account within ±3 days
+        if matched_account_id is None and tx.get("booking_date") and float(tx.get("amount") or 0.0) != 0.0:
+            opp = conn.execute(
+                """
+                SELECT a.id, a.name, a.institution, a.iban
+                FROM transactions t2
+                JOIN accounts a ON t2.account_id = a.id
+                WHERE t2.account_id != ?
+                  AND ABS(t2.amount + ?) < 0.01
+                  AND ABS(julianday(t2.booking_date) - julianday(?)) <= 3
+                ORDER BY ABS(julianday(t2.booking_date) - julianday(?)) ASC
+                LIMIT 1
+                """,
+                (tx["account_id"], float(tx["amount"]), tx["booking_date"], tx["booking_date"]),
+            ).fetchone()
+            if opp:
+                matched_account_id = int(opp["id"])
+                matched_account_name = opp["name"]
+                matched_institution = opp["institution"]
+                if not cp_iban and opp["iban"]:
+                    cp_iban = "".join(str(opp["iban"]).split()).upper()
+
+    tx["counterparty_account"] = {
+        "role": "recipient" if is_expense else "sender",
+        "name": cp_name,
+        "iban": cp_iban or None,
+        "bic": cp_bic or None,
+        "matched_account_id": matched_account_id,
+        "matched_account_name": matched_account_name,
+        "matched_institution": matched_institution,
+    }
     tx["raw_data"] = raw_data
     tx["amazon_match"] = amazon_match
     tx.pop("raw_json", None)
@@ -2012,6 +2123,8 @@ def _process_finanzguru_xlsx_bytes(
                             "hauptkategorie": tx["hauptkategorie"],
                             "unterkategorie": tx["unterkategorie"],
                             "vertrag": tx["vertrag"],
+                            **({"counterparty_iban": tx["counterparty_iban"]} if tx.get("counterparty_iban") else {}),
+                            **({"counterparty_bic": tx["counterparty_bic"]} if tx.get("counterparty_bic") else {}),
                         },
                         ensure_ascii=False,
                     ),

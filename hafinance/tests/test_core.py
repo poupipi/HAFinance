@@ -1403,6 +1403,80 @@ def test_loan_simulation_and_ecb_interest_rates(tmp_path: Path, monkeypatch: pyt
         assert cached["series"][0]["direction"] == "rising"
 
 
+def test_transaction_detail_sender_and_recipient_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json as _json
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "tx_cp_acc.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        a1 = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, created_at) "
+            "VALUES ('DKB Perso', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 1000, '2026-12-01T00:00:00Z')"
+        ).lastrowid
+        a2 = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, created_at) "
+            "VALUES ('DKB Commun', 'DKB', 'checking', 'DE44500105175407324931', 'EUR', 2000, '2026-12-01T00:00:00Z')"
+        ).lastrowid
+
+        # 1. Expense via Enable Banking with creditor_account IBAN & BIC
+        tx_exp = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+            "VALUES (?, 'eb1', 'h1', '2026-12-10', -150.0, 'EUR', 'E.ON Energie', 'Strom', 'BOOK', ?, '2026-12-10T00:00:00Z')",
+            (
+                a1,
+                _json.dumps({
+                    "creditor": {"name": "E.ON Energie"},
+                    "creditor_account": {"iban": "DE12500105170648489890"},
+                    "creditor_agent": {"bic_fi": "BYLADEM1001"},
+                }),
+            ),
+        ).lastrowid
+
+        # 2. Income via Enable Banking from own sibling account (matched by IBAN)
+        tx_inc = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+            "VALUES (?, 'eb2', 'h2', '2026-12-11', 500.0, 'EUR', 'DKB Commun', 'Virement', 'BOOK', ?, '2026-12-11T00:00:00Z')",
+            (
+                a1,
+                _json.dumps({
+                    "debtor": {"name": "Max Mustermann"},
+                    "debtor_account": {"iban": "DE44500105175407324931"},
+                }),
+            ),
+        ).lastrowid
+
+        # 3. Internal transfer without IBAN in raw_json -> matched via opposite amount on sibling account
+        tx_out = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+            "VALUES (?, 'h3', '2026-12-12', -800.0, 'EUR', 'Umbuchung', 'Hausgeld', 'BOOK', '{\"source\":\"finanzguru_xlsx\"}', '2026-12-12T00:00:00Z')",
+            (a1,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+            "VALUES (?, 'h4', '2026-12-12', 800.0, 'EUR', 'Umbuchung', 'Hausgeld', 'BOOK', '{\"source\":\"finanzguru_xlsx\"}', '2026-12-12T00:00:00Z')",
+            (a2,),
+        )
+
+    with TestClient(main_mod.app) as client:
+        d1 = client.get(f"/api/transactions/{tx_exp}").json()
+        assert d1["counterparty_account"]["role"] == "recipient"
+        assert d1["counterparty_account"]["iban"] == "DE12500105170648489890"
+        assert d1["counterparty_account"]["bic"] == "BYLADEM1001"
+
+        d2 = client.get(f"/api/transactions/{tx_inc}").json()
+        assert d2["counterparty_account"]["role"] == "sender"
+        assert d2["counterparty_account"]["matched_account_name"] == "DKB Commun"
+        assert d2["counterparty_account"]["iban"] == "DE44500105175407324931"
+
+        d3 = client.get(f"/api/transactions/{tx_out}").json()
+        assert d3["counterparty_account"]["role"] == "recipient"
+        assert d3["counterparty_account"]["matched_account_name"] == "DKB Commun"
+        assert d3["counterparty_account"]["iban"] == "DE44500105175407324931"
+
+
 
 
 
