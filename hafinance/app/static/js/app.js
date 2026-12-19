@@ -1459,7 +1459,6 @@ async function renderAnalytics() {
       </div>
       <div id="an-chart-wrap">${renderGroupedStackedBarChart(data.months, data.income, data.expenses, {
         selectedSeg: state.analyticsSelectedSeg,
-        fixedThreshold: f.mode === "variable_only" ? 0 : s.fixed_monthly_threshold,
       })}</div>
       <div id="an-drilldown-panel" class="${state.analyticsSelectedSeg ? "an-drill-panel" : "hidden"}"></div>
     </div>
@@ -1485,7 +1484,6 @@ async function renderAnalytics() {
     if (chartWrap) {
       chartWrap.innerHTML = renderGroupedStackedBarChart(data.months, data.income, data.expenses, {
         selectedSeg: seg,
-        fixedThreshold: f.mode === "variable_only" ? 0 : s.fixed_monthly_threshold,
       });
       bindChartSegmentClicks();
     }
@@ -1515,14 +1513,14 @@ async function renderAnalytics() {
 
       const items = txResp.items || [];
       const totalAmt = seg.dir === "income" ? txResp.summary.total_income : txResp.summary.total_expenses;
+      const catByIdMap = new Map(categories.map((c) => [String(c.id), c]));
       const rows = items.length
         ? items
             .map((t) => {
-              const catSelectOpts = categories
-                .map((c) => `<option value="${c.id}" ${c.id === t.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
-                .join("");
+              const catSelectOpts = renderGroupedCategoryOptions(categories, t.category_id);
+              const rowCat = catByIdMap.get(String(t.category_id)) || { color: t.category_color || "#64748b" };
               return `
-            <tr>
+            <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
               <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
               <td><span class="badge">${esc(t.account_name)}</span></td>
               <td>
@@ -1533,7 +1531,7 @@ async function renderAnalytics() {
                 <div class="muted" style="font-size:0.77rem;max-width:360px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</div>
               </td>
               <td>
-                <select class="an-panel-cat-sel" data-tx-id="${t.id}" style="min-width:155px;padding:4px 6px;">${catSelectOpts}</select>
+                <select class="an-panel-cat-sel" data-tx-id="${t.id}" style="min-width:165px;padding:4px 6px;${categorySelectStyle(rowCat)}">${catSelectOpts}</select>
               </td>
               <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:700;">
                 ${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}
@@ -1543,12 +1541,20 @@ async function renderAnalytics() {
             .join("")
         : `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px;">Aucune opération trouvée dans ce segment.</td></tr>`;
 
+      const segFixBadge =
+        seg.fixedFilter === "fixed"
+          ? `<span class="badge badge-savings">🔁 Fixe</span>`
+          : seg.fixedFilter === "variable"
+          ? `<span class="badge">⚡ Variable</span>`
+          : "";
+
       panel.innerHTML = `
         <div class="section-header" style="margin-bottom:10px;">
           <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
             <span class="dot" style="background:${esc(seg.catColor)};width:12px;height:12px;"></span>
             <h3 style="margin:0;">${esc(seg.catName)} — ${esc(seg.month)}</h3>
             <span class="badge">${seg.dir === "income" ? "Revenus" : "Dépenses"}</span>
+            ${segFixBadge}
             <span class="badge">${txResp.total} op.</span>
             <strong class="${seg.dir === "income" ? "positive" : "negative"}">
               ${seg.dir === "income" ? "+" : "-"}${fmtEur(totalAmt)}
@@ -1586,10 +1592,17 @@ async function renderAnalytics() {
       });
 
       panel.querySelectorAll(".an-panel-cat-sel").forEach((sel) => {
+        sel.addEventListener("click", (e) => e.stopPropagation());
         sel.addEventListener("change", async (e) => {
           await api.updateTxCategory(e.target.dataset.txId, e.target.value);
           toast("Catégorie mise à jour — graphique recalculé !", "success");
           renderAnalytics();
+        });
+      });
+      panel.querySelectorAll(".tx-clickable-row").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          if (e.target.closest("select, button, input, a")) return;
+          openTransactionModal(Number(row.dataset.txId));
         });
       });
     } catch (err) {
@@ -1614,7 +1627,8 @@ async function renderAnalytics() {
           state.analyticsSelectedSeg &&
           state.analyticsSelectedSeg.month === seg.month &&
           state.analyticsSelectedSeg.dir === seg.dir &&
-          state.analyticsSelectedSeg.catName === seg.catName
+          state.analyticsSelectedSeg.catName === seg.catName &&
+          (state.analyticsSelectedSeg.fixedFilter || "all") === seg.fixedFilter
         ) {
           loadSegmentPanel(null);
         } else {

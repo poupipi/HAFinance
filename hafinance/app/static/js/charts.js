@@ -256,7 +256,7 @@ export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur c
 }
 
 export function renderGroupedStackedBarChart(months, incomeSeries, expensesSeries, opts = {}) {
-  const { selectedSeg = null, fixedThreshold = 0 } = opts || {};
+  const { selectedSeg = null } = opts || {};
   if (!months || !months.length) {
     return `<div class="muted" style="padding:36px;text-align:center;">Aucune donnée sur cette période.</div>`;
   }
@@ -265,7 +265,6 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
 
   const maxTotal = Math.max(
     100,
-    fixedThreshold > 0 ? fixedThreshold * 1.08 : 0,
     ...months.map((m) => Math.max(incByMonth[m]?.total || 0, expByMonth[m]?.total || 0))
   );
 
@@ -306,16 +305,19 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       if (segH <= 0.3) return;
       currentY -= segH;
       const pct = barData.total > 0 ? ((seg.amount / barData.total) * 100).toFixed(1) : "0";
+      const fixedF = seg.fixed_filter || (seg.is_fixed ? "fixed" : "variable");
       const isSelected =
         hasSelection &&
         selectedSeg.month === barData.month &&
         selectedSeg.dir === dirKey &&
-        selectedSeg.catName === seg.name;
+        selectedSeg.catName === seg.name &&
+        (selectedSeg.fixedFilter || "all") === fixedF;
       const opacity = hasSelection ? (isSelected ? "1" : "0.52") : "1";
       const stroke = isSelected ? "#ffffff" : "var(--card)";
       const strokeW = isSelected ? "2" : "0.7";
       const catIdVal = seg.category_id === null || seg.category_id === undefined ? "" : String(seg.category_id);
-      const fixedF = seg.fixed_filter || "all";
+      const rectH = Math.max(2, segH);
+      const fixTag = seg.is_fixed ? " [🔁 Fixe]" : " [⚡ Variable]";
 
       out += `
         <rect class="an-seg-rect"
@@ -326,11 +328,34 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
           data-cat-color="${escAttr(seg.color || "#3b82f6")}"
           data-fixed-filter="${escAttr(fixedF)}"
           data-amount="${seg.amount}"
-          x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, segH).toFixed(1)}"
+          x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${rectH.toFixed(1)}"
           fill="${seg.color || "#3b82f6"}" stroke="${stroke}" stroke-width="${strokeW}" opacity="${opacity}" rx="1.5">
-          <title>${barData.month} • ${dirLabel} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%) — Cliquer pour voir les transactions</title>
+          <title>${barData.month} • ${dirLabel} • ${seg.name}${fixTag} : ${fmtEur(seg.amount)} (${pct}%) — Cliquer pour voir les transactions</title>
         </rect>`;
+      if (seg.is_fixed) {
+        out += `
+          <rect x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${rectH.toFixed(1)}"
+            fill="url(#hfFixedHatch)" rx="1.5" pointer-events="none" opacity="${opacity}" />`;
+      }
     });
+
+    // Per-bar crisp divider marking the exact fixed floor for THIS month & THIS bar
+    const fixedAmt = Number(barData.fixed_total || 0);
+    if (fixedAmt > 0 && fixedAmt <= barData.total + 0.01) {
+      const fy = padT + chartH - (fixedAmt / maxTotal) * chartH;
+      const fPct = barData.total > 0 ? ((fixedAmt / barData.total) * 100).toFixed(0) : "0";
+      const capX1 = x - 1.5;
+      const capX2 = x + barW + 1.5;
+      out += `
+        <g>
+          <title>${barData.month} • ${dirLabel} fixes : ${fmtEur(fixedAmt)} (${fPct}% du mois)</title>
+          <line x1="${capX1.toFixed(1)}" y1="${fy.toFixed(1)}" x2="${capX2.toFixed(1)}" y2="${fy.toFixed(1)}"
+            stroke="var(--card)" stroke-width="3.2" stroke-linecap="round" />
+          <line x1="${capX1.toFixed(1)}" y1="${fy.toFixed(1)}" x2="${capX2.toFixed(1)}" y2="${fy.toFixed(1)}"
+            stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" />
+        </g>`;
+    }
+
     if (showTopLabels && barData.total > 0) {
       const shortVal = barData.total >= 1000 ? `${(barData.total / 1000).toFixed(1)}k` : `${Math.round(barData.total)}`;
       out += `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, currentY - 4).toFixed(1)}" text-anchor="middle" font-size="9" font-weight="600" fill="${topColor}">${shortVal}</text>`;
@@ -370,32 +395,23 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       )
       .join("");
 
-  let thresholdSvg = "";
-  if (fixedThreshold > 0) {
-    const ty = padT + chartH - (fixedThreshold / maxTotal) * chartH;
-    const labelText = `🔁 Coûts fixes : ${fmtEur(fixedThreshold)}/mois`;
-    const pillW = Math.max(150, labelText.length * 6.1);
-    const pillX = w - padR - pillW - 4;
-    const pillY = Math.max(padT + 2, ty - 19);
-    thresholdSvg = `
-      <line x1="${padL}" y1="${ty.toFixed(1)}" x2="${w - padR}" y2="${ty.toFixed(1)}"
-        stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="6 4" opacity="0.92" />
-      <rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW.toFixed(1)}" height="16" rx="8"
-        fill="#1e1b4b" stroke="#a78bfa" stroke-width="0.9" opacity="0.94" />
-      <text x="${(pillX + pillW / 2).toFixed(1)}" y="${(pillY + 11).toFixed(1)}"
-        text-anchor="middle" font-size="9.5" font-weight="600" fill="#e9d5ff">${labelText}</text>
-    `;
-  }
-
   return `
     <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      <defs>
+        <pattern id="hfFixedHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="6" stroke="rgba(255,255,255,0.28)" stroke-width="2" />
+        </pattern>
+      </defs>
       ${grid}
       ${barsSvg}
-      ${thresholdSvg}
     </svg>
-    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin:6px 0 12px;flex-wrap:wrap;">
+    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin:6px 0 12px;flex-wrap:wrap;align-items:center;">
       <span><span class="dot" style="background:#10b981"></span> Barre gauche : <strong>Revenus</strong></span>
       <span><span class="dot" style="background:#ef4444"></span> Barre droite : <strong>Dépenses</strong></span>
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        <span style="display:inline-block;width:14px;height:11px;border-radius:3px;border-top:2px solid #fff;background:repeating-linear-gradient(45deg,rgba(148,163,184,0.65),rgba(148,163,184,0.65) 2px,rgba(255,255,255,0.25) 2px,rgba(255,255,255,0.25) 4px);"></span>
+        <span><strong>Zone hachurée (bas de chaque barre)</strong> : Fixes du mois (revenus & coûts)</span>
+      </span>
       <span>💡 <em>Clique sur un segment pour afficher ses transactions ci-dessous</em></span>
     </div>
     <div style="display:flex;flex-direction:column;gap:8px;">

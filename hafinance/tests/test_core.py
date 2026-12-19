@@ -946,6 +946,15 @@ def test_recurring_mortgage_cross_source_and_fixed_filter(tmp_path: Path, monkey
         assert "dedup_hash" in detail
         assert client.get("/api/transactions/999999").status_code == 404
 
+        # Verify /api/analytics computes per-bar fixed_total for both income & expenses and orders fixed segments first
+        an = client.get("/api/analytics?period=12m&mode=category").json()
+        last_exp_bar = next(b for b in an["expenses"]["bars"] if b["month"] == last_month)
+        last_inc_bar = next(b for b in an["income"]["bars"] if b["month"] == last_month)
+        assert last_exp_bar["fixed_total"] == 2525.42
+        assert last_exp_bar["segments"][0]["is_fixed"] is True
+        assert last_inc_bar["fixed_total"] == 3500.0
+        assert last_inc_bar["segments"][0]["is_fixed"] is True
+
 
 
 

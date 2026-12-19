@@ -2299,7 +2299,7 @@ def get_analytics(
             dir_rows = [r for r in dir_rows if r["id"] not in fixed_map]
 
         cat_totals: dict[str, dict[str, Any]] = {}
-        month_bucket: dict[tuple[str, str], dict[str, Any]] = {}
+        month_bucket: dict[tuple[str, str, bool], dict[str, Any]] = {}
 
         for r in dir_rows:
             is_fixed = r["id"] in fixed_map
@@ -2316,7 +2316,7 @@ def get_analytics(
                 cname = r["cat_name"]
                 ccolor = r["cat_color"]
                 cid = r["category_id"]
-                f_mode = "fixed" if mode == "fixed_only" else ("variable" if mode == "variable_only" else "all")
+                f_mode = "fixed" if is_fixed else "variable"
 
             val = abs(float(r["amount"]))
             if cname not in cat_totals:
@@ -2324,24 +2324,24 @@ def get_analytics(
                     "category_id": cid,
                     "name": cname,
                     "color": ccolor,
-                    "fixed_filter": f_mode,
+                    "fixed_filter": f_mode if mode != "category" else "all",
                     "total": 0.0,
                 }
             cat_totals[cname]["total"] = round(cat_totals[cname]["total"] + val, 2)
 
-            mk = (r["month"], cname)
+            mk = (r["month"], cname, is_fixed)
             if mk not in month_bucket:
                 month_bucket[mk] = {
                     "category_id": cid,
                     "name": cname,
                     "color": ccolor,
+                    "is_fixed": is_fixed,
                     "fixed_filter": f_mode,
                     "amount": 0.0,
                 }
             month_bucket[mk]["amount"] = round(month_bucket[mk]["amount"] + val, 2)
 
         if mode == "fixed_vs_variable":
-            # Always stack Fixed at the bottom, Variable on top!
             sorted_cats = sorted(cat_totals.values(), key=lambda x: 0 if x["fixed_filter"] == "fixed" else 1)
         else:
             sorted_cats = sorted(cat_totals.values(), key=lambda x: x["total"], reverse=True)
@@ -2349,10 +2349,12 @@ def get_analytics(
 
         bars = []
         for m in selected_months:
-            segs = [v for (mm, _), v in month_bucket.items() if mm == m]
-            segs.sort(key=lambda s: cat_order.get(s["name"], 999))
+            segs = [v for (mm, _, _), v in month_bucket.items() if mm == m]
+            # Always stack fixed segments together at the bottom of each bar, variable above!
+            segs.sort(key=lambda s: (0 if s.get("is_fixed") else 1, cat_order.get(s["name"], 999)))
             m_total = round(sum(s["amount"] for s in segs), 2)
-            bars.append({"month": m, "total": m_total, "segments": segs})
+            m_fixed = round(sum(s["amount"] for s in segs if s.get("is_fixed")), 2)
+            bars.append({"month": m, "total": m_total, "fixed_total": m_fixed, "segments": segs})
 
         grand_total = round(sum(b["total"] for b in bars), 2)
         for c in sorted_cats:
