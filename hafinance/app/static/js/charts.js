@@ -11,6 +11,31 @@ export function fmtEur(value) {
   }).format(num);
 }
 
+export function fmtDate(val) {
+  if (!val) return "—";
+  const s = String(val).trim();
+  const mFull = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (mFull) return `${mFull[3]}-${mFull[2]}-${mFull[1]}`;
+  const mMonth = /^(\d{4})-(\d{2})$/.exec(s);
+  if (mMonth) return `${mMonth[2]}-${mMonth[1]}`;
+  return s;
+}
+
+export function fmtDateTime(val) {
+  if (!val) return "—";
+  const s = String(val).trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)/.exec(s);
+  if (m) return `${m[3]}-${m[2]}-${m[1]} ${m[4]}`;
+  return fmtDate(s);
+}
+
+export function fmtMonth(val, shortYear = false) {
+  if (!val) return "—";
+  const m = /^(\d{4})-(\d{2})/.exec(String(val).trim());
+  if (!m) return String(val);
+  return shortYear ? `${m[2]}-${m[1].slice(2)}` : `${m[2]}-${m[1]}`;
+}
+
 export function renderCashflowChart(items) {
   if (!items || !items.length) {
     return `<div class="muted" style="padding:36px;text-align:center;">Aucune donnée de trésorerie pour le moment.</div>`;
@@ -40,14 +65,15 @@ export function renderCashflowChart(items) {
     const cx = padL + idx * step + step / 2;
     const hInc = ((d.income || 0) / maxVal) * chartH;
     const hExp = ((d.expenses || 0) / maxVal) * chartH;
+    const mLbl = fmtMonth(d.month);
     bars += `
       <rect x="${cx - barW - 2}" y="${padT + chartH - hInc}" width="${barW}" height="${hInc}" rx="4" fill="#10b981">
-        <title>${d.month} Revenus: ${fmtEur(d.income)}</title>
+        <title>${mLbl} Revenus: ${fmtEur(d.income)}</title>
       </rect>
       <rect x="${cx + 2}" y="${padT + chartH - hExp}" width="${barW}" height="${hExp}" rx="4" fill="#ef4444">
-        <title>${d.month} Dépenses: ${fmtEur(d.expenses)}</title>
+        <title>${mLbl} Dépenses: ${fmtEur(d.expenses)}</title>
       </rect>
-      <text x="${cx}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${d.month}</text>
+      <text x="${cx}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${mLbl}</text>
     `;
   });
 
@@ -216,7 +242,7 @@ export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur c
       rects += `
         <rect x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, segH).toFixed(1)}"
           fill="${seg.color || "#3b82f6"}" stroke="var(--card)" stroke-width="0.7" rx="1.5">
-          <title>${b.month} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%)</title>
+          <title>${fmtMonth(b.month)} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%)</title>
         </rect>`;
     });
 
@@ -226,7 +252,7 @@ export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur c
     }
 
     if (idx % xStep === 0 || idx === bars.length - 1) {
-      const shortMonth = bars.length > 12 ? b.month.slice(2) : b.month;
+      const shortMonth = fmtMonth(b.month, bars.length > 12);
       rects += `<text x="${cx.toFixed(1)}" y="${h - 10}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${shortMonth}</text>`;
     }
   });
@@ -330,7 +356,7 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
           data-amount="${seg.amount}"
           x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${rectH.toFixed(1)}"
           fill="${seg.color || "#3b82f6"}" stroke="${stroke}" stroke-width="${strokeW}" opacity="${opacity}" rx="1.5">
-          <title>${barData.month} • ${dirLabel} • ${seg.name}${fixTag} : ${fmtEur(seg.amount)} (${pct}%) — Cliquer pour voir les transactions</title>
+          <title>${fmtMonth(barData.month)} • ${dirLabel} • ${seg.name}${fixTag} : ${fmtEur(seg.amount)} (${pct}%) — Cliquer pour voir les transactions</title>
         </rect>`;
       if (seg.is_fixed) {
         out += `
@@ -348,7 +374,7 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       const capX2 = x + barW + 1.5;
       out += `
         <g>
-          <title>${barData.month} • ${dirLabel} fixes : ${fmtEur(fixedAmt)} (${fPct}% du mois)</title>
+          <title>${fmtMonth(barData.month)} • ${dirLabel} fixes : ${fmtEur(fixedAmt)} (${fPct}% du mois)</title>
           <line x1="${capX1.toFixed(1)}" y1="${fy.toFixed(1)}" x2="${capX2.toFixed(1)}" y2="${fy.toFixed(1)}"
             stroke="var(--card)" stroke-width="3.2" stroke-linecap="round" />
           <line x1="${capX1.toFixed(1)}" y1="${fy.toFixed(1)}" x2="${capX2.toFixed(1)}" y2="${fy.toFixed(1)}"
@@ -376,7 +402,7 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
     barsSvg += `<rect x="${xExp.toFixed(1)}" y="${(padT + chartH + 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1" fill="#ef4444" opacity="0.85" />`;
 
     if (idx % xStep === 0 || idx === months.length - 1) {
-      const shortMonth = months.length > 12 ? m.slice(2) : m;
+      const shortMonth = fmtMonth(m, months.length > 12);
       barsSvg += `<text x="${cx.toFixed(1)}" y="${h - 10}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${shortMonth}</text>`;
     }
   });

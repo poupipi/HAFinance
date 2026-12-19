@@ -775,9 +775,12 @@ def export_transactions_csv(
         "source",
     ])
     for t in items:
+        bd = str(t.get("booking_date") or "")
+        if len(bd) >= 10 and bd[4] == "-" and bd[7] == "-":
+            bd = f"{bd[8:10]}-{bd[5:7]}-{bd[0:4]}"
         writer.writerow([
             t["id"],
-            t["booking_date"],
+            bd,
             t["account_name"],
             t["institution"],
             t["counterparty"],

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { fmtEur, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart } from "./charts.js";
+import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
@@ -222,7 +222,7 @@ async function renderDashboard() {
           <div class="account-name">${esc(r.name)} <span class="badge">${freqLabel(r.frequency)}</span></div>
           <div class="account-meta">
             <span class="dot" style="background:${esc(r.category_color)}"></span>
-            ${esc(r.category_name)}${r.next_expected_date ? ` • Prochain : ${esc(r.next_expected_date)}` : ""}
+            ${esc(r.category_name)}${r.next_expected_date ? ` • Prochain : ${esc(fmtDate(r.next_expected_date))}` : ""}
           </div>
         </div>
         <div class="num negative" style="font-weight:600;">
@@ -351,7 +351,7 @@ async function renderRecurring() {
               .map(
                 (t) => `
               <tr>
-                <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+                <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
                 <td><span class="badge">${esc(t.account_name || "—")}</span></td>
                 <td>${esc(t.counterparty || "—")}</td>
                 <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
@@ -378,7 +378,7 @@ async function renderRecurring() {
           <td>
             <input type="text" class="rec-prop-name" data-idx="${idx}" value="${esc(p.name)}" style="font-weight:600;padding:4px 8px;margin-bottom:4px;" />
             <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span>${p.occurrences} fois • Dernier : ${esc(p.last_date)} • Prochain : ${esc(p.next_expected_date)}</span>
+              <span>${p.occurrences} fois • Dernier : ${esc(fmtDate(p.last_date))} • Prochain : ${esc(fmtDate(p.next_expected_date))}</span>
               ${p.price_change_note ? `<span class="badge badge-savings">↗ ${esc(p.price_change_note)}</span>` : ""}
               <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="prop-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(p.transactions || []).length})</button>
             </div>
@@ -425,7 +425,7 @@ async function renderRecurring() {
         </td>
         <td><span class="badge badge-${r.frequency === "yearly" ? "savings" : r.frequency === "weekly" ? "loan" : "checking"}">${freqLabel(r.frequency)}</span></td>
         <td><span class="dot" style="background:${esc(r.category_color)}"></span> ${esc(r.category_name)}</td>
-        <td style="white-space:nowrap;">${esc(r.next_expected_date || "—")}</td>
+        <td style="white-space:nowrap;">${esc(fmtDate(r.next_expected_date))}</td>
         <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
         <td class="num muted">${fmtEur(r.monthly_equivalent)}/mois</td>
         <td class="num" style="white-space:nowrap;">
@@ -463,7 +463,7 @@ async function renderRecurring() {
                   <tr>
                     <td><strong>${esc(a.name)}</strong> <span class="badge">${freqLabel(a.frequency)}</span></td>
                     <td><span class="badge">Archivé</span></td>
-                    <td>${esc(a.last_date || "—")}</td>
+                    <td>${esc(fmtDate(a.last_date))}</td>
                     <td class="num muted">-${fmtEur(a.expected_amount)}</td>
                     <td class="num">
                       <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${a.id}" data-active="true">↺ Réactiver</button>
@@ -481,7 +481,7 @@ async function renderRecurring() {
                       <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="exp-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;margin-left:6px;">👁 Voir (${(ep.transactions || []).length})</button>
                     </td>
                     <td><span class="badge badge-loan">Expiré (${ep.days_since_last} j)</span></td>
-                    <td>${esc(ep.last_date)}</td>
+                    <td>${esc(fmtDate(ep.last_date))}</td>
                     <td class="num muted">-${fmtEur(ep.expected_amount)}</td>
                     <td class="num">
                       <button class="btn btn-ghost btn-sm btn-rec-ignore-exp" data-idx="${idx}">Masquer</button>
@@ -730,7 +730,7 @@ async function renderTransactions() {
     .map((y) => `<option value="${esc(y.period)}" ${state.txFilters.period === y.period ? "selected" : ""}>Année ${esc(y.period)} (${y.count})</option>`)
     .join("");
   const txMonthOpts = (aiStatus.available_months || [])
-    .map((m) => `<option value="${esc(m.period)}" ${state.txFilters.period === m.period ? "selected" : ""}>${esc(m.period)} (${m.count})</option>`)
+    .map((m) => `<option value="${esc(m.period)}" ${state.txFilters.period === m.period ? "selected" : ""}>${esc(fmtMonth(m.period))} (${m.count})</option>`)
     .join("");
 
   const startIdx = txResp.total > 0 ? txResp.offset + 1 : 0;
@@ -747,7 +747,7 @@ async function renderTransactions() {
           const rowCat = catById.get(String(t.category_id)) || { color: t.category_color || "#64748b" };
           return `
         <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
-          <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+          <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
           <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
             <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -842,7 +842,7 @@ async function renderTransactions() {
         <div class="step-box" style="margin-bottom:12px;">
           <div class="section-header" style="margin-bottom:8px;">
             <div>
-              <strong>${esc(g.booking_date)}</strong> • <span class="badge">${esc(g.account_name)}</span> •
+              <strong>${esc(fmtDate(g.booking_date))}</strong> • <span class="badge">${esc(g.account_name)}</span> •
               <strong class="${g.amount >= 0 ? "positive" : "negative"}">${g.amount >= 0 ? "+" : ""}${fmtEur(g.amount)}</strong>
             </div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -900,7 +900,7 @@ async function renderTransactions() {
     <div class="section-header" style="margin-bottom:10px;">
       <div class="muted" style="font-size:0.82rem;">
         Affichage <strong>${startIdx}–${endIdx}</strong> sur <strong>${txResp.total}</strong> opération(s)
-        ${txResp.min_date && txResp.max_date ? ` (${esc(txResp.min_date)} → ${esc(txResp.max_date)})` : ""}
+        ${txResp.min_date && txResp.max_date ? ` (${esc(fmtDate(txResp.min_date))} → ${esc(fmtDate(txResp.max_date))})` : ""}
       </div>
       <div style="display:flex;gap:8px;">
         <button class="btn btn-secondary btn-sm" id="btn-tx-prev" ${hasPrev ? "" : "disabled"}>← Précédent</button>
@@ -921,7 +921,7 @@ async function renderTransactions() {
       <div class="card kpi-card">
         <div class="kpi-label">Opérations filtrées</div>
         <div class="kpi-value">${txResp.total}</div>
-        <div class="kpi-sub">${txResp.min_date && txResp.max_date ? `${esc(txResp.min_date)} → ${esc(txResp.max_date)}` : "—"}</div>
+        <div class="kpi-sub">${txResp.min_date && txResp.max_date ? `${esc(fmtDate(txResp.min_date))} → ${esc(fmtDate(txResp.max_date))}` : "—"}</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Revenus (sélection)</div>
@@ -1195,7 +1195,7 @@ async function openTransactionModal(txId) {
         <div class="step-title">📦 Commande Amazon associée</div>
         <div style="font-size:0.83rem;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;">
           ${amz.order_id ? `<span><strong>N° :</strong> <code>${esc(amz.order_id)}</code></span>` : ""}
-          ${amz.order_date ? `<span><strong>Date :</strong> ${esc(amz.order_date)}</span>` : ""}
+          ${amz.order_date ? `<span><strong>Date :</strong> ${esc(fmtDate(amz.order_date))}</span>` : ""}
           ${amz.total !== undefined && amz.total !== null ? `<span><strong>Total :</strong> ${fmtEur(amz.total)}</span>` : ""}
         </div>
         ${
@@ -1270,7 +1270,7 @@ async function openTransactionModal(txId) {
         <div class="detail-grid">
           <div class="detail-item">
             <div class="detail-label">Date comptable / Date valeur</div>
-            <div class="detail-value">${esc(tx.booking_date)} ${tx.value_date && tx.value_date !== tx.booking_date ? `<span class="muted">(valeur : ${esc(tx.value_date)})</span>` : ""}</div>
+            <div class="detail-value">${esc(fmtDate(tx.booking_date))} ${tx.value_date && tx.value_date !== tx.booking_date ? `<span class="muted">(valeur : ${esc(fmtDate(tx.value_date))})</span>` : ""}</div>
           </div>
           <div class="detail-item">
             <div class="detail-label">Catégorie</div>
@@ -1292,7 +1292,7 @@ async function openTransactionModal(txId) {
           </div>
           <div class="detail-item">
             <div class="detail-label">Importé le / Hash dédup</div>
-            <div class="detail-value" style="font-size:0.8rem;">${esc((tx.created_at || "").replace("T", " ").slice(0, 19))} <span class="muted">• <code>${esc((tx.dedup_hash || "").slice(0, 12))}</code></span></div>
+            <div class="detail-value" style="font-size:0.8rem;">${esc(fmtDateTime(tx.created_at))} <span class="muted">• <code>${esc((tx.dedup_hash || "").slice(0, 12))}</code></span></div>
           </div>
         </div>
 
@@ -1495,7 +1495,7 @@ async function renderAnalytics() {
     }
 
     panel.className = "an-drill-panel";
-    panel.innerHTML = `<div class="muted" style="padding:14px;">Chargement des opérations de <strong>${esc(seg.catName)}</strong> (${esc(seg.month)})...</div>`;
+    panel.innerHTML = `<div class="muted" style="padding:14px;">Chargement des opérations de <strong>${esc(seg.catName)}</strong> (${esc(fmtMonth(seg.month))})...</div>`;
 
     try {
       const txParams = {
@@ -1521,7 +1521,7 @@ async function renderAnalytics() {
               const rowCat = catByIdMap.get(String(t.category_id)) || { color: t.category_color || "#64748b" };
               return `
             <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
-              <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+              <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
               <td><span class="badge">${esc(t.account_name)}</span></td>
               <td>
                 <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1552,7 +1552,7 @@ async function renderAnalytics() {
         <div class="section-header" style="margin-bottom:10px;">
           <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
             <span class="dot" style="background:${esc(seg.catColor)};width:12px;height:12px;"></span>
-            <h3 style="margin:0;">${esc(seg.catName)} — ${esc(seg.month)}</h3>
+            <h3 style="margin:0;">${esc(seg.catName)} — ${esc(fmtMonth(seg.month))}</h3>
             <span class="badge">${seg.dir === "income" ? "Revenus" : "Dépenses"}</span>
             ${segFixBadge}
             <span class="badge">${txResp.total} op.</span>
@@ -1807,7 +1807,7 @@ async function renderInvestments() {
               .map(
                 (tr) => `
               <tr>
-                <td>${esc(tr.trade_date)}</td>
+                <td>${esc(fmtDate(tr.trade_date))}</td>
                 <td>${esc(tr.account_name)}</td>
                 <td><span class="badge">${esc(tr.trade_type)}</span></td>
                 <td>${esc(tr.security_name)} <span class="muted">(${esc(tr.isin)})</span></td>
@@ -1882,7 +1882,7 @@ async function renderLoans() {
               (ev) => `
           <div class="account-row">
             <div>
-              <strong>${esc(ev.event_date)}</strong> — <span class="badge">${esc(ev.event_type)}</span>
+              <strong>${esc(fmtDate(ev.event_date))}</strong> — <span class="badge">${esc(ev.event_type)}</span>
               <span class="muted">${esc(ev.notes)}</span>
             </div>
             <div style="display:flex;align-items:center;gap:10px;">
@@ -1900,8 +1900,8 @@ async function renderLoans() {
           <div>
             <h2>${esc(loan.name)} <span class="muted">(${esc(loan.institution)})</span></h2>
             <div class="muted" style="font-size:0.82rem;">
-              Taux ${c.current_rate}% • Mensualité ${fmtEur(c.monthly_payment)} • Début ${esc(loan.start_date)}
-              ${loan.fixed_rate_end_date ? ` • Fin taux fixe : ${esc(loan.fixed_rate_end_date)}` : ""}
+              Taux ${c.current_rate}% • Mensualité ${fmtEur(c.monthly_payment)} • Début ${esc(fmtDate(loan.start_date))}
+              ${loan.fixed_rate_end_date ? ` • Fin taux fixe : ${esc(fmtDate(loan.fixed_rate_end_date))}` : ""}
             </div>
           </div>
           <button class="btn btn-danger btn-sm btn-del-loan" data-id="${loan.id}">Supprimer</button>
@@ -1911,7 +1911,7 @@ async function renderLoans() {
           <div class="step-box"><div class="kpi-label">Capital restant dû</div><div style="font-size:1.35rem;font-weight:700;" class="negative">${fmtEur(c.current_balance)}</div></div>
           <div class="step-box"><div class="kpi-label">Capital remboursé (${c.progress_pct}%)</div><div style="font-size:1.35rem;font-weight:700;" class="positive">${fmtEur(c.principal_paid_to_date)}</div></div>
           <div class="step-box"><div class="kpi-label">Intérêts payés / restants</div><div style="font-size:1.05rem;font-weight:700;">${fmtEur(c.interest_paid_to_date)} <span class="muted">/ ${fmtEur(c.remaining_interest)}</span></div></div>
-          <div class="step-box"><div class="kpi-label">Fin estimée</div><div style="font-size:1.25rem;font-weight:700;">${esc(c.payoff_date)}</div><div class="muted" style="font-size:0.76rem;">${Math.floor(c.remaining_months / 12)} ans ${c.remaining_months % 12} mois</div></div>
+          <div class="step-box"><div class="kpi-label">Fin estimée</div><div style="font-size:1.25rem;font-weight:700;">${esc(fmtDate(c.payoff_date))}</div><div class="muted" style="font-size:0.76rem;">${Math.floor(c.remaining_months / 12)} ans ${c.remaining_months % 12} mois</div></div>
         </div>
 
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.progress_pct)}%"></div></div>
@@ -2047,7 +2047,7 @@ async function renderSync() {
     .map((y) => `<option value="${esc(y.period)}">Année ${esc(y.period)} (${y.count} op.)</option>`)
     .join("");
   const aiMonthOpts = (aiStatus.available_months || [])
-    .map((m) => `<option value="${esc(m.period)}">Mois ${esc(m.period)} (${m.count} op.)</option>`)
+    .map((m) => `<option value="${esc(m.period)}">Mois ${esc(fmtMonth(m.period))} (${m.count} op.)</option>`)
     .join("");
 
   const connsHtml = ebConns.length
@@ -2058,7 +2058,7 @@ async function renderSync() {
         <div>
           <strong>${esc(c.aspsp_name)}</strong> (${esc(c.aspsp_country)})
           <span class="badge">${esc(c.status)}</span>
-          <div class="muted" style="font-size:0.78rem;">Valide jusqu'au : ${esc((c.valid_until || "—").slice(0, 10))}</div>
+          <div class="muted" style="font-size:0.78rem;">Valide jusqu'au : ${esc(fmtDate(c.valid_until))}</div>
         </div>
       </div>`
         )
@@ -2449,7 +2449,7 @@ async function renderSync() {
                     .map(
                       (sr) => `
                   <tr>
-                    <td>${esc((sr.finished_at || sr.started_at || "").replace("T", " ").slice(0, 19))}</td>
+                    <td>${esc(fmtDateTime(sr.finished_at || sr.started_at))}</td>
                     <td><code>${esc(sr.source)}</code></td>
                     <td><span class="badge">${esc(sr.status)}</span></td>
                     <td class="num">${sr.items_imported}</td>
@@ -2808,7 +2808,7 @@ async function renderSync() {
                   .map(
                     (t) => `
                   <tr>
-                    <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+                    <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
                     <td><span class="badge">${esc(t.account_name || "—")}</span></td>
                     <td>${esc(t.counterparty || "—")}</td>
                     <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
