@@ -743,6 +743,16 @@ def test_duplicate_detection_prefers_enable_banking_and_preserves_category(
         kept = next(t for t in txs if t["id"] == eb_id)
         assert kept["category_name"] == "Courses & Alimentation"
 
+        # Test clean reset preserves settings, categories & rules while wiping transactions
+        client.post("/api/ai/config", json={"api_key": "AIzaSyKeepMe12345"})
+        reset_res = client.post("/api/admin/reset-data", json={"keep_eb_connections": True}).json()
+        assert reset_res["reset"] is True
+        assert reset_res["deleted"]["transactions"] == 3
+        assert client.get("/api/transactions").json()["total"] == 0
+        assert client.get("/api/ai/status").json()["configured"] is True
+        assert len(client.get("/api/categories").json()) > 0
+        assert len(client.get("/api/rules").json()) > 0
+
 
 
 

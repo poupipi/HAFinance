@@ -1240,10 +1240,15 @@ def _process_finanzguru_xlsx_bytes(
 
         eb_overlap_remaining: dict[tuple[int, str, str], int] = {}
         for r in conn.execute(
-            "SELECT account_id, booking_date, amount, COUNT(*) AS cnt "
-            "FROM transactions WHERE external_id IS NOT NULL GROUP BY account_id, booking_date, amount"
+            "SELECT account_id, booking_date, value_date, amount "
+            "FROM transactions WHERE external_id IS NOT NULL"
         ).fetchall():
-            eb_overlap_remaining[(r["account_id"], r["booking_date"], f"{float(r['amount']):.2f}")] = int(r["cnt"])
+            amt_key = f"{float(r['amount']):.2f}"
+            k1 = (r["account_id"], r["booking_date"], amt_key)
+            eb_overlap_remaining[k1] = eb_overlap_remaining.get(k1, 0) + 1
+            if r["value_date"] and r["value_date"] != r["booking_date"]:
+                k2 = (r["account_id"], r["value_date"], amt_key)
+                eb_overlap_remaining[k2] = eb_overlap_remaining.get(k2, 0) + 1
 
         for tx in txs:
             acc_iban = tx["account_iban"]
@@ -1610,6 +1615,46 @@ def list_sync_runs(limit: int = 30) -> list[dict[str, Any]]:
 @app.post("/api/demo/seed")
 def api_seed_demo() -> dict[str, Any]:
     return seed_demo_data(db)
+
+
+class ResetDataPayload(BaseModel):
+    keep_eb_connections: bool = True
+
+
+@app.post("/api/admin/reset-data")
+def api_reset_data(payload: ResetDataPayload) -> dict[str, Any]:
+    """Wipe financial data for a clean restart while keeping keys, API config, categories & rules."""
+    with db.session() as conn:
+        tx_del = conn.execute("DELETE FROM transactions").rowcount
+        tr_del = conn.execute("DELETE FROM investment_trades").rowcount
+        conn.execute("DELETE FROM price_history")
+        conn.execute("DELETE FROM securities")
+        conn.execute("DELETE FROM loan_events")
+        loans_del = conn.execute("DELETE FROM loans").rowcount
+        rec_del = conn.execute("DELETE FROM recurring_items").rowcount
+        amz_del = conn.execute("DELETE FROM amazon_orders").rowcount
+        conn.execute("DELETE FROM net_worth_snapshots")
+        conn.execute("DELETE FROM sync_runs")
+
+        if payload.keep_eb_connections:
+            acc_del = conn.execute("DELETE FROM accounts WHERE connection_id IS NULL").rowcount
+            conn.execute("UPDATE accounts SET balance = 0.0, balance_updated_at = NULL")
+        else:
+            acc_del = conn.execute("DELETE FROM accounts").rowcount
+            conn.execute("DELETE FROM bank_connections")
+
+    return {
+        "reset": True,
+        "keep_eb_connections": payload.keep_eb_connections,
+        "deleted": {
+            "transactions": tx_del,
+            "trades": tr_del,
+            "loans": loans_del,
+            "recurring": rec_del,
+            "amazon_orders": amz_del,
+            "accounts": acc_del,
+        },
+    }
 
 
 @app.post("/api/demo/clear")

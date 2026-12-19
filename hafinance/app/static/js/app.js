@@ -1441,6 +1441,10 @@ async function renderSync() {
               ${checkAccOpts}
             </select>
           </div>
+          <label style="display:flex;align-items:center;gap:7px;font-size:0.78rem;color:var(--text-muted);margin-bottom:8px;cursor:pointer;">
+            <input type="checkbox" name="auto_create_accounts" ${checkAccounts.length ? "" : "checked"} style="width:auto;" />
+            Créer aussi les comptes inconnus (décocher pour importer uniquement dans tes comptes DKB existants)
+          </label>
           <div class="dropzone"><input type="file" name="file" accept=".xlsx,.csv" required /></div>
           <button class="btn btn-sm full-width" type="submit">📥 Importer Finanzguru (.xlsx) / CSV</button>
         </form>
@@ -1636,7 +1640,7 @@ async function renderSync() {
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" style="margin-bottom:20px;">
       <div class="section-header"><h3>Journal des synchronisations & imports</h3></div>
       <div class="table-wrap">
         <table>
@@ -1662,6 +1666,22 @@ async function renderSync() {
           </tbody>
         </table>
       </div>
+    </div>
+
+    <div class="card" style="border-color:rgba(239,68,68,0.4);">
+      <div class="section-header">
+        <h3>🧹 Repartir sur une base saine (réinitialisation propre)</h3>
+      </div>
+      <p class="muted" style="font-size:0.83rem;margin-top:0;">
+        Supprime toutes les <strong>transactions</strong>, <strong>investissements</strong>, <strong>prêts</strong>, <strong>abonnements</strong>,
+        <strong>commandes Amazon</strong> et <strong>comptes manuels / Finanzguru</strong>.<br />
+        <strong>Conservés intacts :</strong> ta clé privée <code>.pem</code> Enable Banking, ton App ID, ta clé API Gemini, toutes tes <strong>catégories</strong> et <strong>règles de catégorisation</strong>.
+      </p>
+      <label style="display:flex;align-items:center;gap:8px;font-size:0.83rem;margin-bottom:12px;cursor:pointer;">
+        <input type="checkbox" id="chk-reset-keep-eb" checked style="width:auto;" />
+        Garder ma session Enable Banking active et mes comptes DKB liés (tu n'auras qu'à cliquer sur « Synchroniser maintenant » sans revalider la DKB-App)
+      </label>
+      <button class="btn btn-danger btn-sm" id="btn-reset-data">🧹 Réinitialiser toutes les données financières</button>
     </div>
   `;
 
@@ -1776,11 +1796,12 @@ async function renderSync() {
   document.getElementById("form-bank-history")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const accId = e.target.querySelector("select").value;
+    const autoCreate = Boolean(e.target.querySelector("input[name=auto_create_accounts]")?.checked);
     const file = e.target.querySelector("input[type=file]").files[0];
     if (!file) return;
     try {
       if (file.name.toLowerCase().endsWith(".xlsx")) {
-        const res = await api.importFinanzguruXlsx(file, accId);
+        const res = await api.importFinanzguruXlsx(file, accId, autoCreate);
         toast(res.message, "success");
       } else {
         if (!accId) {
@@ -1790,6 +1811,24 @@ async function renderSync() {
         const res = await api.importBankCsv(accId, file);
         toast(`${res.imported} opération(s) CSV importée(s), ${res.skipped} doublon(s).`, "success");
       }
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-reset-data")?.addEventListener("click", async () => {
+    const keepEb = Boolean(document.getElementById("chk-reset-keep-eb")?.checked);
+    const msg = keepEb
+      ? "Effacer toutes les transactions, prêts, investissements, abonnements et comptes manuels ? (Tes clés, catégories, règles et comptes DKB Enable Banking seront conservés)"
+      : "Effacer TOUTES les données financières ET les connexions Enable Banking ? (Seules tes clés, catégories et règles seront conservées)";
+    if (!window.confirm(msg)) return;
+    try {
+      const res = await api.resetData(keepEb);
+      toast(
+        `Base réinitialisée (${res.deleted.transactions} opérations supprimées). Tu peux maintenant cliquer sur « Synchroniser maintenant » puis importer Finanzguru !`,
+        "success"
+      );
       renderSync();
     } catch (err) {
       toast(err.message, "error");

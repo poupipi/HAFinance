@@ -162,10 +162,10 @@ export const api = {
     uploadFileChunked(file, "sg_csv", { account_id: Number(accountId) }),
   importBankCsv: (accountId, file) =>
     uploadFileChunked(file, "bank_csv", { account_id: Number(accountId) }),
-  importFinanzguruXlsx: (file, fallbackAccountId = "") =>
+  importFinanzguruXlsx: (file, fallbackAccountId = "", autoCreateAccounts = false) =>
     uploadFileChunked(file, "finanzguru_xlsx", {
       fallback_account_id: fallbackAccountId ? Number(fallbackAccountId) : null,
-      auto_create_accounts: true,
+      auto_create_accounts: Boolean(autoCreateAccounts),
     }),
   importAmazonCsv: (file) => uploadFileChunked(file, "amazon_csv"),
   reconcileAmazon: () => apiRequest("api/amazon/reconcile", { method: "POST" }),
@@ -179,4 +179,9 @@ export const api = {
   syncRuns: () => apiRequest("api/sync-runs"),
   seedDemo: () => apiRequest("api/demo/seed", { method: "POST" }),
   clearDemo: () => apiRequest("api/demo/clear", { method: "POST" }),
+  resetData: (keepEbConnections = true) =>
+    apiRequest("api/admin/reset-data", {
+      method: "POST",
+      body: { keep_eb_connections: Boolean(keepEbConnections) },
+    }),
 };
