@@ -101,6 +101,7 @@ export const api = {
 
   categories: () => apiRequest("api/categories"),
   createCategory: (payload) => apiRequest("api/categories", { method: "POST", body: payload }),
+  deleteCategory: (id) => apiRequest(`api/categories/${id}`, { method: "DELETE" }),
   createCategoriesBulk: (categories) => apiRequest("api/categories/bulk", { method: "POST", body: { categories } }),
   rules: () => apiRequest("api/rules"),
   createRule: (payload) => apiRequest("api/rules", { method: "POST", body: payload }),

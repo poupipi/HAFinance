@@ -763,6 +763,21 @@ def create_categories_bulk(payload: CategoryBulkCreate) -> dict[str, int]:
     return {"created": created}
 
 
+@app.delete("/api/categories/{category_id}")
+def delete_category(category_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        row = conn.execute("SELECT id, name FROM categories WHERE id = ?", (category_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Catégorie introuvable")
+        if row["name"] == "Non catégorisé":
+            raise HTTPException(status_code=400, detail="Impossible de supprimer la catégorie par défaut 'Non catégorisé'.")
+        uncat = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()
+        if uncat:
+            conn.execute("UPDATE transactions SET category_id = ? WHERE category_id = ?", (uncat["id"], category_id))
+        conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+    return {"deleted": True}
+
+
 # ------------------------------------------------------------------
 # Gemini AI Anonymized Categorizer & Taxonomy Advisor
 # ------------------------------------------------------------------

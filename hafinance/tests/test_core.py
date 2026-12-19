@@ -448,6 +448,11 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         bulk = client.post("/api/categories/bulk", json={"categories": tax["suggested_categories"]}).json()
         assert bulk["created"] == 1
 
+        # Test manual category create & delete
+        c_new = client.post("/api/categories", json={"name": "Cadeaux", "kind": "expense", "color": "#ec4899"}).json()
+        assert c_new["name"] == "Cadeaux"
+        assert client.delete(f"/api/categories/{c_new['id']}").status_code == 200
+
         prev_all = client.post("/api/ai/categorize/preview?scope=all&offset=0&max_groups=10&period=2026-11").json()
         assert prev_all["total_groups"] == 1
         assert prev_all["has_more"] is False

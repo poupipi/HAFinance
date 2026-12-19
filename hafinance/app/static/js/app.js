@@ -1641,6 +1641,43 @@ async function renderSync() {
 
       <div class="card">
         <div class="section-header">
+          <h3>Gérer mes catégories (${categories.length})</h3>
+        </div>
+        <form id="form-new-category" style="margin-bottom:12px;">
+          <div class="form-grid">
+            <div class="field"><label>Nom de la catégorie</label><input name="name" placeholder="Ex: Enfants, Maison, Cadeaux..." required /></div>
+            <div class="field"><label>Type</label>
+              <select name="kind">
+                <option value="expense">Dépense</option>
+                <option value="income">Revenu</option>
+                <option value="investment">Investissement / Épargne</option>
+                <option value="transfer">Virement interne (exclu des stats)</option>
+              </select>
+            </div>
+            <div class="field"><label>Couleur</label><input type="color" name="color" value="#3b82f6" style="height:36px;padding:2px 4px;" /></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Créer la catégorie</button>
+        </form>
+        <div style="display:flex;gap:7px;flex-wrap:wrap;max-height:175px;overflow-y:auto;">
+          ${categories
+            .map(
+              (c) => `
+            <span class="badge" style="padding:5px 9px;">
+              <span class="dot" style="background:${esc(c.color)}"></span>
+              ${esc(c.name)} <span class="muted" style="font-weight:400;">(${esc(c.kind)})</span>
+              ${
+                c.name !== "Non catégorisé"
+                  ? `<button class="btn btn-ghost btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" style="padding:0 5px;margin-left:3px;border:0;">×</button>`
+                  : ""
+              }
+            </span>`
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-header">
           <h3>Règles de catégorisation auto (${rules.length})</h3>
           <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
         </div>
@@ -2194,6 +2231,35 @@ async function renderSync() {
     toast("Compte créé !", "success");
     renderSync();
   });
+
+  document.getElementById("form-new-category")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api.createCategory({
+        name: fd.get("name"),
+        kind: fd.get("kind"),
+        color: fd.get("color") || "#3b82f6",
+      });
+      toast(`Catégorie "${fd.get("name")}" créée !`, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.querySelectorAll(".btn-del-category").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!window.confirm(`Supprimer la catégorie "${b.dataset.name}" ? (Les transactions associées repasseront en "Non catégorisé")`)) return;
+      try {
+        await api.deleteCategory(b.dataset.id);
+        toast(`Catégorie "${b.dataset.name}" supprimée.`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    })
+  );
 
   document.getElementById("form-new-rule")?.addEventListener("submit", async (e) => {
     e.preventDefault();
