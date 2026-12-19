@@ -112,6 +112,8 @@ export const api = {
   recurringConfirm: (payload) => apiRequest("api/recurring/confirm", { method: "POST", body: payload }),
   recurringIgnore: (payload) => apiRequest("api/recurring/ignore", { method: "POST", body: payload }),
   recurringDelete: (id) => apiRequest(`api/recurring/${id}`, { method: "DELETE" }),
+  recurringArchive: (id, isActive = false) =>
+    apiRequest(`api/recurring/${id}/archive?is_active=${isActive ? "true" : "false"}`, { method: "POST" }),
   recurringReset: () => apiRequest("api/recurring/reset", { method: "POST" }),
 
   ebStatus: () => apiRequest("api/enablebanking/status"),

@@ -273,6 +273,7 @@ async function renderRecurring() {
             <input type="text" class="rec-prop-name" data-idx="${idx}" value="${esc(p.name)}" style="font-weight:600;padding:4px 8px;margin-bottom:4px;" />
             <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span>${p.occurrences} fois • Dernier : ${esc(p.last_date)} • Prochain : ${esc(p.next_expected_date)}</span>
+              ${p.price_change_note ? `<span class="badge badge-savings">↗ ${esc(p.price_change_note)}</span>` : ""}
               <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="prop-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(p.transactions || []).length})</button>
             </div>
           </td>
@@ -307,7 +308,10 @@ async function renderRecurring() {
           (r) => `
       <tr class="rec-conf-row" data-freq="${esc(r.frequency)}">
         <td>
-          <div style="font-weight:600;">${esc(r.name)}</div>
+          <div style="font-weight:600;">
+            ${esc(r.name)}
+            ${r.is_overdue ? `<span class="badge badge-loan" style="margin-left:6px;">⚠️ Plus de débit récent</span>` : ""}
+          </div>
           <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span>Motif : <code>${esc(r.match_pattern)}</code> • ${r.occurrences || 0} op.</span>
             <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="conf-tx-${r.id}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(r.transactions || []).length})</button>
@@ -318,7 +322,10 @@ async function renderRecurring() {
         <td style="white-space:nowrap;">${esc(r.next_expected_date || "—")}</td>
         <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
         <td class="num muted">${fmtEur(r.monthly_equivalent)}/mois</td>
-        <td class="num"><button class="btn btn-danger btn-sm btn-rec-del" data-id="${r.id}">×</button></td>
+        <td class="num" style="white-space:nowrap;">
+          <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${r.id}" data-active="false" title="Marquer comme terminé / résilié">📦 Terminer</button>
+          <button class="btn btn-danger btn-sm btn-rec-del" data-id="${r.id}">×</button>
+        </td>
       </tr>
       <tr id="conf-tx-${r.id}" class="hidden rec-conf-detail" data-freq="${esc(r.frequency)}">
         <td colspan="7" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
@@ -326,6 +333,64 @@ async function renderRecurring() {
         )
         .join("")
     : `<tr><td colspan="7" class="muted" style="text-align:center;padding:22px;">Confirme tes premières dépenses récurrentes ci-dessus pour calculer ton budget fixe mensuel.</td></tr>`;
+
+  const expiredList = data.expired_proposals || [];
+  const archivedList = data.archived || [];
+  const expiredHtml =
+    expiredList.length || archivedList.length
+      ? `<div class="card" style="margin-bottom:20px;">
+        <details>
+          <summary style="cursor:pointer;font-weight:650;font-size:0.98rem;">
+            🕘 Contrats terminés / expirés (${expiredList.length + archivedList.length}) — exclus de ton budget actif
+          </summary>
+          <div class="muted" style="font-size:0.8rem;margin:8px 0 12px;">
+            Anciens loyers, contrats résiliés ou prélèvements sans nouveau débit depuis longtemps. Ils ne comptent plus dans tes charges mensuelles actives.
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Contrat</th><th>Statut</th><th>Dernier débit</th><th class="num">Ancien montant</th><th class="num">Action</th></tr></thead>
+              <tbody>
+                ${archivedList
+                  .map(
+                    (a) => `
+                  <tr>
+                    <td><strong>${esc(a.name)}</strong> <span class="badge">${freqLabel(a.frequency)}</span></td>
+                    <td><span class="badge">Archivé</span></td>
+                    <td>${esc(a.last_date || "—")}</td>
+                    <td class="num muted">-${fmtEur(a.expected_amount)}</td>
+                    <td class="num">
+                      <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${a.id}" data-active="true">↺ Réactiver</button>
+                      <button class="btn btn-danger btn-sm btn-rec-del" data-id="${a.id}">×</button>
+                    </td>
+                  </tr>`
+                  )
+                  .join("")}
+                ${expiredList
+                  .map(
+                    (ep, idx) => `
+                  <tr>
+                    <td>
+                      <strong>${esc(ep.name)}</strong> <span class="badge">${freqLabel(ep.frequency)}</span>
+                      <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="exp-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;margin-left:6px;">👁 Voir (${(ep.transactions || []).length})</button>
+                    </td>
+                    <td><span class="badge badge-loan">Expiré (${ep.days_since_last} j)</span></td>
+                    <td>${esc(ep.last_date)}</td>
+                    <td class="num muted">-${fmtEur(ep.expected_amount)}</td>
+                    <td class="num">
+                      <button class="btn btn-ghost btn-sm btn-rec-ignore-exp" data-idx="${idx}">Masquer</button>
+                    </td>
+                  </tr>
+                  <tr id="exp-tx-${idx}" class="hidden">
+                    <td colspan="5" style="padding:4px 8px 12px;">${renderTxMiniTable(ep.transactions)}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>`
+      : "";
 
   const ignoredHtml = data.ignored.length
     ? `<div class="card">
@@ -398,6 +463,7 @@ async function renderRecurring() {
       </div>
     </div>
 
+    ${expiredHtml}
     ${ignoredHtml}
   `;
 
@@ -446,6 +512,24 @@ async function renderRecurring() {
     btn.addEventListener("click", async () => {
       await api.recurringDelete(btn.dataset.id);
       toast("Entrée supprimée / restaurée.", "success");
+      renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-archive").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const reactivate = btn.dataset.active === "true";
+      await api.recurringArchive(btn.dataset.id, reactivate);
+      toast(reactivate ? "Abonnement réactivé." : "Abonnement marqué comme terminé (sorti du budget actif).", "success");
+      renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-ignore-exp").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const ep = expiredList[Number(btn.dataset.idx)];
+      await api.recurringIgnore({ name: ep.name, match_pattern: ep.match_pattern, frequency: ep.frequency });
+      toast(`"${ep.name}" masqué.`, "info");
       renderRecurring();
     });
   });

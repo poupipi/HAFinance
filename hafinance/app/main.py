@@ -401,6 +401,14 @@ def reset_recurring() -> dict[str, int]:
     return {"deleted": RecurringService(db).reset_all()}
 
 
+@app.post("/api/recurring/{item_id}/archive")
+def toggle_archive_recurring(item_id: int, is_active: bool = Query(False)) -> dict[str, Any]:
+    ok = RecurringService(db).set_active(item_id, is_active=is_active)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Dépense récurrente introuvable")
+    return {"updated": True, "is_active": is_active}
+
+
 @app.post("/api/recurring/confirm")
 def confirm_recurring(payload: RecurringConfirmPayload) -> dict[str, Any]:
     return RecurringService(db).confirm_item(**payload.model_dump())

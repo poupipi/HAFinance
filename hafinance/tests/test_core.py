@@ -614,8 +614,58 @@ def test_recurring_12_month_window_ignores_old_cancelled_but_keeps_active_yearly
 
         # Full history (months=0) includes both
         ov_all = client.get("/api/recurring?months=0").json()
-        names_all = [p["name"] for p in ov_all["proposals"]]
+        names_all = [p["name"] for p in ov_all["proposals"]] + [p["name"] for p in ov_all["expired_proposals"]]
         assert any("McFit" in n for n in names_all)
+
+
+def test_recurring_tariff_increase_and_expired_rent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Test sequential credit payment increase (merged into 1 active contract) + expired rent (moved to expired)."""
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "tariff_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 3000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+        rows = [
+            # Mortgage increased from 1100€ (Jun-Aug) -> 1350€ (Sep-Dec) -> MUST be 1 single active contract at 1350€!
+            ("c1", "2026-06-02", -1100.00, "ING Baufinanzierung", "Rate Darlehen"),
+            ("c2", "2026-07-02", -1100.00, "ING Baufinanzierung", "Rate Darlehen"),
+            ("c3", "2026-08-02", -1100.00, "ING Baufinanzierung", "Rate Darlehen"),
+            ("c4", "2026-09-02", -1350.00, "ING Baufinanzierung", "Rate Darlehen"),
+            ("c5", "2026-10-02", -1350.00, "ING Baufinanzierung", "Rate Darlehen"),
+            ("c6", "2026-11-02", -1350.00, "ING Baufinanzierung", "Rate Darlehen"),
+            ("c7", "2026-12-02", -1350.00, "ING Baufinanzierung", "Rate Darlehen"),
+            # Old rent paid until July 2026 (stopped 5 months ago -> MUST be in expired_proposals, NOT active!)
+            ("r1", "2026-04-01", -950.00, "Vermieter Müller", "Miete Wohnung"),
+            ("r2", "2026-05-01", -950.00, "Vermieter Müller", "Miete Wohnung"),
+            ("r3", "2026-06-01", -950.00, "Vermieter Müller", "Miete Wohnung"),
+            ("r4", "2026-07-01", -950.00, "Vermieter Müller", "Miete Wohnung"),
+        ]
+        for h, dt, amt, cp, desc in rows:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, 'BOOK', '2026-12-01T00:00:00Z')",
+                (acc_id, h, dt, amt, cp, desc, uncat_id),
+            )
+
+    with TestClient(main_mod.app) as client:
+        ov = client.get("/api/recurring?months=12").json()
+        # Only 1 active proposal: ING Baufinanzierung at 1350€ with price change note!
+        assert len(ov["proposals"]) == 1
+        assert ov["proposals"][0]["expected_amount"] == 1350.0
+        assert "1100.00" in ov["proposals"][0]["price_change_note"]
+        assert "1350.00" in ov["proposals"][0]["price_change_note"]
+        # Old rent automatically classified as expired!
+        assert len(ov["expired_proposals"]) == 1
+        assert "Müller" in ov["expired_proposals"][0]["name"]
+
 
 
 

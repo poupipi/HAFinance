@@ -36,6 +36,14 @@ FREQUENCY_DAYS = {
     "yearly": 365,
 }
 
+# Maximum days since last payment before a recurring contract is considered expired/ended
+MAX_OVERDUE_DAYS = {
+    "weekly": 28,
+    "monthly": 65,
+    "quarterly": 140,
+    "yearly": 420,
+}
+
 RECURRING_CATEGORY_HINTS: list[tuple[tuple[str, ...], str]] = [
     (("netflix", "spotify", "disney", "telekom", "vodafone", "o2", "1&1", "apple.com", "icloud", "openai", "youtube", "prime", "mobilfunk", "internet"), "Télécom & Abonnements"),
     (("allianz", "huk", "axa", "ergo", "adac", "techniker", "aok", "barmer", "versicherung", "haftpflicht", "hausrat", "mutuelle"), "Assurances & Santé"),
@@ -303,6 +311,7 @@ class RecurringService:
 
         # Refresh live stats on confirmed items (respecting amount bucket when split!)
         confirmed: list[dict[str, Any]] = []
+        archived: list[dict[str, Any]] = []
         ignored: list[dict[str, Any]] = []
         for item in saved_rows:
             if item["status"] == "ignored":
@@ -322,10 +331,12 @@ class RecurringService:
                 item["last_date"] = last_d
                 item["occurrences"] = len(matched)
                 try:
-                    nd = date.fromisoformat(last_d) + timedelta(days=FREQUENCY_DAYS.get(item["frequency"], 30))
+                    last_d_obj = date.fromisoformat(last_d)
+                    nd = last_d_obj + timedelta(days=FREQUENCY_DAYS.get(item["frequency"], 30))
                     item["next_expected_date"] = nd.isoformat()
+                    item["is_overdue"] = (today - last_d_obj).days > MAX_OVERDUE_DAYS.get(item["frequency"], 65)
                 except ValueError:
-                    pass
+                    item["is_overdue"] = False
                 item["transactions"] = [
                     {
                         "id": t["id"],
@@ -339,23 +350,28 @@ class RecurringService:
                 ]
             else:
                 item["transactions"] = []
-            confirmed.append(item)
+                item["is_overdue"] = False
+            if item.get("is_active", 1):
+                confirmed.append(item)
+            else:
+                archived.append(item)
 
-        # Detect proposals per (merchant, amount-cluster) so separate contracts never get averaged together!
+        # Detect proposals per (merchant, amount-cluster), merging sequential tariff changes
+        # and separating active vs expired (ended) contracts!
         proposals: list[dict[str, Any]] = []
+        expired_proposals: list[dict[str, Any]] = []
+
         for key, merchant_items in grouped.items():
-            # Evaluate recent items for weekly/monthly/quarterly, and extended window for yearly
             recent_items = (
                 [it for it in merchant_items if date.fromisoformat(it["booking_date"][:10]) >= active_cutoff]
                 if active_cutoff
                 else merchant_items
             )
             if not recent_items:
-                # Merchant had no payments in the active window (cancelled / old) -> skip completely!
                 continue
 
             raw_clusters = cluster_by_amount(merchant_items, tolerance_pct=0.15)
-            valid_clusters: list[tuple[list[dict[str, Any]], str, float, float]] = []
+            valid_clusters: list[dict[str, Any]] = []
             for cl_full in raw_clusters:
                 cl_recent = (
                     [it for it in cl_full if date.fromisoformat(it["booking_date"][:10]) >= active_cutoff]
@@ -365,7 +381,6 @@ class RecurringService:
                 if not cl_recent:
                     continue
 
-                # 1. Try weekly/monthly/quarterly strictly on the active window (e.g. last 12 months)
                 cadence = None
                 chosen_cl = cl_recent
                 if len(cl_recent) >= 2:
@@ -375,7 +390,6 @@ class RecurringService:
                         cadence = c_recent
                         chosen_cl = cl_recent
 
-                # 2. Try yearly on extended window (requires at least 1 payment inside active window!)
                 if cadence is None and len(cl_full) >= 2:
                     full_dates = [date.fromisoformat(it["booking_date"][:10]) for it in cl_full]
                     c_full = classify_cadence(full_dates)
@@ -389,27 +403,77 @@ class RecurringService:
                 med_amt = round(statistics.median(abs(float(it["amount"])) for it in chosen_cl), 2)
                 if med_amt <= 0:
                     continue
-                valid_clusters.append((chosen_cl, freq, interval_score, med_amt))
+                cl_dates = [date.fromisoformat(it["booking_date"][:10]) for it in chosen_cl]
+                valid_clusters.append(
+                    {
+                        "items": chosen_cl,
+                        "freq": freq,
+                        "score": interval_score,
+                        "amount": med_amt,
+                        "min_date": min(cl_dates),
+                        "max_date": max(cl_dates),
+                        "price_change_note": "",
+                    }
+                )
 
-            is_multi_contract = len(valid_clusters) > 1
-            for cl_idx, (cl, freq, interval_score, med_amt) in enumerate(valid_clusters):
+            # Merge sequential tariff increases on the SAME merchant & frequency
+            # (non-overlapping date ranges: old ended before new started -> 1 contract at new price!)
+            valid_clusters.sort(key=lambda c: c["min_date"])
+            merged_clusters: list[dict[str, Any]] = []
+            for cl in valid_clusters:
+                merged = False
+                for prev in merged_clusters:
+                    if prev["freq"] != cl["freq"]:
+                        continue
+                    gap_days = (cl["min_date"] - prev["max_date"]).days
+                    max_gap = FREQUENCY_DAYS[cl["freq"]] * 2 + 15
+                    # Strictly sequential (non-overlapping): prev ended before cl started
+                    if 0 < gap_days <= max_gap:
+                        old_amt = prev["amount"]
+                        new_amt = cl["amount"]
+                        prev["items"] = sorted(prev["items"] + cl["items"], key=lambda x: x["booking_date"])
+                        prev["amount"] = new_amt
+                        prev["max_date"] = max(prev["max_date"], cl["max_date"])
+                        prev["score"] = max(prev["score"], cl["score"])
+                        prev["price_change_note"] = f"Tarif mis à jour : {old_amt:.2f} € → {new_amt:.2f} €"
+                        merged = True
+                        break
+                if not merged:
+                    merged_clusters.append(cl)
+
+            active_parallel_count = sum(
+                1 for c in merged_clusters if (today - c["max_date"]).days <= MAX_OVERDUE_DAYS[c["freq"]]
+            )
+            is_multi_contract = active_parallel_count > 1
+
+            for cl_idx, cl_obj in enumerate(merged_clusters):
+                cl = cl_obj["items"]
+                freq = cl_obj["freq"]
+                interval_score = cl_obj["score"]
+                med_amt = cl_obj["amount"]
+
                 if self._is_cluster_covered_by_saved(key, med_amt, saved_rows):
                     continue
 
                 latest = cl[-1]
-                dates = [date.fromisoformat(it["booking_date"][:10]) for it in cl]
-                last_d_obj = max(dates)
+                last_d_obj = cl_obj["max_date"]
+                days_since_last = (today - last_d_obj).days
+                is_expired = days_since_last > MAX_OVERDUE_DAYS[freq]
                 next_d_obj = last_d_obj + timedelta(days=FREQUENCY_DAYS[freq])
                 base_name = (latest["counterparty"] or latest["description"] or key).strip()[:60]
 
-                if is_multi_contract:
-                    others = [vc[0] for i, vc in enumerate(valid_clusters) if i != cl_idx]
+                if is_multi_contract and not is_expired:
+                    others = [
+                        vc["items"]
+                        for i, vc in enumerate(merged_clusters)
+                        if i != cl_idx and (today - vc["max_date"]).days <= MAX_OVERDUE_DAYS[vc["freq"]]
+                    ]
                     dist = extract_distinguishing_label(cl, others)
                     display_name = f"{base_name} ({dist})" if dist else f"{base_name} (~{med_amt:.0f} €)"
                     match_pattern = f"{key}::{med_amt:.2f}"
                 else:
                     display_name = base_name
-                    match_pattern = key
+                    match_pattern = f"{key}::{med_amt:.2f}" if len(merged_clusters) > 1 else key
 
                 sugg_cat_id = suggest_recurring_category(
                     latest["counterparty"] or "",
@@ -423,52 +487,69 @@ class RecurringService:
                 confidence = "high" if (interval_score >= 0.8 and len(cl) >= 3) else "medium"
                 monthly_eq = compute_monthly_equivalent(med_amt, freq)
 
-                proposals.append(
-                    {
-                        "name": display_name,
-                        "match_pattern": match_pattern,
-                        "frequency": freq,
-                        "expected_amount": med_amt,
-                        "monthly_equivalent": monthly_eq,
-                        "occurrences": len(cl),
-                        "last_date": last_d_obj.isoformat(),
-                        "next_expected_date": next_d_obj.isoformat(),
-                        "confidence": confidence,
-                        "suggested_category_id": cat_info["id"],
-                        "suggested_category_name": cat_info["name"],
-                        "suggested_category_color": cat_info["color"],
-                        "tx_ids": [it["id"] for it in cl],
-                        "transactions": [
-                            {
-                                "id": it["id"],
-                                "booking_date": it["booking_date"],
-                                "amount": it["amount"],
-                                "counterparty": it["counterparty"],
-                                "description": it["description"],
-                                "account_name": it.get("account_name", ""),
-                            }
-                            for it in reversed(cl[-24:])
-                        ],
-                    }
-                )
+                prop_dict = {
+                    "name": display_name,
+                    "match_pattern": match_pattern,
+                    "frequency": freq,
+                    "expected_amount": med_amt,
+                    "monthly_equivalent": monthly_eq,
+                    "occurrences": len(cl),
+                    "last_date": last_d_obj.isoformat(),
+                    "next_expected_date": next_d_obj.isoformat(),
+                    "days_since_last": days_since_last,
+                    "is_expired": is_expired,
+                    "price_change_note": cl_obj["price_change_note"],
+                    "confidence": confidence,
+                    "suggested_category_id": cat_info["id"],
+                    "suggested_category_name": cat_info["name"],
+                    "suggested_category_color": cat_info["color"],
+                    "tx_ids": [it["id"] for it in cl],
+                    "transactions": [
+                        {
+                            "id": it["id"],
+                            "booking_date": it["booking_date"],
+                            "amount": it["amount"],
+                            "counterparty": it["counterparty"],
+                            "description": it["description"],
+                            "account_name": it.get("account_name", ""),
+                        }
+                        for it in reversed(cl[-24:])
+                    ],
+                }
+                if is_expired:
+                    expired_proposals.append(prop_dict)
+                else:
+                    proposals.append(prop_dict)
 
         proposals.sort(key=lambda p: (p["confidence"] != "high", -p["monthly_equivalent"]))
+        expired_proposals.sort(key=lambda p: p["last_date"], reverse=True)
 
         monthly_total = round(sum(float(c["monthly_equivalent"] or 0.0) for c in confirmed if c.get("is_active", 1)), 2)
         yearly_total = round(monthly_total * 12.0, 2)
 
         return {
             "confirmed": confirmed,
+            "archived": archived,
             "proposals": proposals[:50],
+            "expired_proposals": expired_proposals[:30],
             "ignored": ignored,
             "summary": {
                 "confirmed_count": len(confirmed),
                 "proposals_count": len(proposals),
+                "expired_count": len(expired_proposals) + len(archived),
                 "monthly_total": monthly_total,
                 "yearly_total": yearly_total,
                 "lookback_months": lookback_months,
             },
         }
+
+    def set_active(self, item_id: int, is_active: bool) -> bool:
+        with self.db.session() as conn:
+            cur = conn.execute(
+                "UPDATE recurring_items SET is_active = ? WHERE id = ?",
+                (1 if is_active else 0, item_id),
+            )
+            return cur.rowcount > 0
 
     def reset_all(self) -> int:
         with self.db.session() as conn:
