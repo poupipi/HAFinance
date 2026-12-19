@@ -30,6 +30,10 @@ class EnableBankingError(RuntimeError):
     """Raised when an Enable Banking API request or configuration fails."""
 
 
+class EnableBankingRateLimitError(EnableBankingError):
+    """Raised when the bank (ASPSP) enforces its daily PSD2 rate limit (HTTP 429)."""
+
+
 class EnableBankingConnector:
     def __init__(self, database: Database | None = None):
         self.db = database or default_db
@@ -110,8 +114,12 @@ class EnableBankingConnector:
         path: str,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         url = f"{API_BASE_URL}{path}"
+        headers = self._headers()
+        if extra_headers:
+            headers.update({k: v for k, v in extra_headers.items() if v})
         try:
             with httpx.Client(timeout=30.0) as client:
                 resp = client.request(
@@ -119,7 +127,7 @@ class EnableBankingConnector:
                     url,
                     params=params,
                     json=json_body,
-                    headers=self._headers(),
+                    headers=headers,
                 )
         except httpx.HTTPError as exc:
             raise EnableBankingError(f"Erreur réseau Enable Banking : {exc}") from exc
@@ -129,6 +137,12 @@ class EnableBankingConnector:
                 detail = resp.json()
             except Exception:
                 detail = resp.text
+            detail_str = str(detail)
+            if resp.status_code == 429 or "ASPSP_RATE_LIMIT_EXCEEDED" in detail_str or "RateLimitException" in detail_str:
+                raise EnableBankingRateLimitError(
+                    "Quota quotidien DSP2 atteint auprès de la banque (limite bancaire de ~4 accès/jour). "
+                    "Tes comptes restent bien connectés — la synchro reprendra automatiquement demain."
+                )
             raise EnableBankingError(f"Enable Banking HTTP {resp.status_code} : {detail}")
         return resp.json() if resp.content else {}
 
@@ -396,7 +410,11 @@ class EnableBankingConnector:
         return round(float(str(amt_obj["amount"]).replace(",", ".")), 2)
 
     def fetch_account_transactions(
-        self, account_uid: str, date_from: str, date_to: str | None = None
+        self,
+        account_uid: str,
+        date_from: str,
+        date_to: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         all_txs: list[dict[str, Any]] = []
         continuation_key: str | None = None
@@ -408,7 +426,12 @@ class EnableBankingConnector:
             if continuation_key:
                 params["continuation_key"] = continuation_key
 
-            resp = self._request("GET", f"/accounts/{account_uid}/transactions", params=params)
+            resp = self._request(
+                "GET",
+                f"/accounts/{account_uid}/transactions",
+                params=params,
+                extra_headers=extra_headers,
+            )
             batch = resp.get("transactions", [])
             all_txs.extend(batch)
             continuation_key = resp.get("continuation_key")
@@ -417,12 +440,47 @@ class EnableBankingConnector:
                 break
         return all_txs
 
-    def sync_all(self, days_back: int = 90) -> dict[str, Any]:
+    def _compute_account_date_from(self, account_id: int, fallback_date_from: str, force_full: bool = False) -> str:
+        """Use incremental lookback (latest EB tx - 7 days) when already synced to minimize PSD2 calls."""
+        if force_full:
+            return fallback_date_from
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(booking_date) AS max_dt
+                FROM transactions
+                WHERE account_id = ?
+                  AND external_id IS NOT NULL
+                  AND TRIM(external_id) != ''
+                """,
+                (account_id,),
+            ).fetchone()
+        max_dt = (row["max_dt"] if row else None) or ""
+        if len(max_dt) >= 10:
+            try:
+                inc_dt = (datetime.strptime(max_dt[:10], "%Y-%m-%d").date() - timedelta(days=7)).isoformat()
+                return max(fallback_date_from, inc_dt)
+            except ValueError:
+                pass
+        return fallback_date_from
+
+    def sync_all(
+        self,
+        days_back: int = 90,
+        force_full: bool = False,
+        psu_ip: str | None = None,
+        psu_user_agent: str | None = None,
+    ) -> dict[str, Any]:
         from app.services.categorizer import CategorizerService
 
         started_at = utc_now_iso()
         categorizer = CategorizerService(self.db)
-        date_from = (datetime.now(timezone.utc) - timedelta(days=days_back)).date().isoformat()
+        fallback_date_from = (datetime.now(timezone.utc) - timedelta(days=days_back)).date().isoformat()
+        psu_headers: dict[str, str] = {}
+        if psu_ip:
+            psu_headers["Psu-Ip-Address"] = psu_ip
+        if psu_user_agent:
+            psu_headers["Psu-User-Agent"] = psu_user_agent[:250]
 
         with self.db.session() as conn:
             accounts = conn.execute(
@@ -446,15 +504,20 @@ class EnableBankingConnector:
         total_imported = 0
         total_skipped = 0
         errors: list[str] = []
+        rate_limited_connections: set[int] = set()
 
         for acc in accounts:
             ext_id = acc["external_id"] or ""
             uid = ext_id[3:] if ext_id.startswith("eb:") else ext_id
             if not uid:
                 continue
+            conn_id = int(acc["connection_id"])
+            if conn_id in rate_limited_connections:
+                continue
 
             try:
-                bal_resp = self._request("GET", f"/accounts/{uid}/balances")
+                acc_date_from = self._compute_account_date_from(int(acc["id"]), fallback_date_from, force_full=force_full)
+                bal_resp = self._request("GET", f"/accounts/{uid}/balances", extra_headers=psu_headers or None)
                 balance = self.pick_best_balance(bal_resp.get("balances", []))
                 if balance is not None:
                     with self.db.session() as conn:
@@ -463,7 +526,9 @@ class EnableBankingConnector:
                             (balance, utc_now_iso(), acc["id"]),
                         )
 
-                raw_txs = self.fetch_account_transactions(uid, date_from=date_from)
+                raw_txs = self.fetch_account_transactions(
+                    uid, date_from=acc_date_from, extra_headers=psu_headers or None
+                )
                 now = utc_now_iso()
                 with self.db.session() as conn:
                     for raw_tx in raw_txs:
@@ -498,11 +563,22 @@ class EnableBankingConnector:
                             total_imported += 1
                         else:
                             total_skipped += 1
+            except EnableBankingRateLimitError as exc:
+                rate_limited_connections.add(conn_id)
+                logger.warning("Quota DSP2 atteint pour %s (connection %s): %s", acc["aspsp_name"], conn_id, exc)
+                errors.append(f"{acc['aspsp_name']} : {exc}")
             except Exception as exc:
                 logger.exception("Erreur synchro Enable Banking compte %s", acc["name"])
                 errors.append(f"{acc['name']}: {exc}")
 
-        status = "success" if not errors else ("partial" if total_imported > 0 else "error")
+        if not errors:
+            status = "success"
+        elif total_imported > 0:
+            status = "partial"
+        elif rate_limited_connections:
+            status = "warning"
+        else:
+            status = "error"
         msg = (
             f"{len(accounts)} compte(s) synchronisé(s), {total_imported} nouvelle(s) opération(s)."
             if not errors

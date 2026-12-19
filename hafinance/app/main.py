@@ -1569,9 +1569,17 @@ def eb_delete_connection(connection_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/enablebanking/sync")
-def eb_sync(days_back: int = 90) -> dict[str, Any]:
+def eb_sync(request: Request, days_back: int = 90, force_full: bool = False) -> dict[str, Any]:
     try:
-        res = EnableBankingConnector(db).sync_all(days_back=days_back)
+        fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        psu_ip = fwd or (request.client.host if request.client else None)
+        psu_ua = request.headers.get("user-agent")
+        res = EnableBankingConnector(db).sync_all(
+            days_back=days_back,
+            force_full=force_full,
+            psu_ip=psu_ip,
+            psu_user_agent=psu_ua,
+        )
         summary = _compute_summary_numbers()
         _record_net_worth_snapshot(summary)
         HomeAssistantNotifier().publish_sensors(summary)

@@ -1126,6 +1126,53 @@ def test_ing_depot_csv_importer_and_reimport(tmp_path: Path, monkeypatch: pytest
         assert child_port["total_value"] == 1800.0
 
 
+def test_enable_banking_incremental_sync_and_rate_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.connectors.enable_banking import EnableBankingConnector, EnableBankingRateLimitError
+
+    test_db = Database(tmp_path / "eb_rl.db")
+    test_db.init_db()
+    with test_db.session() as conn:
+        c = conn.execute(
+            "INSERT INTO bank_connections (provider, aspsp_name, aspsp_country, session_id, status, created_at, updated_at) "
+            "VALUES ('enable_banking', 'DKB', 'DE', 'sess1', 'active', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+        )
+        conn_id = c.lastrowid
+        a1 = conn.execute(
+            "INSERT INTO accounts (connection_id, external_id, name, institution, account_type, currency, balance, created_at) "
+            "VALUES (?, 'eb:uid1', 'DKB Perso', 'DKB', 'checking', 'EUR', 100, '2026-12-01T00:00:00Z')",
+            (conn_id,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO accounts (connection_id, external_id, name, institution, account_type, currency, balance, created_at) "
+            "VALUES (?, 'eb:uid2', 'DKB Commun', 'DKB', 'checking', 'EUR', 200, '2026-12-01T00:00:00Z')",
+            (conn_id,),
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, created_at) "
+            "VALUES (?, 'eb-ext-1', 'h-eb-1', '2026-12-15', -10.0, 'EUR', 'Edeka', 'POS', 'BOOK', '2026-12-15T10:00:00Z')",
+            (a1,),
+        )
+
+    eb = EnableBankingConnector(test_db)
+    # 1. Incremental date_from uses latest EB tx - 7 days instead of full 90-day fallback
+    assert eb._compute_account_date_from(a1, "2026-09-20") == "2026-12-08"
+    assert eb._compute_account_date_from(a1, "2026-09-20", force_full=True) == "2026-09-20"
+
+    # 2. HTTP 429 on first account skips sibling account under the same consent and returns clean warning
+    called_paths: list[str] = []
+
+    def fake_request(self, method, path, params=None, json_body=None, extra_headers=None):
+        called_paths.append(path)
+        assert extra_headers and extra_headers.get("Psu-Ip-Address") == "203.0.113.5"
+        raise EnableBankingRateLimitError("Quota quotidien DSP2 atteint auprès de la banque.")
+
+    monkeypatch.setattr(EnableBankingConnector, "_request", fake_request)
+    res = eb.sync_all(psu_ip="203.0.113.5", psu_user_agent="Mozilla/5.0")
+    assert res["status"] == "warning"
+    assert len(called_paths) == 1  # Stopped after uid1; didn't waste calls on uid2
+    assert "Quota quotidien DSP2" in res["message"]
+
+
 
 
 
