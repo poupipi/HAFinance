@@ -2145,23 +2145,23 @@ async function renderLoans() {
             <div class="form-grid">
               <div class="field">
                 <label>Sondertilgung annuelle (€/an)</label>
-                <input type="number" step="500" min="0" name="annual_sondertilgung" value="5000" />
+                <input type="number" step="any" min="0" name="annual_sondertilgung" value="5000" />
               </div>
               <div class="field">
                 <label>Plafond annuel contrat (€/an)</label>
-                <input type="number" step="500" min="0" name="max_annual_sondertilgung" value="${Math.round(loan.initial_principal * 0.05)}" title="ING autorise en général 5 % du capital initial par an (modifiable selon ton contrat)" />
+                <input type="number" step="any" min="0" name="max_annual_sondertilgung" value="${Math.round(loan.initial_principal * 0.05)}" title="ING autorise en général 5 % du capital initial par an (modifiable selon ton contrat)" />
               </div>
               <div class="field">
                 <label>Sondertilgung ponctuelle immédiate (€)</label>
-                <input type="number" step="500" min="0" name="one_time_sondertilgung" value="0" />
+                <input type="number" step="any" min="0" name="one_time_sondertilgung" value="0" />
               </div>
               <div class="field">
                 <label>Nouvelle mensualité (€/mois)</label>
-                <input type="number" step="10" min="0" name="new_monthly_payment" value="${c.monthly_payment}" />
+                <input type="number" step="any" min="0" name="new_monthly_payment" value="${c.monthly_payment}" />
               </div>
               <div class="field">
                 <label>Taux après fin taux fixe (%)</label>
-                <input type="number" step="0.05" min="0" max="15" name="post_fixed_rate" value="${c.current_rate}" title="Simule le taux de refinancement (Anschlussfinanzierung) après ${loan.fixed_rate_end_date ? fmtDate(loan.fixed_rate_end_date) : "la période fixe"}" />
+                <input type="number" step="any" min="0" max="15" name="post_fixed_rate" value="${c.current_rate}" title="Simule le taux de refinancement (Anschlussfinanzierung) après ${loan.fixed_rate_end_date ? fmtDate(loan.fixed_rate_end_date) : "la période fixe"}" />
               </div>
               <div class="field" style="display:flex;align-items:flex-end;">
                 <button class="btn btn-sm full-width" type="submit">🧮 Simuler l'impact</button>
@@ -2189,7 +2189,7 @@ async function renderLoans() {
                   <option value="rate_change">Nouveau taux (%)</option>
                 </select>
               </div>
-              <div class="field"><label>Montant / Valeur</label><input type="number" step="0.01" name="value" placeholder="5000" required /></div>
+              <div class="field"><label>Montant / Valeur</label><input type="number" step="any" name="value" placeholder="5000" required /></div>
               <div class="field"><label>Note</label><input name="notes" placeholder="Sondertilgung annuelle" /></div>
             </div>
             <button class="btn btn-sm" type="submit">Enregistrer</button>
@@ -2209,8 +2209,8 @@ async function renderLoans() {
         <div class="step-title">+ Ajouter un bien immobilier</div>
         <div class="form-grid">
           <div class="field"><label>Nom du bien</label><input name="name" value="Maison principale" required /></div>
-          <div class="field"><label>Prix d'achat net (Kaufpreis €)</label><input type="number" step="1" name="purchase_price" placeholder="550000" required /></div>
-          <div class="field"><label>Estimation actuelle (€)</label><input type="number" step="1" name="estimated_value" placeholder="550000" required /></div>
+          <div class="field"><label>Prix d'achat net (Kaufpreis €)</label><input type="number" step="any" name="purchase_price" placeholder="550000" required /></div>
+          <div class="field"><label>Estimation actuelle (€)</label><input type="number" step="any" name="estimated_value" placeholder="550000" required /></div>
           <div class="field"><label>Date d'achat</label><input type="date" name="purchase_date" /></div>
           <div class="field"><label>Note / Source</label><input name="notes" placeholder="Prix d'achat net (hors frais de notaire)" /></div>
         </div>
