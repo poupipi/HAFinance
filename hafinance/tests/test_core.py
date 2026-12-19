@@ -677,6 +677,74 @@ def test_recurring_tariff_increase_and_expired_rent(tmp_path: Path, monkeypatch:
         assert tx_inc["total"] == 0
 
 
+def test_duplicate_detection_prefers_enable_banking_and_preserves_category(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "dup_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        food_id = conn.execute("SELECT id FROM categories WHERE name = 'Courses & Alimentation'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 1000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+
+        # Pair 1: Enable Banking (uncategorized) + Finanzguru (categorized as Food) -> suggest deleting Finanzguru & transfer category!
+        eb_id = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_123', 'h_eb', '2026-11-20', -45.60, 'EUR', 'REWE Markt GmbH', 'SEPA', ?, 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc_id, uncat_id),
+        ).lastrowid
+        fg_id = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, raw_json, created_at) "
+            "VALUES (?, NULL, 'h_fg', '2026-11-20', -45.60, 'EUR', 'REWE', 'Einkauf', ?, 'BOOK', ?, '2026-12-01T00:00:00Z')",
+            (acc_id, food_id, json.dumps({"source": "finanzguru_xlsx"})),
+        ).lastrowid
+
+        # Pair 2: Two genuinely different merchants with same amount on same day -> review only, NOT pre-selected!
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_a', 'h_a', '2026-11-22', -10.00, 'EUR', 'Bäckerei A', 'Brot', ?, 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc_id, food_id),
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_b', 'h_b', '2026-11-22', -10.00, 'EUR', 'Apotheke B', 'Medikament', ?, 'BOOK', '2026-12-01T00:00:00Z')",
+            (acc_id, uncat_id),
+        )
+
+    with TestClient(main_mod.app) as client:
+        dups = client.get("/api/transactions/duplicates").json()
+        assert dups["summary"]["total_groups"] == 2
+        assert dups["summary"]["eb_vs_fg_groups"] == 1
+        assert dups["summary"]["suggested_deletions"] == 1
+
+        g0 = dups["groups"][0]
+        assert g0["kind"] == "eb_vs_finanzguru"
+        assert g0["keep_id"] == eb_id
+        assert g0["suggested_delete_ids"] == [fg_id]
+
+        # Delete suggested Finanzguru duplicate and verify category was preserved onto EB row
+        del_res = client.post(
+            "/api/transactions/duplicates/delete",
+            json={"delete_ids": [fg_id], "preserve_pairs": [{"from_id": fg_id, "to_id": eb_id}]},
+        ).json()
+        assert del_res["deleted_count"] == 1
+        assert del_res["categories_preserved"] == 1
+
+        txs = client.get("/api/transactions").json()["items"]
+        kept = next(t for t in txs if t["id"] == eb_id)
+        assert kept["category_name"] == "Courses & Alimentation"
+
+
+
 
 
 

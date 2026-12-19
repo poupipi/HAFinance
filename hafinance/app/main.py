@@ -26,6 +26,7 @@ from app.importers.sg_cto import parse_sg_cto_csv
 from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
 from app.services.categorizer import CategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
+from app.services.duplicates import DuplicateService
 from app.services.ha_notifier import HomeAssistantNotifier
 from app.services.loan_engine import LoanService
 from app.services.market_prices import MarketPriceService
@@ -677,6 +678,29 @@ def list_transactions(
         "by_category": by_category,
         "items": [dict(r) for r in rows],
     }
+
+
+class DuplicatePreservePair(BaseModel):
+    from_id: int
+    to_id: int
+
+
+class DuplicateDeletePayload(BaseModel):
+    delete_ids: list[int]
+    preserve_pairs: list[DuplicatePreservePair] = []
+
+
+@app.get("/api/transactions/duplicates")
+def list_duplicate_transactions() -> dict[str, Any]:
+    return DuplicateService(db).find_duplicates()
+
+
+@app.post("/api/transactions/duplicates/delete")
+def delete_duplicate_transactions(payload: DuplicateDeletePayload) -> dict[str, int]:
+    return DuplicateService(db).delete_duplicates(
+        delete_ids=payload.delete_ids,
+        preserve_pairs=[p.model_dump() for p in payload.preserve_pairs],
+    )
 
 
 @app.patch("/api/transactions/{tx_id}")

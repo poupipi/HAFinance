@@ -86,6 +86,12 @@ export const api = {
   },
   updateTxCategory: (txId, categoryId) =>
     apiRequest(`api/transactions/${txId}`, { method: "PATCH", body: { category_id: Number(categoryId) } }),
+  txDuplicates: () => apiRequest("api/transactions/duplicates"),
+  txDeleteDuplicates: (deleteIds, preservePairs = []) =>
+    apiRequest("api/transactions/duplicates/delete", {
+      method: "POST",
+      body: { delete_ids: deleteIds, preserve_pairs: preservePairs },
+    }),
 
   categories: () => apiRequest("api/categories"),
   createCategory: (payload) => apiRequest("api/categories", { method: "POST", body: payload }),

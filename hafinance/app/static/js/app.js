@@ -574,14 +574,17 @@ async function renderTransactions() {
   document.getElementById("btn-tx-import")?.addEventListener("click", () => switchTab("sync"));
   document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => switchTab("sync"));
 
-  const [accounts, categories, txResp, aiStatus] = await Promise.all([
+  const [accounts, categories, txResp, aiStatus, dupResp] = await Promise.all([
     api.accounts(),
     api.categories(),
     api.transactions(state.txFilters),
     api.aiStatus(),
+    api.txDuplicates(),
   ]);
   state.accounts = accounts;
   state.categories = categories;
+  const dupGroups = dupResp.groups || [];
+  const dupSum = dupResp.summary || { total_groups: 0, eb_vs_fg_groups: 0, suggested_deletions: 0 };
 
   const accOpts = accounts
     .filter((a) => a.account_type === "checking" || a.account_type === "savings")
@@ -672,6 +675,86 @@ async function renderTransactions() {
       </div>`
     : `<div class="muted" style="text-align:center;padding:28px;">Aucune opération à regrouper pour ces filtres.</div>`;
 
+  const sourceBadge = (src) => {
+    if (src === "enable_banking") return `<span class="badge badge-investment">Enable Banking</span>`;
+    if (src === "finanzguru") return `<span class="badge badge-loan">Finanzguru</span>`;
+    return `<span class="badge">CSV / Autre</span>`;
+  };
+
+  const kindLabel = (kind) => {
+    if (kind === "eb_vs_finanzguru") return `<span class="badge badge-loan">Doublon Enable Banking + Finanzguru</span>`;
+    if (kind === "same_source_exact") return `<span class="badge badge-savings">Doublon identique</span>`;
+    return `<span class="badge">Même montant le même jour (à vérifier)</span>`;
+  };
+
+  const dupViewHtml = dupGroups.length
+    ? `
+      <div class="section-header" style="margin-bottom:12px;">
+        <div class="muted" style="font-size:0.84rem;">
+          <strong>${dupSum.total_groups}</strong> groupe(s) détecté(s) (dont <strong>${dupSum.eb_vs_fg_groups}</strong> chevauchement(s) Enable Banking / Finanzguru) —
+          <strong>${dupSum.suggested_deletions}</strong> doublon(s) pré-sélectionné(s).
+          Les catégories des lignes Finanzguru supprimées sont automatiquement transférées si la ligne Enable Banking gardée est non catégorisée.
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" id="btn-dup-select-fg">☑ Cocher tous les Finanzguru</button>
+          <button class="btn btn-ghost btn-sm" id="btn-dup-uncheck-all">☐ Tout décocher</button>
+          <button class="btn btn-danger btn-sm" id="btn-dup-delete-selected">🗑 Supprimer les doublons cochés</button>
+        </div>
+      </div>
+      ${dupGroups
+        .map(
+          (g) => `
+        <div class="step-box" style="margin-bottom:12px;">
+          <div class="section-header" style="margin-bottom:8px;">
+            <div>
+              <strong>${esc(g.booking_date)}</strong> • <span class="badge">${esc(g.account_name)}</span> •
+              <strong class="${g.amount >= 0 ? "positive" : "negative"}">${g.amount >= 0 ? "+" : ""}${fmtEur(g.amount)}</strong>
+            </div>
+            ${kindLabel(g.kind)}
+          </div>
+          <div class="table-wrap">
+            <table style="font-size:0.83rem;">
+              <thead><tr><th>Suppr.</th><th>Action suggérée</th><th>Source</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th></tr></thead>
+              <tbody>
+                ${g.transactions
+                  .map(
+                    (t) => `
+                  <tr>
+                    <td>
+                      <input type="checkbox" class="dup-del-chk"
+                        data-tx-id="${t.id}"
+                        data-keep-id="${g.keep_id}"
+                        data-source="${esc(t.source)}"
+                        ${t.suggested_action === "delete" ? "checked" : ""}
+                        style="width:auto;" />
+                    </td>
+                    <td>
+                      ${
+                        t.suggested_action === "delete"
+                          ? `<span class="badge badge-loan">Supprimer</span>`
+                          : t.suggested_action === "keep"
+                          ? `<span class="badge badge-investment">Garder</span>`
+                          : `<span class="badge">Vérifier</span>`
+                      }
+                    </td>
+                    <td>${sourceBadge(t.source)}</td>
+                    <td>
+                      <div style="font-weight:600;">${esc(t.counterparty || "—")}</div>
+                      <div class="muted" style="font-size:0.75rem;max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</div>
+                    </td>
+                    <td><span class="badge">${esc(t.category_name)}</span></td>
+                    <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:600;">${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+        )
+        .join("")}`
+    : `<div class="muted" style="text-align:center;padding:32px;">✅ Aucun doublon détecté (aucune paire même compte + même date + même montant) !</div>`;
+
   const listViewHtml = `
     <div class="section-header" style="margin-bottom:10px;">
       <div class="muted" style="font-size:0.82rem;">
@@ -747,12 +830,15 @@ async function renderTransactions() {
         </div>
       </div>
 
-      <div style="display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
+      <div style="display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;flex-wrap:wrap;">
         <button class="btn btn-sm ${state.txViewMode === "list" ? "" : "btn-secondary"}" id="btn-view-list">📋 Liste (${txResp.total})</button>
         <button class="btn btn-sm ${state.txViewMode === "categories" ? "" : "btn-secondary"}" id="btn-view-cats">📊 Vue par catégorie (${byCat.length})</button>
+        <button class="btn btn-sm ${state.txViewMode === "duplicates" ? "" : dupSum.suggested_deletions > 0 ? "btn-danger" : "btn-secondary"}" id="btn-view-dups">
+          🧹 Doublons ${dupSum.total_groups > 0 ? `(${dupSum.total_groups})` : "(0)"}
+        </button>
       </div>
 
-      ${state.txViewMode === "categories" ? catViewHtml : listViewHtml}
+      ${state.txViewMode === "categories" ? catViewHtml : state.txViewMode === "duplicates" ? dupViewHtml : listViewHtml}
     </div>
   `;
 
@@ -792,6 +878,48 @@ async function renderTransactions() {
   document.getElementById("btn-view-cats")?.addEventListener("click", () => {
     state.txViewMode = "categories";
     renderTransactions();
+  });
+  document.getElementById("btn-view-dups")?.addEventListener("click", () => {
+    state.txViewMode = "duplicates";
+    renderTransactions();
+  });
+
+  document.getElementById("btn-dup-select-fg")?.addEventListener("click", () => {
+    document.querySelectorAll(".dup-del-chk").forEach((chk) => {
+      chk.checked = chk.dataset.source === "finanzguru";
+    });
+  });
+  document.getElementById("btn-dup-uncheck-all")?.addEventListener("click", () => {
+    document.querySelectorAll(".dup-del-chk").forEach((chk) => {
+      chk.checked = false;
+    });
+  });
+  document.getElementById("btn-dup-delete-selected")?.addEventListener("click", async () => {
+    const deleteIds = [];
+    const preservePairs = [];
+    document.querySelectorAll(".dup-del-chk:checked").forEach((chk) => {
+      const txId = Number(chk.dataset.txId);
+      const keepId = Number(chk.dataset.keepId);
+      deleteIds.push(txId);
+      if (keepId && keepId !== txId) {
+        preservePairs.push({ from_id: txId, to_id: keepId });
+      }
+    });
+    if (!deleteIds.length) {
+      toast("Aucun doublon coché à supprimer.", "info");
+      return;
+    }
+    if (!window.confirm(`Supprimer définitivement ${deleteIds.length} doublon(s) coché(s) ?`)) return;
+    try {
+      const res = await api.txDeleteDuplicates(deleteIds, preservePairs);
+      toast(
+        `${res.deleted_count} doublon(s) supprimé(s)${res.categories_preserved ? ` (${res.categories_preserved} catégorie(s) transférée(s))` : ""} !`,
+        "success"
+      );
+      renderTransactions();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
 
   document.querySelectorAll(".btn-drill-cat").forEach((btn) => {
