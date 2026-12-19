@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart, renderLoanComparisonChart, renderMarketRatesChart, renderSecurityPriceChart } from "./charts.js";
+import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderCategoryTrendLineChart, renderDonutChart, renderGroupedStackedBarChart, renderLoanComparisonChart, renderMarketRatesChart, renderSecurityPriceChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
@@ -14,6 +14,10 @@ const state = {
     mode: "category", // "category" | "fixed_vs_variable" | "fixed_only" | "variable_only"
   },
   analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, fixedFilter, amount }
+  analyticsTrend: {
+    year: "", // "" -> auto latest available year, or "YYYY" / "12m"
+    selectedCats: null, // null -> auto Top 5 most expensive categories
+  },
   invFilters: {
     account_id: "",
     security_id: "",
@@ -1694,6 +1698,7 @@ async function renderAnalytics() {
       mode: "category",
     };
     state.analyticsSelectedSeg = null;
+    state.analyticsTrend = { year: "", selectedCats: null };
     renderAnalytics();
   });
 
@@ -1705,6 +1710,54 @@ async function renderAnalytics() {
   state.categories = categories;
   const f = state.analyticsFilters;
   const s = data.summary;
+
+  // Determine 1-year period for the per-category spending trend chart
+  const availYears = data.available_years || [];
+  if (!state.analyticsTrend.year) {
+    state.analyticsTrend.year = availYears.length ? availYears[0] : "12m";
+  }
+  const trendPeriod = state.analyticsTrend.year;
+  const trendData =
+    trendPeriod === f.period && f.mode === "category"
+      ? data
+      : await api.analytics({
+          period: trendPeriod,
+          account_id: f.account_id,
+          exclude_transfers: f.exclude_transfers,
+          exclude_investments: f.exclude_investments,
+          mode: "category",
+        });
+
+  const trendCats = trendData.expenses?.categories || [];
+  const validTrendNames = new Set(trendCats.map((c) => c.name));
+  if (state.analyticsTrend.selectedCats === null) {
+    state.analyticsTrend.selectedCats = trendCats.slice(0, 5).map((c) => c.name);
+  } else {
+    // Keep only categories present in the selected year (fallback to Top 5 if year change emptied it)
+    const kept = state.analyticsTrend.selectedCats.filter((n) => validTrendNames.has(n));
+    state.analyticsTrend.selectedCats = kept;
+  }
+
+  // Ensure a full 12-month X-axis when a calendar year is selected (up to latest month in that year or Dec for past years)
+  let trendMonths = trendData.months || [];
+  if (/^\d{4}$/.test(trendPeriod)) {
+    const nowYr = String(new Date().getFullYear());
+    const maxMo =
+      trendPeriod === nowYr
+        ? Math.max(
+            new Date().getMonth() + 1,
+            ...trendMonths.map((m) => Number(m.slice(5, 7)) || 1)
+          )
+        : 12;
+    trendMonths = Array.from({ length: maxMo }, (_, i) => `${trendPeriod}-${String(i + 1).padStart(2, "0")}`);
+  }
+
+  const trendYearOpts = [
+    ...availYears.map(
+      (y) => `<option value="${esc(y)}" ${trendPeriod === y ? "selected" : ""}>Année ${esc(y)}</option>`
+    ),
+    `<option value="12m" ${trendPeriod === "12m" ? "selected" : ""}>12 derniers mois glissants</option>`,
+  ].join("");
 
   const yearOpts = (data.available_years || [])
     .map((y) => `<option value="${esc(y)}" ${f.period === y ? "selected" : ""}>Année ${esc(y)}</option>`)
@@ -1818,6 +1871,23 @@ async function renderAnalytics() {
         selectedSeg: state.analyticsSelectedSeg,
       })}</div>
       <div id="an-drilldown-panel" class="${state.analyticsSelectedSeg ? "an-drill-panel" : "hidden"}"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header" style="flex-wrap:wrap;gap:10px;">
+        <div>
+          <h2>📈 Évolution mensuelle des dépenses par catégorie (1 an)</h2>
+          <div class="muted" style="font-size:0.8rem;">Par défaut les 5 catégories les plus coûteuses — coche/décoche librement les courbes ci-dessous</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="an-trend-year" style="width:auto;min-width:155px;">${trendYearOpts}</select>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-top5">Top 5</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-all">Toutes</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-trend-none">Aucune</button>
+        </div>
+      </div>
+      <div id="an-trend-chart-wrap"></div>
+      <div id="an-trend-cat-pills" style="display:flex;gap:7px;flex-wrap:wrap;margin-top:12px;"></div>
     </div>
 
     <div class="grid-2">
@@ -2002,6 +2072,85 @@ async function renderAnalytics() {
   if (state.analyticsSelectedSeg) {
     loadSegmentPanel(state.analyticsSelectedSeg);
   }
+
+  // Render & bind interactive 1-year category spending trend chart
+  const renderTrendWidget = () => {
+    const chartBox = document.getElementById("an-trend-chart-wrap");
+    const pillsBox = document.getElementById("an-trend-cat-pills");
+    if (!chartBox || !pillsBox) return;
+
+    const sel = state.analyticsTrend.selectedCats || [];
+    const selSet = new Set(sel);
+    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendData.expenses, sel);
+
+    chartBox.querySelectorAll(".an-trend-dot").forEach((dot) => {
+      dot.addEventListener("click", () => {
+        const cid = dot.dataset.catId;
+        state.txFilters = {
+          account_id: state.analyticsFilters.account_id,
+          category_ids: cid ? [String(cid)] : [],
+          period: dot.dataset.month,
+          date_from: "",
+          date_to: "",
+          search: "",
+          direction: "expense",
+          fixed_filter: "all",
+          min_amount: "",
+          max_amount: "",
+          sort: "amount_desc",
+          limit: 100,
+          offset: 0,
+        };
+        state.txViewMode = "list";
+        switchTab("transactions");
+      });
+    });
+
+    pillsBox.innerHTML = trendCats
+      .map((c) => {
+        const active = selSet.has(c.name);
+        const bg = active ? hexToRgba(c.color, 0.2) : "var(--bg)";
+        const border = active ? hexToRgba(c.color, 0.7) : "var(--border)";
+        return `
+          <button type="button" class="btn-trend-toggle" data-cat-name="${esc(c.name)}"
+            style="cursor:pointer;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:${bg};border:1px solid ${border};color:var(--text);font-size:0.78rem;opacity:${active ? "1" : "0.58"};">
+            <span class="dot" style="background:${esc(c.color)}"></span>
+            <strong>${esc(c.name)}</strong>
+            <span class="muted">${fmtEur(c.total)}</span>
+          </button>`;
+      })
+      .join("");
+
+    pillsBox.querySelectorAll(".btn-trend-toggle").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cname = btn.dataset.catName;
+        const cur = new Set(state.analyticsTrend.selectedCats || []);
+        if (cur.has(cname)) cur.delete(cname);
+        else cur.add(cname);
+        state.analyticsTrend.selectedCats = Array.from(cur);
+        renderTrendWidget();
+      });
+    });
+  };
+  renderTrendWidget();
+
+  document.getElementById("an-trend-year")?.addEventListener("change", (e) => {
+    state.analyticsTrend.year = e.target.value;
+    state.analyticsTrend.selectedCats = null; // Reset to Top 5 of the newly chosen year
+    renderAnalytics();
+  });
+  document.getElementById("btn-trend-top5")?.addEventListener("click", () => {
+    state.analyticsTrend.selectedCats = trendCats.slice(0, 5).map((c) => c.name);
+    renderTrendWidget();
+  });
+  document.getElementById("btn-trend-all")?.addEventListener("click", () => {
+    state.analyticsTrend.selectedCats = trendCats.map((c) => c.name);
+    renderTrendWidget();
+  });
+  document.getElementById("btn-trend-none")?.addEventListener("click", () => {
+    state.analyticsTrend.selectedCats = [];
+    renderTrendWidget();
+  });
 
   const refresh = () => {
     state.analyticsFilters.period = document.getElementById("an-period").value;

@@ -995,3 +995,101 @@ export function renderMarketRatesChart(ratesData, userLoanRate = null, fixedEndD
     </div>
   `;
 }
+
+export function renderCategoryTrendLineChart(months, expensesSeries, selectedNames = []) {
+  const allMonths = months || [];
+  const allCats = expensesSeries?.categories || [];
+  const bars = expensesSeries?.bars || [];
+  const selSet = new Set(selectedNames || []);
+  const activeCats = allCats.filter((c) => selSet.has(c.name));
+
+  if (!allMonths.length || !allCats.length) {
+    return `<div class="muted" style="padding:28px;text-align:center;">Aucune dépense enregistrée sur cette année.</div>`;
+  }
+  if (!activeCats.length) {
+    return `<div class="muted" style="padding:28px;text-align:center;">Sélectionne au moins une catégorie ci-dessous pour afficher son évolution mensuelle.</div>`;
+  }
+
+  // Sum per (month, categoryName) across fixed + variable segments
+  const amountMap = new Map();
+  for (const bar of bars) {
+    for (const seg of bar.segments || []) {
+      const k = `${bar.month}||${seg.name}`;
+      amountMap.set(k, (amountMap.get(k) || 0) + Number(seg.amount || 0));
+    }
+  }
+
+  const seriesData = activeCats.map((cat) => {
+    const pts = allMonths.map((m) => ({
+      month: m,
+      amount: Math.round((amountMap.get(`${m}||${cat.name}`) || 0) * 100) / 100,
+    }));
+    return { ...cat, pts };
+  });
+
+  const maxVal = Math.max(
+    1,
+    ...seriesData.flatMap((s) => s.pts.map((p) => p.amount))
+  );
+  const yMax = maxVal * 1.08;
+
+  const w = 840;
+  const h = 290;
+  const padL = 68;
+  const padR = 20;
+  const padT = 20;
+  const padB = 34;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+
+  const xOf = (idx) => padL + (allMonths.length > 1 ? (idx / (allMonths.length - 1)) * cw : cw / 2);
+  const yOf = (v) => padT + ch - (Math.max(0, v) / Math.max(1e-6, yMax)) * ch;
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (ch / 4) * i;
+    const val = yMax * (1 - i / 4);
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${fmtAxisEur(val)}</text>`;
+  }
+
+  let paths = "";
+  let dots = "";
+  seriesData.forEach((s) => {
+    const col = s.color || "#3b82f6";
+    const dPath = s.pts
+      .map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(p.amount).toFixed(1)}`)
+      .join(" ");
+    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" />`;
+
+    s.pts.forEach((p, i) => {
+      const tip = `${s.name} • ${fmtMonth(p.month)} : ${fmtEur(p.amount)}`;
+      dots += `
+        <circle class="an-trend-dot" cx="${xOf(i).toFixed(1)}" cy="${yOf(p.amount).toFixed(1)}" r="${p.amount > 0 ? "3.8" : "2.4"}"
+          fill="${col}" stroke="var(--card)" stroke-width="1.2" style="cursor:pointer;"
+          data-month="${escSvg(p.month)}" data-cat-id="${s.category_id ?? ""}">
+          <title>${escSvg(tip)}</title>
+        </circle>`;
+    });
+  });
+
+  let xLabels = "";
+  const labelStep = allMonths.length > 12 ? Math.ceil(allMonths.length / 12) : 1;
+  allMonths.forEach((m, i) => {
+    if (i % labelStep === 0 || i === allMonths.length - 1) {
+      xLabels += `<text x="${xOf(i).toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${fmtMonth(m)}</text>`;
+    }
+  });
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      ${grid}
+      ${paths}
+      ${dots}
+      ${xLabels}
+    </svg>
+    <div class="muted" style="font-size:0.75rem;text-align:center;margin-top:4px;">
+      💡 Survole un point pour voir le montant exact • Clique sur un point pour ouvrir les transactions de ce mois
+    </div>
+  `;
+}
