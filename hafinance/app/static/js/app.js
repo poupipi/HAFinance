@@ -1044,11 +1044,18 @@ async function renderTransactions() {
           ${txYearOpts ? `<optgroup label="Par année">${txYearOpts}</optgroup>` : ""}
           ${txMonthOpts ? `<optgroup label="Par mois">${txMonthOpts}</optgroup>` : ""}
         </select>
-        <div class="date-range-group" title="Sélectionner une plage de dates libre">
-          <span>📅 Du</span>
-          <input type="date" id="tx-date-from" value="${esc(state.txFilters.date_from || "")}" />
-          <span>au</span>
-          <input type="date" id="tx-date-to" value="${esc(state.txFilters.date_to || "")}" />
+        <div class="date-range-wrap" id="tx-date-range-wrap">
+          <button type="button" class="multi-cat-trigger" id="tx-date-range-btn" title="Ouvrir le calendrier pour choisir une plage de dates">
+            <span style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              📅 ${
+                state.txFilters.date_from || state.txFilters.date_to
+                  ? `<strong>${esc(state.txFilters.date_from ? fmtDate(state.txFilters.date_from) : "…")} → ${esc(state.txFilters.date_to ? fmtDate(state.txFilters.date_to) : "…")}</strong>`
+                  : `<span>Plage de dates</span>`
+              }
+            </span>
+            <span style="opacity:0.7;font-size:0.75rem;">▾</span>
+          </button>
+          <div class="date-range-panel hidden" id="tx-date-range-panel"></div>
         </div>
         <select id="tx-acc-filter"><option value="">Tous les comptes</option>${accOpts}</select>
         <div class="multi-cat-wrap" id="tx-cat-multi-wrap">
@@ -1115,15 +1122,11 @@ async function renderTransactions() {
         state.txFilters.date_to = "";
       }
     } else if (source === "date_range") {
-      state.txFilters.date_from = document.getElementById("tx-date-from").value;
-      state.txFilters.date_to = document.getElementById("tx-date-to").value;
       if (state.txFilters.date_from || state.txFilters.date_to) {
         state.txFilters.period = "";
       }
     } else {
       state.txFilters.period = document.getElementById("tx-period-filter").value;
-      state.txFilters.date_from = document.getElementById("tx-date-from").value;
-      state.txFilters.date_to = document.getElementById("tx-date-to").value;
       if (state.txFilters.date_from || state.txFilters.date_to) state.txFilters.period = "";
     }
     state.txFilters.account_id = document.getElementById("tx-acc-filter").value;
@@ -1145,8 +1148,6 @@ async function renderTransactions() {
     renderTransactions();
   });
   document.getElementById("tx-period-filter")?.addEventListener("change", () => applyFilter("period"));
-  document.getElementById("tx-date-from")?.addEventListener("change", () => applyFilter("date_range"));
-  document.getElementById("tx-date-to")?.addEventListener("change", () => applyFilter("date_range"));
   ["tx-acc-filter", "tx-dir-filter", "tx-fixed-filter", "tx-sort-filter"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", () => applyFilter());
   });
@@ -1155,6 +1156,141 @@ async function renderTransactions() {
       if (e.key === "Enter") applyFilter();
     });
   });
+
+  // Custom interactive calendar date-range popover (works in all browsers & HA Ingress iframes)
+  const drWrap = document.getElementById("tx-date-range-wrap");
+  const drPanel = document.getElementById("tx-date-range-panel");
+  const drBtn = document.getElementById("tx-date-range-btn");
+  const FR_MONTHS = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
+  let draftFrom = state.txFilters.date_from || "";
+  let draftTo = state.txFilters.date_to || "";
+  const initRef = draftTo || draftFrom || new Date().toISOString().slice(0, 10);
+  let calYear = Number(initRef.slice(0, 4)) || new Date().getFullYear();
+  let calMonth = (Number(initRef.slice(5, 7)) || new Date().getMonth() + 1) - 1;
+
+  const isoDate = (y, m0, d) => `${y}-${String(m0 + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const renderCalendarPanel = () => {
+    if (!drPanel) return;
+    const firstDow = (new Date(calYear, calMonth, 1).getDay() + 6) % 7; // Monday = 0
+    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+    let cells = ["Lu", "Ma", "Me", "Je", "Ve", "Sa", "Di"].map((d) => `<div class="cal-dow">${d}</div>`).join("");
+    for (let i = 0; i < firstDow; i++) cells += `<div></div>`;
+    for (let day = 1; day <= daysInMonth; day++) {
+      const ds = isoDate(calYear, calMonth, day);
+      const isEdge = ds === draftFrom || ds === draftTo;
+      const inRange = draftFrom && draftTo && ds > draftFrom && ds < draftTo;
+      const isToday = ds === todayIso;
+      const cls = `cal-day${isEdge ? " is-edge" : inRange ? " in-range" : ""}${isToday ? " is-today" : ""}`;
+      cells += `<button type="button" class="${cls}" data-date="${ds}">${day}</button>`;
+    }
+
+    drPanel.innerHTML = `
+      <div class="cal-presets">
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="30d" style="padding:2px 7px;font-size:0.73rem;">30 j</button>
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="90d" style="padding:2px 7px;font-size:0.73rem;">90 j</button>
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="month" style="padding:2px 7px;font-size:0.73rem;">Ce mois</button>
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="ytd" style="padding:2px 7px;font-size:0.73rem;">Cette année</button>
+        <button type="button" class="btn btn-ghost btn-sm cal-preset" data-preset="clear" style="padding:2px 7px;font-size:0.73rem;">Effacer</button>
+      </div>
+      <div class="cal-header">
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn btn-ghost btn-sm" id="cal-prev-yr" style="padding:2px 6px;" title="Année précédente">«</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="cal-prev-mo" style="padding:2px 7px;" title="Mois précédent">‹</button>
+        </div>
+        <span>${FR_MONTHS[calMonth]} ${calYear}</span>
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn btn-ghost btn-sm" id="cal-next-mo" style="padding:2px 7px;" title="Mois suivant">›</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="cal-next-yr" style="padding:2px 6px;" title="Année suivante">»</button>
+        </div>
+      </div>
+      <div class="cal-grid">${cells}</div>
+      <div class="cal-footer">
+        <span class="muted">${draftFrom ? esc(fmtDate(draftFrom)) : "Début ?"} → ${draftTo ? esc(fmtDate(draftTo)) : "Fin ?"}</span>
+        <button type="button" class="btn btn-sm" id="cal-apply" style="padding:3px 10px;font-size:0.76rem;">✓ Appliquer</button>
+      </div>
+    `;
+
+    drPanel.querySelector("#cal-prev-mo")?.addEventListener("click", () => {
+      calMonth -= 1;
+      if (calMonth < 0) { calMonth = 11; calYear -= 1; }
+      renderCalendarPanel();
+    });
+    drPanel.querySelector("#cal-next-mo")?.addEventListener("click", () => {
+      calMonth += 1;
+      if (calMonth > 11) { calMonth = 0; calYear += 1; }
+      renderCalendarPanel();
+    });
+    drPanel.querySelector("#cal-prev-yr")?.addEventListener("click", () => {
+      calYear -= 1;
+      renderCalendarPanel();
+    });
+    drPanel.querySelector("#cal-next-yr")?.addEventListener("click", () => {
+      calYear += 1;
+      renderCalendarPanel();
+    });
+    drPanel.querySelectorAll(".cal-day").forEach((b) =>
+      b.addEventListener("click", () => {
+        const picked = b.dataset.date;
+        if (!draftFrom || (draftFrom && draftTo)) {
+          draftFrom = picked;
+          draftTo = "";
+        } else if (picked < draftFrom) {
+          draftTo = draftFrom;
+          draftFrom = picked;
+        } else {
+          draftTo = picked;
+        }
+        renderCalendarPanel();
+      })
+    );
+    drPanel.querySelectorAll(".cal-preset").forEach((b) =>
+      b.addEventListener("click", () => {
+        const now = new Date();
+        const pad2 = (n) => String(n).padStart(2, "0");
+        const toIso = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+        const p = b.dataset.preset;
+        if (p === "clear") {
+          draftFrom = "";
+          draftTo = "";
+        } else if (p === "30d") {
+          const d0 = new Date(now.getTime() - 30 * 86400000);
+          draftFrom = toIso(d0);
+          draftTo = toIso(now);
+        } else if (p === "90d") {
+          const d0 = new Date(now.getTime() - 90 * 86400000);
+          draftFrom = toIso(d0);
+          draftTo = toIso(now);
+        } else if (p === "month") {
+          draftFrom = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-01`;
+          draftTo = toIso(now);
+        } else if (p === "ytd") {
+          draftFrom = `${now.getFullYear()}-01-01`;
+          draftTo = toIso(now);
+        }
+        state.txFilters.date_from = draftFrom;
+        state.txFilters.date_to = draftTo;
+        drPanel.classList.add("hidden");
+        applyFilter("date_range");
+      })
+    );
+    drPanel.querySelector("#cal-apply")?.addEventListener("click", () => {
+      state.txFilters.date_from = draftFrom;
+      state.txFilters.date_to = draftTo || draftFrom;
+      drPanel.classList.add("hidden");
+      applyFilter("date_range");
+    });
+  };
+
+  drBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    mcPanel?.classList.add("hidden");
+    const opening = drPanel.classList.contains("hidden");
+    drPanel.classList.toggle("hidden");
+    if (opening) renderCalendarPanel();
+  });
+  drPanel?.addEventListener("click", (e) => e.stopPropagation());
 
   // Multi-category dropdown toggle & click-outside auto-apply
   const mcWrap = document.getElementById("tx-cat-multi-wrap");
@@ -1166,6 +1302,7 @@ async function renderTransactions() {
   }
   mcBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
+    drPanel?.classList.add("hidden");
     const willClose = !mcPanel.classList.contains("hidden");
     mcPanel.classList.toggle("hidden");
     if (willClose && mcDirty) applyFilter();
@@ -1188,6 +1325,9 @@ async function renderTransactions() {
     applyFilter();
   });
   window._hfMultiCatOutsideHandler = (e) => {
+    if (drWrap && !drWrap.contains(e.target) && drPanel && !drPanel.classList.contains("hidden")) {
+      drPanel.classList.add("hidden");
+    }
     if (mcWrap && !mcWrap.contains(e.target) && mcPanel && !mcPanel.classList.contains("hidden")) {
       mcPanel.classList.add("hidden");
       if (mcDirty) applyFilter();

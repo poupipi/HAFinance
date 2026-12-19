@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b1120;
   --bg-elevated: #111827;
   --card: #162033;
@@ -17,6 +18,7 @@
 }
 
 body.light {
+  color-scheme: light;
   --bg: #f1f5f9;
   --bg-elevated: #ffffff;
   --card: #ffffff;
@@ -332,30 +334,85 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
 .filters-bar > * { flex: 1 1 160px; }
 
-.date-range-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1.5 1 285px;
-  background: var(--bg);
+.date-range-wrap {
+  position: relative;
+  flex: 1.25 1 225px;
+}
+.date-range-panel {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  width: 310px;
+  max-width: calc(100vw - 32px);
+  background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 2px 8px;
+  border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.38);
+  padding: 10px;
+  z-index: 130;
 }
-.date-range-group span {
-  font-size: 0.78rem;
+.cal-presets {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.cal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  text-align: center;
+}
+.cal-dow {
+  font-size: 0.7rem;
+  font-weight: 700;
   color: var(--text-muted);
-  white-space: nowrap;
+  padding: 3px 0;
 }
-.date-range-group input[type="date"] {
+.cal-day {
   border: 0;
   background: transparent;
-  padding: 6px 4px;
-  min-width: 118px;
-  flex: 1;
+  color: var(--text);
+  font-size: 0.8rem;
+  padding: 6px 0;
+  border-radius: 7px;
+  cursor: pointer;
 }
-.date-range-group input[type="date"]:focus {
-  outline: none;
+.cal-day:hover {
+  background: rgba(59, 130, 246, 0.22);
+}
+.cal-day.in-range {
+  background: rgba(59, 130, 246, 0.2);
+  border-radius: 3px;
+}
+.cal-day.is-edge {
+  background: var(--primary);
+  color: #fff;
+  font-weight: 700;
+  border-radius: 7px;
+}
+.cal-day.is-today {
+  outline: 1px solid var(--primary);
+}
+.cal-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 0.76rem;
 }
 
 .multi-cat-wrap {
