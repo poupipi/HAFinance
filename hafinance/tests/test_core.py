@@ -188,6 +188,13 @@ def test_api_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert len(an["expenses"]["categories"]) > 0
         assert len(an["expenses"]["bars"]) == len(an["months"])
 
+        # Verify Fixed vs Variable analytics mode + fixed_filter on transactions
+        an_fv = client.get("/api/analytics?period=12m&mode=fixed_vs_variable").json()
+        assert "fixed_expenses_pct" in an_fv["summary"]
+        assert "fixed_monthly_threshold" in an_fv["summary"]
+        tx_fix = client.get("/api/transactions?fixed_filter=fixed").json()
+        assert all(t["is_fixed"] for t in tx_fix["items"])
+
         # Test PEM key validation via upload endpoint
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         pem = priv.private_bytes(

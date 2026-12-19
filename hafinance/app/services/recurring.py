@@ -556,6 +556,74 @@ class RecurringService:
             cur = conn.execute("DELETE FROM recurring_items")
             return int(cur.rowcount)
 
+    def get_active_monthly_threshold(self) -> float:
+        with self.db.session() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(monthly_equivalent), 0) AS total "
+                "FROM recurring_items WHERE status = 'confirmed' AND is_active = 1"
+            ).fetchone()
+        return round(float(row["total"] or 0.0), 2)
+
+    def classify_fixed_transactions(self, tx_rows: list[dict[str, Any]]) -> dict[int, str]:
+        """Map transaction IDs -> fixed contract/income label.
+
+        - Debits (< 0): matched against confirmed recurring_items (active or archived).
+        - Credits (> 0): matched as fixed income if recurring (>= 2 distinct months with
+          consistent amount, or matches regular salary/benefit keywords).
+        """
+        fixed_map: dict[int, str] = {}
+        with self.db.session() as conn:
+            confirmed_items = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT name, match_pattern, expected_amount FROM recurring_items WHERE status = 'confirmed'"
+                ).fetchall()
+            ]
+
+        parsed_items = []
+        for item in confirmed_items:
+            base_pat, target_amt = parse_match_pattern(item["match_pattern"])
+            if base_pat:
+                parsed_items.append((item["name"], base_pat, target_amt))
+
+        # Group positive (income) transactions by merchant to detect recurring salaries/benefits
+        income_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        salary_re = re.compile(r"gehalt|lohn|salaire|entgelt|kindergeld|elterngeld|rente|pension|besoldung", re.IGNORECASE)
+
+        for tx in tx_rows:
+            tid = tx["id"]
+            amt = float(tx["amount"])
+            cp = tx.get("counterparty") or ""
+            desc = tx.get("description") or ""
+            combined_low = f"{cp} {desc}".lower()
+            norm_key = normalize_merchant_key(cp, desc)
+
+            if amt < 0:
+                abs_amt = abs(amt)
+                for name, base_pat, target_amt in parsed_items:
+                    if base_pat in norm_key or base_pat in combined_low:
+                        if target_amt is None or abs(abs_amt - target_amt) <= max(2.0, target_amt * 0.25):
+                            fixed_map[tid] = name
+                            break
+            elif amt > 0:
+                if salary_re.search(combined_low):
+                    fixed_map[tid] = "Revenu régulier"
+                elif len(norm_key) >= 3:
+                    income_by_key[norm_key].append(tx)
+
+        for key, items in income_by_key.items():
+            months = {str(it["booking_date"])[:7] for it in items}
+            if len(months) >= 2:
+                amts = [float(it["amount"]) for it in items]
+                med = statistics.median(amts)
+                if med > 0:
+                    consistent = sum(1 for a in amts if abs(a - med) / med <= 0.25)
+                    if consistent >= 2:
+                        for it in items:
+                            fixed_map[it["id"]] = f"Revenu régulier ({(it.get('counterparty') or key)[:30]})"
+
+        return fixed_map
+
     def confirm_item(
         self,
         name: str,

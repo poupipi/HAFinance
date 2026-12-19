@@ -11,8 +11,9 @@ const state = {
     account_id: "",
     exclude_transfers: true,
     exclude_investments: false,
+    mode: "category", // "category" | "fixed_vs_variable" | "fixed_only" | "variable_only"
   },
-  analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, amount }
+  analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, fixedFilter, amount }
   txViewMode: "list", // "list" | "categories" | "duplicates"
   txFilters: {
     account_id: "",
@@ -20,6 +21,7 @@ const state = {
     period: "",
     search: "",
     direction: "",
+    fixed_filter: "all",
     min_amount: "",
     max_amount: "",
     sort: "date_desc",
@@ -628,7 +630,10 @@ async function renderTransactions() {
           <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
           <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
-            <div style="font-weight:600;">${esc(t.counterparty || "—")}</div>
+            <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>${esc(t.counterparty || "—")}</span>
+              ${t.is_fixed ? `<span class="badge badge-savings" title="${esc(t.recurring_name || "Coût fixe / Abonnement")}">🔁 Fixe</span>` : ""}
+            </div>
             <div class="muted" style="font-size:0.78rem;max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description)}</div>
           </td>
           <td>
@@ -873,7 +878,7 @@ async function renderTransactions() {
   document.getElementById("btn-tx-filter")?.addEventListener("click", applyFilter);
   document.getElementById("btn-tx-reset")?.addEventListener("click", () => {
     state.txFilters = {
-      account_id: "", category_id: "", period: "", search: "", direction: "",
+      account_id: "", category_id: "", period: "", search: "", direction: "", fixed_filter: "all",
       min_amount: "", max_amount: "", sort: "date_desc", limit: 100, offset: 0,
     };
     renderTransactions();
@@ -991,7 +996,13 @@ async function renderAnalytics() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-an-reset">↺ Réinitialiser filtres</button>`;
   document.getElementById("btn-an-reset")?.addEventListener("click", () => {
-    state.analyticsFilters = { period: "12m", account_id: "", exclude_transfers: true, exclude_investments: false };
+    state.analyticsFilters = {
+      period: "12m",
+      account_id: "",
+      exclude_transfers: true,
+      exclude_investments: false,
+      mode: "category",
+    };
     state.analyticsSelectedSeg = null;
     renderAnalytics();
   });
@@ -1091,18 +1102,32 @@ async function renderAnalytics() {
         <div class="kpi-value ${s.savings_rate_pct >= 0 ? "positive" : "negative"}">${s.savings_rate_pct} %</div>
         <div class="kpi-sub">Sur la période sélectionnée</div>
       </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Part coûts fixes (Abonnements)</div>
+        <div class="kpi-value" style="color:#a78bfa;">${s.fixed_expenses_pct} %</div>
+        <div class="kpi-sub">Moy. ${fmtEur(s.avg_monthly_fixed_expenses)}/mois • Seuil actif : ${fmtEur(s.fixed_monthly_threshold)}/mois</div>
+      </div>
     </div>
 
     <div class="card" style="margin-bottom:20px;">
       <div class="section-header">
-        <h2>📊 Revenus vs Dépenses par catégorie (barres empilées côte à côte)</h2>
+        <h2>📊 Revenus vs Dépenses (barres empilées côte à côte)</h2>
         <div style="display:flex;gap:12px;font-size:0.9rem;">
           <strong class="positive">+${fmtEur(data.income.total)}</strong>
           <span class="muted">vs</span>
           <strong class="negative">-${fmtEur(data.expenses.total)}</strong>
         </div>
       </div>
-      <div id="an-chart-wrap">${renderGroupedStackedBarChart(data.months, data.income, data.expenses, state.analyticsSelectedSeg)}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+        <button class="btn btn-sm ${f.mode === "category" ? "" : "btn-secondary"} btn-an-mode" data-mode="category">📊 Par catégorie (tout)</button>
+        <button class="btn btn-sm ${f.mode === "fixed_vs_variable" ? "" : "btn-secondary"} btn-an-mode" data-mode="fixed_vs_variable">⚖️ Fixe vs Variable</button>
+        <button class="btn btn-sm ${f.mode === "fixed_only" ? "" : "btn-secondary"} btn-an-mode" data-mode="fixed_only">🔁 Coûts fixes seuls</button>
+        <button class="btn btn-sm ${f.mode === "variable_only" ? "" : "btn-secondary"} btn-an-mode" data-mode="variable_only">🛒 Variables seuls</button>
+      </div>
+      <div id="an-chart-wrap">${renderGroupedStackedBarChart(data.months, data.income, data.expenses, {
+        selectedSeg: state.analyticsSelectedSeg,
+        fixedThreshold: f.mode === "variable_only" ? 0 : s.fixed_monthly_threshold,
+      })}</div>
       <div id="an-drilldown-panel" class="${state.analyticsSelectedSeg ? "an-drill-panel" : "hidden"}"></div>
     </div>
 
@@ -1125,7 +1150,10 @@ async function renderAnalytics() {
 
     state.analyticsSelectedSeg = seg;
     if (chartWrap) {
-      chartWrap.innerHTML = renderGroupedStackedBarChart(data.months, data.income, data.expenses, seg);
+      chartWrap.innerHTML = renderGroupedStackedBarChart(data.months, data.income, data.expenses, {
+        selectedSeg: seg,
+        fixedThreshold: f.mode === "variable_only" ? 0 : s.fixed_monthly_threshold,
+      });
       bindChartSegmentClicks();
     }
 
@@ -1139,14 +1167,18 @@ async function renderAnalytics() {
     panel.innerHTML = `<div class="muted" style="padding:14px;">Chargement des opérations de <strong>${esc(seg.catName)}</strong> (${esc(seg.month)})...</div>`;
 
     try {
-      const txResp = await api.transactions({
+      const txParams = {
         period: seg.month,
         direction: seg.dir,
-        category_id: seg.catId,
+        fixed_filter: seg.fixedFilter || "all",
         account_id: state.analyticsFilters.account_id,
         sort: "amount_desc",
         limit: 200,
-      });
+      };
+      if (seg.catId !== "" && seg.catId !== null && seg.catId !== undefined) {
+        txParams.category_id = seg.catId;
+      }
+      const txResp = await api.transactions(txParams);
 
       const items = txResp.items || [];
       const totalAmt = seg.dir === "income" ? txResp.summary.total_income : txResp.summary.total_expenses;
@@ -1161,7 +1193,10 @@ async function renderAnalytics() {
               <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
               <td><span class="badge">${esc(t.account_name)}</span></td>
               <td>
-                <div style="font-weight:600;">${esc(t.counterparty || "—")}</div>
+                <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span>${esc(t.counterparty || "—")}</span>
+                  ${t.is_fixed ? `<span class="badge badge-savings" title="${esc(t.recurring_name || "Abonnement")}">🔁 Fixe</span>` : ""}
+                </div>
                 <div class="muted" style="font-size:0.77rem;max-width:360px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</div>
               </td>
               <td>
@@ -1202,10 +1237,11 @@ async function renderAnalytics() {
       document.getElementById("btn-an-open-tx")?.addEventListener("click", () => {
         state.txFilters = {
           account_id: state.analyticsFilters.account_id,
-          category_id: seg.catId === "0" ? "" : seg.catId,
+          category_id: seg.catId === "0" ? "" : (seg.catId || ""),
           period: seg.month,
           search: "",
           direction: seg.dir,
+          fixed_filter: seg.fixedFilter || "all",
           min_amount: "",
           max_amount: "",
           sort: "amount_desc",
@@ -1237,6 +1273,7 @@ async function renderAnalytics() {
           catId: rect.dataset.catId,
           catName: rect.dataset.catName,
           catColor: rect.dataset.catColor,
+          fixedFilter: rect.dataset.fixedFilter || "all",
           amount: Number(rect.dataset.amount || 0),
         };
         // Clicking the already selected segment toggles it closed
@@ -1267,6 +1304,14 @@ async function renderAnalytics() {
     state.analyticsSelectedSeg = null;
     renderAnalytics();
   };
+  document.querySelectorAll(".btn-an-mode").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.analyticsFilters.mode = btn.dataset.mode;
+      state.analyticsSelectedSeg = null;
+      renderAnalytics();
+    });
+  });
+
   ["an-period", "an-account", "an-ex-transfers", "an-ex-investments"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", refresh);
   });

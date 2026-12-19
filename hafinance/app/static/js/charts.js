@@ -255,7 +255,8 @@ export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur c
   `;
 }
 
-export function renderGroupedStackedBarChart(months, incomeSeries, expensesSeries, selectedSeg = null) {
+export function renderGroupedStackedBarChart(months, incomeSeries, expensesSeries, opts = {}) {
+  const { selectedSeg = null, fixedThreshold = 0 } = opts || {};
   if (!months || !months.length) {
     return `<div class="muted" style="padding:36px;text-align:center;">Aucune donnée sur cette période.</div>`;
   }
@@ -264,6 +265,7 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
 
   const maxTotal = Math.max(
     100,
+    fixedThreshold > 0 ? fixedThreshold * 1.08 : 0,
     ...months.map((m) => Math.max(incByMonth[m]?.total || 0, expByMonth[m]?.total || 0))
   );
 
@@ -312,7 +314,8 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       const opacity = hasSelection ? (isSelected ? "1" : "0.52") : "1";
       const stroke = isSelected ? "#ffffff" : "var(--card)";
       const strokeW = isSelected ? "2" : "0.7";
-      const catIdVal = seg.category_id === null || seg.category_id === undefined ? "0" : String(seg.category_id);
+      const catIdVal = seg.category_id === null || seg.category_id === undefined ? "" : String(seg.category_id);
+      const fixedF = seg.fixed_filter || "all";
 
       out += `
         <rect class="an-seg-rect"
@@ -321,6 +324,7 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
           data-cat-id="${catIdVal}"
           data-cat-name="${escAttr(seg.name)}"
           data-cat-color="${escAttr(seg.color || "#3b82f6")}"
+          data-fixed-filter="${escAttr(fixedF)}"
           data-amount="${seg.amount}"
           x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, segH).toFixed(1)}"
           fill="${seg.color || "#3b82f6"}" stroke="${stroke}" stroke-width="${strokeW}" opacity="${opacity}" rx="1.5">
@@ -366,10 +370,28 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       )
       .join("");
 
+  let thresholdSvg = "";
+  if (fixedThreshold > 0) {
+    const ty = padT + chartH - (fixedThreshold / maxTotal) * chartH;
+    const labelText = `🔁 Coûts fixes : ${fmtEur(fixedThreshold)}/mois`;
+    const pillW = Math.max(150, labelText.length * 6.1);
+    const pillX = w - padR - pillW - 4;
+    const pillY = Math.max(padT + 2, ty - 19);
+    thresholdSvg = `
+      <line x1="${padL}" y1="${ty.toFixed(1)}" x2="${w - padR}" y2="${ty.toFixed(1)}"
+        stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="6 4" opacity="0.92" />
+      <rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW.toFixed(1)}" height="16" rx="8"
+        fill="#1e1b4b" stroke="#a78bfa" stroke-width="0.9" opacity="0.94" />
+      <text x="${(pillX + pillW / 2).toFixed(1)}" y="${(pillY + 11).toFixed(1)}"
+        text-anchor="middle" font-size="9.5" font-weight="600" fill="#e9d5ff">${labelText}</text>
+    `;
+  }
+
   return `
     <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
       ${grid}
       ${barsSvg}
+      ${thresholdSvg}
     </svg>
     <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin:6px 0 12px;flex-wrap:wrap;">
       <span><span class="dot" style="background:#10b981"></span> Barre gauche : <strong>Revenus</strong></span>

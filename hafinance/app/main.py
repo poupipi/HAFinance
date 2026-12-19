@@ -558,6 +558,7 @@ def list_transactions(
     period: str | None = None,
     search: str | None = None,
     direction: str | None = Query(None, pattern="^(expense|income)$"),
+    fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
     min_amount: float | None = Query(None, ge=0),
     max_amount: float | None = Query(None, ge=0),
     sort: str = Query("date_desc", pattern="^(date_desc|date_asc|amount_desc|amount_asc)$"),
@@ -606,80 +607,83 @@ def list_transactions(
 
     where_sql = " AND ".join(clauses)
     with db.session() as conn:
-        stats = conn.execute(
-            f"""
-            SELECT
-                COUNT(*) AS cnt,
-                MIN(t.booking_date) AS min_d,
-                MAX(t.booking_date) AS max_d,
-                ROUND(COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0), 2) AS total_income,
-                ROUND(COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0), 2) AS total_expenses,
-                ROUND(COALESCE(SUM(t.amount), 0), 2) AS net_total
-            FROM transactions t
-            WHERE {where_sql}
-            """,
-            params,
-        ).fetchone()
-        total = int(stats["cnt"])
-
-        cat_rows = conn.execute(
-            f"""
-            SELECT
-                t.category_id,
-                COALESCE(c.name, 'Non catégorisé') AS name,
-                COALESCE(c.color, '#64748b') AS color,
-                COALESCE(c.kind, 'expense') AS kind,
-                COUNT(*) AS count,
-                ROUND(SUM(t.amount), 2) AS total_amount,
-                ROUND(SUM(ABS(t.amount)), 2) AS total_abs
-            FROM transactions t
-            LEFT JOIN categories c ON t.category_id = c.id
-            WHERE {where_sql}
-            GROUP BY t.category_id, COALESCE(c.name, 'Non catégorisé'), COALESCE(c.color, '#64748b'), COALESCE(c.kind, 'expense')
-            ORDER BY total_abs DESC
-            """,
-            params,
-        ).fetchall()
-
-        grand_abs = sum(float(r["total_abs"] or 0.0) for r in cat_rows)
-        by_category = [
-            {
-                **dict(r),
-                "pct": round((float(r["total_abs"] or 0.0) / grand_abs) * 100.0, 1) if grand_abs > 0 else 0.0,
-            }
-            for r in cat_rows
+        all_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"""
+                SELECT
+                    t.id, t.account_id, a.name AS account_name, a.institution,
+                    t.booking_date, t.value_date, t.amount, t.currency,
+                    t.counterparty, t.description, t.status,
+                    t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
+                    COALESCE(c.color, '#64748b') AS category_color,
+                    COALESCE(c.kind, 'expense') AS category_kind
+                FROM transactions t
+                JOIN accounts a ON t.account_id = a.id
+                LEFT JOIN categories c ON t.category_id = c.id
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                """,
+                params,
+            ).fetchall()
         ]
 
-        rows = conn.execute(
-            f"""
-            SELECT
-                t.id, t.account_id, a.name AS account_name, a.institution,
-                t.booking_date, t.value_date, t.amount, t.currency,
-                t.counterparty, t.description, t.status,
-                t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
-                COALESCE(c.color, '#64748b') AS category_color
-            FROM transactions t
-            JOIN accounts a ON t.account_id = a.id
-            LEFT JOIN categories c ON t.category_id = c.id
-            WHERE {where_sql}
-            ORDER BY {order_sql}
-            LIMIT ? OFFSET ?
-            """,
-            [*params, limit, offset],
-        ).fetchall()
+    fixed_map = RecurringService(db).classify_fixed_transactions(all_rows)
+    for r in all_rows:
+        r["is_fixed"] = r["id"] in fixed_map
+        r["recurring_name"] = fixed_map.get(r["id"])
+
+    if fixed_filter == "fixed":
+        filtered_rows = [r for r in all_rows if r["is_fixed"]]
+    elif fixed_filter == "variable":
+        filtered_rows = [r for r in all_rows if not r["is_fixed"]]
+    else:
+        filtered_rows = all_rows
+
+    total = len(filtered_rows)
+    dates = [r["booking_date"] for r in filtered_rows if r.get("booking_date")]
+    total_income = round(sum(float(r["amount"]) for r in filtered_rows if float(r["amount"]) > 0), 2)
+    total_expenses = round(sum(abs(float(r["amount"])) for r in filtered_rows if float(r["amount"]) < 0), 2)
+    net_total = round(sum(float(r["amount"]) for r in filtered_rows), 2)
+
+    cat_agg: dict[tuple[Any, str], dict[str, Any]] = {}
+    for r in filtered_rows:
+        ckey = (r["category_id"], r["category_name"])
+        if ckey not in cat_agg:
+            cat_agg[ckey] = {
+                "category_id": r["category_id"],
+                "name": r["category_name"],
+                "color": r["category_color"],
+                "kind": r["category_kind"],
+                "count": 0,
+                "total_amount": 0.0,
+                "total_abs": 0.0,
+            }
+        cat_agg[ckey]["count"] += 1
+        cat_agg[ckey]["total_amount"] = round(cat_agg[ckey]["total_amount"] + float(r["amount"]), 2)
+        cat_agg[ckey]["total_abs"] = round(cat_agg[ckey]["total_abs"] + abs(float(r["amount"])), 2)
+
+    cat_list = sorted(cat_agg.values(), key=lambda x: x["total_abs"], reverse=True)
+    grand_abs = sum(c["total_abs"] for c in cat_list)
+    by_category = [
+        {**c, "pct": round((c["total_abs"] / grand_abs) * 100.0, 1) if grand_abs > 0 else 0.0}
+        for c in cat_list
+    ]
+
+    page_items = filtered_rows[offset : offset + limit]
     return {
         "total": total,
         "limit": limit,
         "offset": offset,
-        "min_date": stats["min_d"],
-        "max_date": stats["max_d"],
+        "min_date": min(dates) if dates else None,
+        "max_date": max(dates) if dates else None,
         "summary": {
-            "total_income": float(stats["total_income"]),
-            "total_expenses": float(stats["total_expenses"]),
-            "net_total": float(stats["net_total"]),
+            "total_income": total_income,
+            "total_expenses": total_expenses,
+            "net_total": net_total,
         },
         "by_category": by_category,
-        "items": [dict(r) for r in rows],
+        "items": page_items,
     }
 
 
@@ -1643,6 +1647,7 @@ def get_analytics(
     account_id: int | None = None,
     exclude_transfers: bool = Query(True),
     exclude_investments: bool = Query(False),
+    mode: str = Query("category", pattern="^(category|fixed_vs_variable|fixed_only|variable_only)$"),
 ) -> dict[str, Any]:
     clauses = ["1=1"]
     params: list[Any] = []
@@ -1670,25 +1675,34 @@ def get_analytics(
             if r["y"]
         ]
 
-        rows = conn.execute(
-            f"""
-            SELECT
-                substr(t.booking_date, 1, 7) AS month,
-                t.category_id,
-                COALESCE(c.name, 'Non catégorisé') AS cat_name,
-                COALESCE(c.color, '#64748b') AS cat_color,
-                CASE WHEN t.amount < 0 THEN 'expense' ELSE 'income' END AS dir,
-                ROUND(SUM(ABS(t.amount)), 2) AS total
-            FROM transactions t
-            LEFT JOIN categories c ON t.category_id = c.id
-            WHERE {where_sql} AND t.amount != 0
-            GROUP BY month, t.category_id, cat_name, cat_color, dir
-            ORDER BY month ASC
-            """,
-            params,
-        ).fetchall()
+        raw_txs = [
+            dict(r)
+            for r in conn.execute(
+                f"""
+                SELECT
+                    t.id,
+                    substr(t.booking_date, 1, 7) AS month,
+                    t.booking_date,
+                    t.amount,
+                    t.counterparty,
+                    t.description,
+                    t.category_id,
+                    COALESCE(c.name, 'Non catégorisé') AS cat_name,
+                    COALESCE(c.color, '#64748b') AS cat_color
+                FROM transactions t
+                LEFT JOIN categories c ON t.category_id = c.id
+                WHERE {where_sql} AND t.amount != 0
+                ORDER BY t.booking_date ASC
+                """,
+                params,
+            ).fetchall()
+        ]
 
-    all_months = sorted({r["month"] for r in rows if r["month"]})
+    rec_svc = RecurringService(db)
+    fixed_map = rec_svc.classify_fixed_transactions(raw_txs)
+    fixed_monthly_threshold = rec_svc.get_active_monthly_threshold()
+
+    all_months = sorted({r["month"] for r in raw_txs if r["month"]})
     if p in ("6m", "12m", "24m"):
         limit_m = int(p[:-1])
         selected_months = all_months[-limit_m:]
@@ -1696,37 +1710,80 @@ def get_analytics(
         selected_months = all_months
     selected_set = set(selected_months)
 
-    def build_series(direction: str) -> dict[str, Any]:
-        filtered = [r for r in rows if r["dir"] == direction and r["month"] in selected_set]
-        cat_totals: dict[str, dict[str, Any]] = {}
-        by_month: dict[str, list[dict[str, Any]]] = {m: [] for m in selected_months}
+    in_period = [r for r in raw_txs if r["month"] in selected_set]
 
-        for r in filtered:
-            cname = r["cat_name"]
+    # Compute fixed vs variable totals on full period before mode filtering (for KPIs)
+    fixed_exp_total = round(sum(abs(float(r["amount"])) for r in in_period if float(r["amount"]) < 0 and r["id"] in fixed_map), 2)
+    var_exp_total = round(sum(abs(float(r["amount"])) for r in in_period if float(r["amount"]) < 0 and r["id"] not in fixed_map), 2)
+    all_exp_total = round(fixed_exp_total + var_exp_total, 2)
+    fixed_exp_pct = round((fixed_exp_total / all_exp_total) * 100.0, 1) if all_exp_total > 0 else 0.0
+
+    fixed_inc_total = round(sum(float(r["amount"]) for r in in_period if float(r["amount"]) > 0 and r["id"] in fixed_map), 2)
+    var_inc_total = round(sum(float(r["amount"]) for r in in_period if float(r["amount"]) > 0 and r["id"] not in fixed_map), 2)
+
+    def build_series(direction: str) -> dict[str, Any]:
+        dir_rows = [
+            r for r in in_period
+            if (float(r["amount"]) < 0 if direction == "expense" else float(r["amount"]) > 0)
+        ]
+        if mode == "fixed_only":
+            dir_rows = [r for r in dir_rows if r["id"] in fixed_map]
+        elif mode == "variable_only":
+            dir_rows = [r for r in dir_rows if r["id"] not in fixed_map]
+
+        cat_totals: dict[str, dict[str, Any]] = {}
+        month_bucket: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for r in dir_rows:
+            is_fixed = r["id"] in fixed_map
+            if mode == "fixed_vs_variable":
+                if direction == "expense":
+                    cname = "🔁 Coûts fixes (Abonnements)" if is_fixed else "🛒 Dépenses variables"
+                    ccolor = "#6366f1" if is_fixed else "#f59e0b"
+                else:
+                    cname = "🔁 Revenus fixes (Salaire / Réguliers)" if is_fixed else "✨ Revenus ponctuels"
+                    ccolor = "#10b981" if is_fixed else "#06b6d4"
+                cid = None
+                f_mode = "fixed" if is_fixed else "variable"
+            else:
+                cname = r["cat_name"]
+                ccolor = r["cat_color"]
+                cid = r["category_id"]
+                f_mode = "fixed" if mode == "fixed_only" else ("variable" if mode == "variable_only" else "all")
+
+            val = abs(float(r["amount"]))
             if cname not in cat_totals:
                 cat_totals[cname] = {
-                    "category_id": r["category_id"],
+                    "category_id": cid,
                     "name": cname,
-                    "color": r["cat_color"],
+                    "color": ccolor,
+                    "fixed_filter": f_mode,
                     "total": 0.0,
                 }
-            val = round(float(r["total"]), 2)
             cat_totals[cname]["total"] = round(cat_totals[cname]["total"] + val, 2)
-            by_month[r["month"]].append(
-                {
-                    "category_id": r["category_id"],
-                    "name": cname,
-                    "color": r["cat_color"],
-                    "amount": val,
-                }
-            )
 
-        sorted_cats = sorted(cat_totals.values(), key=lambda x: x["total"], reverse=True)
+            mk = (r["month"], cname)
+            if mk not in month_bucket:
+                month_bucket[mk] = {
+                    "category_id": cid,
+                    "name": cname,
+                    "color": ccolor,
+                    "fixed_filter": f_mode,
+                    "amount": 0.0,
+                }
+            month_bucket[mk]["amount"] = round(month_bucket[mk]["amount"] + val, 2)
+
+        if mode == "fixed_vs_variable":
+            # Always stack Fixed at the bottom, Variable on top!
+            sorted_cats = sorted(cat_totals.values(), key=lambda x: 0 if x["fixed_filter"] == "fixed" else 1)
+        else:
+            sorted_cats = sorted(cat_totals.values(), key=lambda x: x["total"], reverse=True)
         cat_order = {c["name"]: idx for idx, c in enumerate(sorted_cats)}
 
         bars = []
         for m in selected_months:
-            segs = sorted(by_month[m], key=lambda s: cat_order.get(s["name"], 999))
+            segs = [v for (mm, _), v in month_bucket.items() if mm == m]
+            segs.sort(key=lambda s: cat_order.get(s["name"], 999))
             m_total = round(sum(s["amount"] for s in segs), 2)
             bars.append({"month": m, "total": m_total, "segments": segs})
 
@@ -1749,6 +1806,7 @@ def get_analytics(
 
     return {
         "period": period,
+        "mode": mode,
         "months": selected_months,
         "available_years": available_years,
         "expenses": expenses,
@@ -1761,6 +1819,13 @@ def get_analytics(
             "avg_monthly_income": round(income["total"] / n_months, 2),
             "avg_monthly_expenses": round(expenses["total"] / n_months, 2),
             "months_count": len(selected_months),
+            "fixed_monthly_threshold": fixed_monthly_threshold,
+            "fixed_expenses_total": fixed_exp_total,
+            "variable_expenses_total": var_exp_total,
+            "fixed_expenses_pct": fixed_exp_pct,
+            "avg_monthly_fixed_expenses": round(fixed_exp_total / n_months, 2),
+            "fixed_income_total": fixed_inc_total,
+            "variable_income_total": var_inc_total,
         },
     }
 
