@@ -1276,6 +1276,65 @@ def test_market_prices_gbp_subunit_fx_and_auto_heal_ticker(tmp_path: Path, monke
         assert all(r["currency"] == "EUR" and r["close_price"] < 200 for r in rows)
 
 
+def test_real_estate_assets_and_net_worth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "re_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with TestClient(main_mod.app) as client:
+        # Create a real estate property and verify dashboard net_worth includes it
+        created = client.post(
+            "/api/real-estate",
+            json={
+                "name": "Maison principale",
+                "purchase_price": 500000,
+                "estimated_value": 520000,
+                "purchase_date": "2026-01-15",
+                "notes": "Estimation initiale",
+            },
+        )
+        assert created.status_code == 200
+        prop = created.json()
+        assert prop["estimated_value"] == 520000.0
+        assert prop["purchase_price"] == 500000.0
+
+        # Add a mortgage loan so net_worth = real_estate - remaining_loan
+        loan = client.post(
+            "/api/loans",
+            json={
+                "name": "Prêt Immo",
+                "institution": "ING",
+                "initial_principal": 400000,
+                "annual_interest_rate": 3.5,
+                "monthly_payment": 2000,
+                "start_date": "2026-12-01",
+            },
+        )
+        assert loan.status_code == 200
+
+        dash = client.get("/api/dashboard").json()
+        assert dash["summary"]["real_estate_total"] == 520000.0
+        assert dash["summary"]["loans_total"] == 400000.0
+        assert dash["summary"]["net_worth"] == 120000.0
+        assert len(dash["real_estate"]) == 1
+
+        # Re-evaluate property upward
+        patched = client.patch(
+            f"/api/real-estate/{prop['id']}",
+            json={"estimated_value": 540000, "notes": "ImmoScout24"},
+        ).json()
+        assert patched["estimated_value"] == 540000.0
+        assert patched["notes"] == "ImmoScout24"
+        dash2 = client.get("/api/dashboard").json()
+        assert dash2["summary"]["net_worth"] == 140000.0
+
+        # Delete property
+        assert client.delete(f"/api/real-estate/{prop['id']}").status_code == 200
+        assert client.get("/api/real-estate").json() == []
+
+
 
 
 

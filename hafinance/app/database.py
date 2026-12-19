@@ -229,6 +229,18 @@ CREATE TABLE IF NOT EXISTS ignored_duplicate_groups (
     group_key TEXT PRIMARY KEY,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS real_estate_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    purchase_price REAL NOT NULL DEFAULT 0.0,
+    estimated_value REAL NOT NULL DEFAULT 0.0,
+    purchase_date TEXT,
+    valuation_date TEXT,
+    notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 DEFAULT_CATEGORIES = [

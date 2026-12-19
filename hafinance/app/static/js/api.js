@@ -230,6 +230,11 @@ export const api = {
   addLoanEvent: (loanId, payload) => apiRequest(`api/loans/${loanId}/events`, { method: "POST", body: payload }),
   deleteLoanEvent: (eventId) => apiRequest(`api/loans/events/${eventId}`, { method: "DELETE" }),
 
+  realEstate: () => apiRequest("api/real-estate"),
+  createRealEstate: (payload) => apiRequest("api/real-estate", { method: "POST", body: payload }),
+  updateRealEstate: (id, payload) => apiRequest(`api/real-estate/${id}`, { method: "PATCH", body: payload }),
+  deleteRealEstate: (id) => apiRequest(`api/real-estate/${id}`, { method: "DELETE" }),
+
   syncRuns: () => apiRequest("api/sync-runs"),
   seedDemo: () => apiRequest("api/demo/seed", { method: "POST" }),
   clearDemo: () => apiRequest("api/demo/clear", { method: "POST" }),

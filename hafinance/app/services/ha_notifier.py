@@ -63,6 +63,7 @@ class HomeAssistantNotifier:
                 {
                     "cash_total": summary.get("cash_total", 0.0),
                     "investments_total": summary.get("investments_total", 0.0),
+                    "real_estate_total": summary.get("real_estate_total", 0.0),
                     "loans_total": summary.get("loans_total", 0.0),
                 },
             ),
@@ -72,6 +73,13 @@ class HomeAssistantNotifier:
                 summary.get("investments_total", 0.0),
                 "Portefeuille ETF/CTO HAFinance",
                 "mdi:chart-line",
+                {},
+            ),
+            (
+                "sensor.hafinance_real_estate_total",
+                summary.get("real_estate_total", 0.0),
+                "Immobilier HAFinance",
+                "mdi:home-city",
                 {},
             ),
             (

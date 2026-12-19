@@ -42,7 +42,7 @@ const TAB_META = {
   analytics: ["Analyse Dépenses & Revenus", "Graphiques en barres empilées par catégorie et taux d'épargne"],
   recurring: ["Abonnements & Dépenses récurrentes", "Détection hebdomadaire, mensuelle, trimestrielle et annuelle avec confirmation"],
   investments: ["Investissements", "ING Direkt-Depot (ETF) & Société Générale Compte-Titres"],
-  loans: ["Crédit Immobilier", "Suivi d'amortissement ING Baufinanzierung & Sondertilgungen"],
+  loans: ["Immobilier & Crédit", "Biens immobiliers, équité nette & suivi ING Baufinanzierung"],
   sync: ["Synchro, Imports & Règles", "Enable Banking (DKB), PDF ING, CSV SG / Finanzguru et règles"],
 };
 
@@ -195,7 +195,27 @@ async function renderDashboard() {
   }
 
   const s = data.summary;
-  const accountsHtml = data.accounts.length
+  const realEstateList = data.real_estate || [];
+  const totalAssets = s.assets_total ?? (s.cash_total + s.investments_total + (s.real_estate_total || 0));
+  const realEstateRows = realEstateList
+    .map(
+      (re) => `
+      <div class="account-row">
+        <div>
+          <div class="account-name">${esc(re.name)}</div>
+          <div class="account-meta">
+            <span class="badge badge-savings">🏠 Immobilier</span>
+            ${re.valuation_date ? `Estimé le ${esc(fmtDate(re.valuation_date))}` : "Estimation manuelle"}
+          </div>
+        </div>
+        <div class="num positive" style="font-weight:700;font-size:1rem;">
+          ${fmtEur(re.estimated_value)}
+        </div>
+      </div>`
+    )
+    .join("");
+
+  const accountsHtml = data.accounts.length || realEstateList.length
     ? data.accounts
         .map(
           (a) => `
@@ -212,7 +232,7 @@ async function renderDashboard() {
         </div>
       </div>`
         )
-        .join("")
+        .join("") + realEstateRows
     : `<div class="muted" style="padding:18px 0;">
         Aucun compte configuré. Clique sur <strong>Charger données démo</strong> pour prévisualiser,
         ou va dans <strong>Synchro & Imports</strong> pour brancher Enable Banking (DKB).
@@ -251,7 +271,7 @@ async function renderDashboard() {
       <div class="card kpi-card">
         <div class="kpi-label">Patrimoine Net</div>
         <div class="kpi-value ${s.net_worth >= 0 ? "positive" : "negative"}">${fmtEur(s.net_worth)}</div>
-        <div class="kpi-sub">Actifs (${fmtEur(s.cash_total + s.investments_total)}) − Dettes</div>
+        <div class="kpi-sub">Actifs (${fmtEur(totalAssets)}) − Dettes</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Liquidités (DKB / Cash)</div>
@@ -262,6 +282,11 @@ async function renderDashboard() {
         <div class="kpi-label">Investissements (ING + SG)</div>
         <div class="kpi-value positive">${fmtEur(s.investments_total)}</div>
         <div class="kpi-sub">Valorisation aux derniers cours</div>
+      </div>
+      <div class="card kpi-card" id="kpi-dash-re" style="cursor:pointer;" title="Gérer mes biens immobiliers">
+        <div class="kpi-label">Immobilier (Estimation)</div>
+        <div class="kpi-value positive">${fmtEur(s.real_estate_total || 0)}</div>
+        <div class="kpi-sub">${realEstateList.length ? `${realEstateList.length} bien(s) enregistré(s)` : "Cliquer pour ajouter →"}</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Crédit Immobilier (ING)</div>
@@ -313,6 +338,7 @@ async function renderDashboard() {
   });
   document.getElementById("btn-refresh-dash")?.addEventListener("click", () => renderCurrentTab());
   document.getElementById("btn-dash-add-acc")?.addEventListener("click", () => switchTab("sync"));
+  document.getElementById("kpi-dash-re")?.addEventListener("click", () => switchTab("loans"));
   document.getElementById("btn-dash-go-rec")?.addEventListener("click", () => switchTab("recurring"));
 }
 
@@ -1994,7 +2020,66 @@ async function renderLoans() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = "";
 
-  const loans = await api.loans();
+  const [loans, realEstate] = await Promise.all([api.loans(), api.realEstate()]);
+
+  const totalReValue = realEstate.reduce((acc, r) => acc + Number(r.estimated_value || 0), 0);
+  const totalLoanBalance = loans.reduce((acc, l) => acc + Number(l.computed?.current_balance || 0), 0);
+  const netReEquity = totalReValue - totalLoanBalance;
+  const equityPct = totalReValue > 0 ? Math.round((netReEquity / totalReValue) * 1000) / 10 : 0;
+
+  const equityBannerHtml =
+    realEstate.length || loans.length
+      ? `
+    <div class="kpi-grid" style="margin-bottom:20px;">
+      <div class="card kpi-card">
+        <div class="kpi-label">Valeur immobilière estimée</div>
+        <div class="kpi-value positive">${fmtEur(totalReValue)}</div>
+        <div class="kpi-sub">${realEstate.length} bien(s) enregistré(s)</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Crédits immobiliers restants</div>
+        <div class="kpi-value negative">-${fmtEur(totalLoanBalance)}</div>
+        <div class="kpi-sub">${loans.length} prêt(s) actif(s)</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Équité immobilière nette</div>
+        <div class="kpi-value ${netReEquity >= 0 ? "positive" : "negative"}">${fmtEur(netReEquity)}</div>
+        <div class="kpi-sub">${totalReValue > 0 ? `${equityPct}% du bien détenu net de dette` : "Ajoute ton bien immobilier ci-dessous"}</div>
+      </div>
+    </div>`
+      : "";
+
+  const reListHtml = realEstate.length
+    ? realEstate
+        .map((re) => {
+          const diff = Number(re.estimated_value || 0) - Number(re.purchase_price || 0);
+          const diffPct = re.purchase_price > 0 ? ((diff / re.purchase_price) * 100).toFixed(1) : "0.0";
+          return `
+        <div class="account-row" style="flex-wrap:wrap;gap:10px;">
+          <div>
+            <div style="font-weight:700;font-size:1rem;">🏡 ${esc(re.name)}</div>
+            <div class="muted" style="font-size:0.8rem;">
+              Achat : <strong>${fmtEur(re.purchase_price)}</strong>${re.purchase_date ? ` (${esc(fmtDate(re.purchase_date))})` : ""}
+              ${re.valuation_date ? ` • Estimé le ${esc(fmtDate(re.valuation_date))}` : ""}
+              ${re.notes ? ` • ${esc(re.notes)}` : ""}
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div class="num">
+              <div style="font-weight:700;font-size:1.08rem;" class="positive">${fmtEur(re.estimated_value)}</div>
+              ${
+                Math.abs(diff) >= 0.01
+                  ? `<div class="${diff >= 0 ? "positive" : "negative"}" style="font-size:0.76rem;">${diff >= 0 ? "+" : ""}${fmtEur(diff)} (${diff >= 0 ? "+" : ""}${diffPct}%)</div>`
+                  : `<div class="muted" style="font-size:0.74rem;">Au prix d'achat</div>`
+              }
+            </div>
+            <button class="btn btn-secondary btn-sm btn-edit-re" data-id="${re.id}" data-val="${re.estimated_value}" data-notes="${esc(re.notes || "")}" title="Mettre à jour l'estimation annuelle">✏️ Réévaluer</button>
+            <button class="btn btn-danger btn-sm btn-del-re" data-id="${re.id}">×</button>
+          </div>
+        </div>`;
+        })
+        .join("")
+    : `<div class="muted" style="font-size:0.86rem;margin-bottom:14px;">Aucun bien immobilier enregistré. Ajoute ta maison (ex. au prix d'achat net <em>Kaufpreis</em>) pour calculer ton vrai patrimoine net dans la Vue globale.</div>`;
 
   const loansCards = loans
     .map((loan) => {
@@ -2071,6 +2156,24 @@ async function renderLoans() {
     .join("");
 
   root.innerHTML = `
+    ${equityBannerHtml}
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header"><h2>🏡 Biens immobiliers (Actifs)</h2></div>
+      ${reListHtml}
+      <form id="form-new-re" class="step-box" style="margin-top:14px;margin-bottom:0;">
+        <div class="step-title">+ Ajouter un bien immobilier</div>
+        <div class="form-grid">
+          <div class="field"><label>Nom du bien</label><input name="name" value="Maison principale" required /></div>
+          <div class="field"><label>Prix d'achat net (Kaufpreis €)</label><input type="number" step="1" name="purchase_price" placeholder="550000" required /></div>
+          <div class="field"><label>Estimation actuelle (€)</label><input type="number" step="1" name="estimated_value" placeholder="550000" required /></div>
+          <div class="field"><label>Date d'achat</label><input type="date" name="purchase_date" /></div>
+          <div class="field"><label>Note / Source</label><input name="notes" placeholder="Prix d'achat net (hors frais de notaire)" /></div>
+        </div>
+        <button class="btn btn-sm" type="submit">+ Enregistrer le bien immobilier</button>
+      </form>
+    </div>
+
     ${loansCards}
     <div class="card">
       <div class="section-header"><h2>Ajouter un crédit immobilier (ex. ING Baufinanzierung)</h2></div>
@@ -2088,6 +2191,48 @@ async function renderLoans() {
       </form>
     </div>
   `;
+
+  document.getElementById("form-new-re")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.createRealEstate({
+      name: fd.get("name"),
+      purchase_price: Number(fd.get("purchase_price")),
+      estimated_value: Number(fd.get("estimated_value")),
+      purchase_date: fd.get("purchase_date") || null,
+      notes: fd.get("notes") || "",
+    });
+    toast("Bien immobilier ajouté au patrimoine !", "success");
+    renderLoans();
+  });
+
+  document.querySelectorAll(".btn-edit-re").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const nextVal = window.prompt("Nouvelle estimation actuelle (€) :", b.dataset.val || "");
+      if (nextVal === null) return;
+      const num = Number(String(nextVal).replace(/\s+/g, "").replace(",", "."));
+      if (Number.isNaN(num) || num < 0) {
+        toast("Montant invalide.", "error");
+        return;
+      }
+      const nextNotes = window.prompt("Note / source d'estimation (optionnel) :", b.dataset.notes || "");
+      await api.updateRealEstate(b.dataset.id, {
+        estimated_value: num,
+        notes: nextNotes !== null ? nextNotes : b.dataset.notes,
+      });
+      toast("Estimation immobilière mise à jour !", "success");
+      renderLoans();
+    })
+  );
+
+  document.querySelectorAll(".btn-del-re").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!window.confirm("Supprimer ce bien immobilier ?")) return;
+      await api.deleteRealEstate(b.dataset.id);
+      toast("Bien immobilier supprimé.", "success");
+      renderLoans();
+    })
+  );
 
   document.getElementById("form-new-loan")?.addEventListener("submit", async (e) => {
     e.preventDefault();

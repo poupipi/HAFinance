@@ -54,14 +54,21 @@ def _compute_summary_numbers() -> dict[str, float]:
         rows = conn.execute(
             "SELECT account_type, balance FROM accounts WHERE is_active = 1"
         ).fetchall()
+        re_row = conn.execute(
+            "SELECT COALESCE(SUM(estimated_value), 0.0) AS total FROM real_estate_assets"
+        ).fetchone()
 
     cash_total = sum(r["balance"] for r in rows if r["account_type"] in ("checking", "savings"))
     investments_total = sum(r["balance"] for r in rows if r["account_type"] == "investment")
+    real_estate_total = float(re_row["total"] or 0.0) if re_row else 0.0
     loans_total = sum(abs(r["balance"]) for r in rows if r["account_type"] == "loan")
-    net_worth = cash_total + investments_total - loans_total
+    assets_total = cash_total + investments_total + real_estate_total
+    net_worth = assets_total - loans_total
     return {
         "cash_total": round(cash_total, 2),
         "investments_total": round(investments_total, 2),
+        "real_estate_total": round(real_estate_total, 2),
+        "assets_total": round(assets_total, 2),
         "loans_total": round(loans_total, 2),
         "net_worth": round(net_worth, 2),
     }
@@ -281,6 +288,24 @@ class LoanEventCreate(BaseModel):
     notes: str = ""
 
 
+class RealEstateCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    purchase_price: float = Field(0.0, ge=0)
+    estimated_value: float = Field(..., ge=0)
+    purchase_date: str | None = None
+    valuation_date: str | None = None
+    notes: str = ""
+
+
+class RealEstatePatch(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=120)
+    purchase_price: float | None = Field(None, ge=0)
+    estimated_value: float | None = Field(None, ge=0)
+    purchase_date: str | None = None
+    valuation_date: str | None = None
+    notes: str | None = None
+
+
 # ------------------------------------------------------------------
 # Root / PWA Entry
 # ------------------------------------------------------------------
@@ -369,6 +394,12 @@ def get_dashboard() -> dict[str, Any]:
                 "SELECT * FROM net_worth_snapshots ORDER BY snapshot_date ASC LIMIT 90"
             ).fetchall()
         ]
+        real_estate = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM real_estate_assets ORDER BY estimated_value DESC, id ASC"
+            ).fetchall()
+        ]
         has_demo = conn.execute("SELECT COUNT(*) FROM accounts WHERE is_demo = 1").fetchone()[0] > 0
 
     rec_overview = RecurringService(db).get_overview()
@@ -377,6 +408,7 @@ def get_dashboard() -> dict[str, Any]:
     return {
         "summary": summary,
         "accounts": accounts,
+        "real_estate": real_estate,
         "monthly_cashflow": monthly_cashflow,
         "active_month": latest_month,
         "category_breakdown": [dict(r) for r in cat_rows],
@@ -2262,6 +2294,98 @@ def delete_loan_event(event_id: int) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------
+# Real Estate Assets (Maison / Immobilier)
+# ------------------------------------------------------------------
+@app.get("/api/real-estate")
+def list_real_estate() -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM real_estate_assets ORDER BY estimated_value DESC, id ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/real-estate")
+def create_real_estate(payload: RealEstateCreate) -> dict[str, Any]:
+    now = utc_now_iso()
+    val_date = payload.valuation_date or datetime.now(timezone.utc).date().isoformat()
+    purchase_price = payload.purchase_price if payload.purchase_price > 0 else payload.estimated_value
+    with db.session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO real_estate_assets
+                (name, purchase_price, estimated_value, purchase_date, valuation_date, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.name.strip(),
+                round(float(purchase_price), 2),
+                round(float(payload.estimated_value), 2),
+                payload.purchase_date or None,
+                val_date,
+                payload.notes.strip(),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM real_estate_assets WHERE id = ?", (cur.lastrowid,)).fetchone()
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+    HomeAssistantNotifier().publish_sensors(summary)
+    return dict(row)
+
+
+@app.patch("/api/real-estate/{asset_id}")
+def update_real_estate(asset_id: int, payload: RealEstatePatch) -> dict[str, Any]:
+    with db.session() as conn:
+        existing = conn.execute("SELECT * FROM real_estate_assets WHERE id = ?", (asset_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Bien immobilier introuvable")
+        name = payload.name.strip() if payload.name is not None else existing["name"]
+        purchase_price = (
+            round(float(payload.purchase_price), 2)
+            if payload.purchase_price is not None
+            else existing["purchase_price"]
+        )
+        estimated_value = (
+            round(float(payload.estimated_value), 2)
+            if payload.estimated_value is not None
+            else existing["estimated_value"]
+        )
+        purchase_date = payload.purchase_date if payload.purchase_date is not None else existing["purchase_date"]
+        valuation_date = (
+            payload.valuation_date
+            if payload.valuation_date is not None
+            else (datetime.now(timezone.utc).date().isoformat() if payload.estimated_value is not None else existing["valuation_date"])
+        )
+        notes = payload.notes.strip() if payload.notes is not None else existing["notes"]
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE real_estate_assets
+            SET name = ?, purchase_price = ?, estimated_value = ?, purchase_date = ?, valuation_date = ?, notes = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (name, purchase_price, estimated_value, purchase_date, valuation_date, notes, now, asset_id),
+        )
+        row = conn.execute("SELECT * FROM real_estate_assets WHERE id = ?", (asset_id,)).fetchone()
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+    HomeAssistantNotifier().publish_sensors(summary)
+    return dict(row)
+
+
+@app.delete("/api/real-estate/{asset_id}")
+def delete_real_estate(asset_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        conn.execute("DELETE FROM real_estate_assets WHERE id = ?", (asset_id,))
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+    HomeAssistantNotifier().publish_sensors(summary)
+    return {"deleted": True}
+
+
+# ------------------------------------------------------------------
 # Analytics (Stacked Bar Charts by Category for Expenses & Income)
 # ------------------------------------------------------------------
 @app.get("/api/analytics")
@@ -2484,6 +2608,7 @@ def api_reset_data(payload: ResetDataPayload) -> dict[str, Any]:
         conn.execute("DELETE FROM securities")
         conn.execute("DELETE FROM loan_events")
         loans_del = conn.execute("DELETE FROM loans").rowcount
+        re_del = conn.execute("DELETE FROM real_estate_assets").rowcount
         rec_del = conn.execute("DELETE FROM recurring_items").rowcount
         amz_del = conn.execute("DELETE FROM amazon_orders").rowcount
         conn.execute("DELETE FROM net_worth_snapshots")
@@ -2503,6 +2628,7 @@ def api_reset_data(payload: ResetDataPayload) -> dict[str, Any]:
             "transactions": tx_del,
             "trades": tr_del,
             "loans": loans_del,
+            "real_estate": re_del,
             "recurring": rec_del,
             "amazon_orders": amz_del,
             "accounts": acc_del,
