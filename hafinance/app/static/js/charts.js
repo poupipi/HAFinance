@@ -144,21 +144,60 @@ export function renderDonutChart(items, centerLabel = "Total") {
   `;
 }
 
+function buildTodayYearMarker(yearsList, xOf, padT, ch, w, padR) {
+  if (!yearsList || yearsList.length < 2) return { svg: "", label: "" };
+  const now = new Date();
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const todayLbl = fmtDate(todayIso);
+  const firstYr = Number(yearsList[0]);
+  const lastYr = Number(yearsList[yearsList.length - 1]);
+  if (Number.isNaN(firstYr) || Number.isNaN(lastYr)) return { svg: "", label: "" };
+
+  const curYr = now.getFullYear();
+  if (curYr < firstYr - 1 || curYr > lastYr) return { svg: "", label: "" };
+
+  // Each yearly_summary tick represents end-of-year YYYY; interpolate current day accurately
+  const monthFrac = (now.getMonth() + (now.getDate() - 1) / 31) / 12; // 0.0 (Jan 1) -> ~1.0 (Dec 31)
+  const yrPos = curYr - firstYr - (1 - monthFrac);
+  const clampedIdx = Math.max(0, Math.min(yearsList.length - 1, yrPos));
+  const tx = xOf(clampedIdx);
+  const nearRight = tx > w - padR - 140;
+  const anchor = nearRight ? "end" : "start";
+  const labelX = nearRight ? tx - 5 : tx + 5;
+
+  return {
+    label: todayLbl,
+    svg: `
+      <g>
+        <line x1="${tx.toFixed(1)}" y1="${padT}" x2="${tx.toFixed(1)}" y2="${(padT + ch).toFixed(1)}"
+          stroke="#ec4899" stroke-width="1.8" stroke-dasharray="4 3">
+          <title>Aujourd'hui : ${todayLbl}</title>
+        </line>
+        <circle cx="${tx.toFixed(1)}" cy="${padT}" r="3.2" fill="#ec4899">
+          <title>Aujourd'hui : ${todayLbl}</title>
+        </circle>
+        <text x="${labelX.toFixed(1)}" y="${(padT + 12).toFixed(1)}" text-anchor="${anchor}" font-size="10" font-weight="700" fill="#ec4899">Aujourd'hui (${todayLbl})</text>
+      </g>`,
+  };
+}
+
 export function renderAmortizationChart(yearly) {
   if (!yearly || yearly.length < 2) {
     return `<div class="muted" style="padding:24px;text-align:center;">Échéancier trop court pour tracer la courbe.</div>`;
   }
   const w = 640;
-  const h = 210;
+  const h = 218;
   const padL = 64;
+  const padR = 16;
   const padB = 26;
-  const padT = 14;
-  const cw = w - padL - 16;
+  const padT = 18;
+  const cw = w - padL - padR;
   const ch = h - padT - padB;
 
   const maxBal = Math.max(1000, ...yearly.map((y) => y.remaining_balance));
+  const xOf = (idx) => padL + (idx / (yearly.length - 1)) * cw;
   const pts = yearly.map((y, idx) => {
-    const x = padL + (idx / (yearly.length - 1)) * cw;
+    const x = xOf(idx);
     const py = padT + ch - (y.remaining_balance / maxBal) * ch;
     return { x, y: py, year: y.year, bal: y.remaining_balance };
   });
@@ -173,6 +212,15 @@ export function renderAmortizationChart(yearly) {
     grid += `<line x1="${padL}" y1="${gy}" x2="${w - 10}" y2="${gy}" stroke="var(--border)" stroke-dasharray="3 3"/>`;
     grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" font-size="10" fill="var(--text-muted)">${val} k€</text>`;
   }
+
+  const todayMark = buildTodayYearMarker(
+    yearly.map((y) => y.year),
+    xOf,
+    padT,
+    ch,
+    w,
+    padR
+  );
 
   const labelStep = Math.max(1, Math.ceil(yearly.length / 7));
   const xLabels = pts
@@ -191,6 +239,7 @@ export function renderAmortizationChart(yearly) {
       ${grid}
       <path d="${areaPath}" fill="url(#loanGrad)" />
       <path d="${linePath}" fill="none" stroke="#3b82f6" stroke-width="2.5" />
+      ${todayMark.svg}
       ${xLabels}
     </svg>
   `;
@@ -850,6 +899,8 @@ export function renderLoanComparisonChart(simData) {
       <text x="${Math.min(w - padR - 4, fx + 5).toFixed(1)}" y="${(padT + 12).toFixed(1)}" font-size="10" font-weight="600" fill="#f59e0b">Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</text>`;
   }
 
+  const todayMark = buildTodayYearMarker(allYears, xOf, padT, ch, w, padR);
+
   let dots = "";
   let xLabels = "";
   const step = Math.max(1, Math.ceil(allYears.length / 8));
@@ -880,12 +931,14 @@ export function renderLoanComparisonChart(simData) {
       <path d="${simArea}" fill="url(#loanSimGrad)" />
       <path d="${baseLine}" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="6 4" />
       <path d="${simLine}" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round" />
+      ${todayMark.svg}
       ${dots}
       ${xLabels}
     </svg>
     <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;">
       <span><span class="dot" style="background:#64748b"></span> Scénario actuel (pointillés)</span>
       <span><span class="dot" style="background:#10b981"></span> Scénario simulé (Sondertilgung / mensualité)</span>
+      ${todayMark.label ? `<span><span class="dot" style="background:#ec4899"></span> Aujourd'hui (${todayMark.label})</span>` : ""}
       ${feIdx >= 0 ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}
     </div>
   `;
