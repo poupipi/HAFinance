@@ -87,7 +87,11 @@ export const api = {
   transactions: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
-      if (v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+      if (Array.isArray(v)) {
+        if (v.length) qs.set(k, v.join(","));
+      } else if (v !== null && v !== undefined && v !== "") {
+        qs.set(k, String(v));
+      }
     });
     return apiRequest(`api/transactions?${qs.toString()}`);
   },
@@ -97,14 +101,24 @@ export const api = {
   txExportCsvUrl: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
-      if (k !== "limit" && k !== "offset" && v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+      if (k === "limit" || k === "offset") return;
+      if (Array.isArray(v)) {
+        if (v.length) qs.set(k, v.join(","));
+      } else if (v !== null && v !== undefined && v !== "") {
+        qs.set(k, String(v));
+      }
     });
     return apiUrl(`api/transactions/export.csv?${qs.toString()}`);
   },
   txExportAnonCsvUrl: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
-      if (k !== "limit" && k !== "offset" && k !== "sort" && v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+      if (k === "limit" || k === "offset" || k === "sort") return;
+      if (Array.isArray(v)) {
+        if (v.length) qs.set(k, v.join(","));
+      } else if (v !== null && v !== undefined && v !== "") {
+        qs.set(k, String(v));
+      }
     });
     return apiUrl(`api/transactions/export-anonymized.csv?${qs.toString()}`);
   },

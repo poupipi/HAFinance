@@ -1563,6 +1563,56 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
         assert det_after["proposed_events"] == []
 
 
+def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "tx_filters.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 1000, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        rows = [
+            ("f1", "2026-09-15", -50.0, "Rewe", cats["Courses & Alimentation"]),
+            ("f2", "2026-10-05", -35.0, "Bistro", cats["Restaurants & Sorties"]),
+            ("f3", "2026-10-20", -80.0, "DB", cats["Transports & Mobilité"]),
+            ("f4", "2026-11-10", -60.0, "Edeka", cats["Courses & Alimentation"]),
+        ]
+        for h, dt, amt, cp, cid in rows:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, 'Test', ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc_id, h, dt, amt, cp, cid),
+            )
+
+    with TestClient(main_mod.app) as client:
+        # Date range filter (Oct 1 -> Oct 31)
+        r_dates = client.get("/api/transactions?date_from=2026-10-01&date_to=2026-10-31").json()
+        assert r_dates["total"] == 2
+        assert {it["counterparty"] for it in r_dates["items"]} == {"Bistro", "DB"}
+
+        # Multi-category filter (Courses + Restaurants)
+        c1 = cats["Courses & Alimentation"]
+        c2 = cats["Restaurants & Sorties"]
+        r_cats = client.get(f"/api/transactions?category_ids={c1},{c2}").json()
+        assert r_cats["total"] == 3
+        assert {it["counterparty"] for it in r_cats["items"]} == {"Rewe", "Bistro", "Edeka"}
+
+        # Combined date range + multi-category filter
+        r_both = client.get(f"/api/transactions?date_from=2026-10-01&date_to=2026-11-30&category_ids={c1},{c2}").json()
+        assert r_both["total"] == 2
+        assert {it["counterparty"] for it in r_both["items"]} == {"Bistro", "Edeka"}
+
+        # CSV export also respects date_from/date_to & category_ids
+        csv_resp = client.get(f"/api/transactions/export.csv?date_from=2026-10-01&date_to=2026-11-30&category_ids={c1},{c2}")
+        assert csv_resp.status_code == 200
+        assert "Bistro" in csv_resp.text and "Edeka" in csv_resp.text and "Rewe" not in csv_resp.text
+
+
 
 
 

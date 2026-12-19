@@ -634,8 +634,11 @@ def delete_account(account_id: int) -> dict[str, Any]:
 def list_transactions(
     account_id: int | None = None,
     category_id: int | None = None,
+    category_ids: str | None = None,
     month: str | None = None,
     period: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     search: str | None = None,
     direction: str | None = Query(None, pattern="^(expense|income)$"),
     fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
@@ -650,19 +653,47 @@ def list_transactions(
     if account_id is not None:
         clauses.append("t.account_id = ?")
         params.append(account_id)
-    if category_id is not None:
-        if category_id == 0:
+
+    parsed_cat_ids: list[int] = []
+    if category_ids:
+        for tok in str(category_ids).split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                parsed_cat_ids.append(int(tok))
+    elif category_id is not None:
+        parsed_cat_ids.append(category_id)
+
+    if parsed_cat_ids:
+        include_null = 0 in parsed_cat_ids
+        non_zero = sorted({cid for cid in parsed_cat_ids if cid > 0})
+        if non_zero and include_null:
+            placeholders = ",".join("?" for _ in non_zero)
+            clauses.append(f"(t.category_id IN ({placeholders}) OR t.category_id IS NULL)")
+            params.extend(non_zero)
+        elif non_zero:
+            placeholders = ",".join("?" for _ in non_zero)
+            clauses.append(f"t.category_id IN ({placeholders})")
+            params.extend(non_zero)
+        elif include_null:
             clauses.append("t.category_id IS NULL")
-        else:
-            clauses.append("t.category_id = ?")
-            params.append(category_id)
+
+    df = (date_from or "").strip()[:10]
+    dt = (date_to or "").strip()[:10]
+    if len(df) == 10 and df[4] == "-" and df[7] == "-":
+        clauses.append("t.booking_date >= ?")
+        params.append(df)
+    if len(dt) == 10 and dt[4] == "-" and dt[7] == "-":
+        clauses.append("t.booking_date <= ?")
+        params.append(dt)
+
     eff_period = (period or month or "").strip()
-    if len(eff_period) == 4 and eff_period.isdigit():
-        clauses.append("substr(t.booking_date, 1, 4) = ?")
-        params.append(eff_period)
-    elif len(eff_period) == 7 and eff_period[4] == "-":
-        clauses.append("substr(t.booking_date, 1, 7) = ?")
-        params.append(eff_period)
+    if not df and not dt:
+        if len(eff_period) == 4 and eff_period.isdigit():
+            clauses.append("substr(t.booking_date, 1, 4) = ?")
+            params.append(eff_period)
+        elif len(eff_period) == 7 and eff_period[4] == "-":
+            clauses.append("substr(t.booking_date, 1, 7) = ?")
+            params.append(eff_period)
     if search:
         clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ?)")
         like = f"%{search.lower().strip()}%"
@@ -781,8 +812,11 @@ class DuplicateDeletePayload(BaseModel):
 def export_transactions_csv(
     account_id: int | None = None,
     category_id: int | None = None,
+    category_ids: str | None = None,
     month: str | None = None,
     period: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     search: str | None = None,
     direction: str | None = Query(None, pattern="^(expense|income)$"),
     fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
@@ -796,8 +830,11 @@ def export_transactions_csv(
     data = list_transactions(
         account_id=account_id,
         category_id=category_id,
+        category_ids=category_ids,
         month=month,
         period=period,
+        date_from=date_from,
+        date_to=date_to,
         search=search,
         direction=direction,
         fixed_filter=fixed_filter,
@@ -864,8 +901,11 @@ def export_transactions_csv(
 def export_transactions_anonymized_csv(
     account_id: int | None = None,
     category_id: int | None = None,
+    category_ids: str | None = None,
     month: str | None = None,
     period: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     search: str | None = None,
     direction: str | None = Query(None, pattern="^(expense|income)$"),
     fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
@@ -880,8 +920,11 @@ def export_transactions_anonymized_csv(
     data = list_transactions(
         account_id=account_id,
         category_id=category_id,
+        category_ids=category_ids,
         month=month,
         period=period,
+        date_from=date_from,
+        date_to=date_to,
         search=search,
         direction=direction,
         fixed_filter=fixed_filter,
