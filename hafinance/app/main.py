@@ -23,7 +23,7 @@ from app.importers.csv_importer import parse_bank_csv
 from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
 from app.importers.ing_pdf import parse_ing_pdf_bytes
 from app.importers.sg_cto import parse_sg_cto_csv
-from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
+from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService, amount_bucket, anonymize_text
 from app.services.categorizer import CategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
 from app.services.duplicates import DuplicateService, detect_tx_source
@@ -770,6 +770,86 @@ def export_transactions_csv(
         ])
 
     filename = f"hafinance_transactions_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+    return Response(
+        content=buf.getvalue().encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/transactions/export-anonymized.csv")
+def export_transactions_anonymized_csv(
+    account_id: int | None = None,
+    category_id: int | None = None,
+    month: str | None = None,
+    period: str | None = None,
+    search: str | None = None,
+    direction: str | None = Query(None, pattern="^(expense|income)$"),
+    fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
+    min_amount: float | None = Query(None, ge=0),
+    max_amount: float | None = Query(None, ge=0),
+) -> Response:
+    """Export strictly anonymized CSV (no dates, no exact amounts, no IBAN/refs, no account names) for AI classification."""
+    import csv as _csv
+    import io as _io
+    import json as _json
+
+    data = list_transactions(
+        account_id=account_id,
+        category_id=category_id,
+        month=month,
+        period=period,
+        search=search,
+        direction=direction,
+        fixed_filter=fixed_filter,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        sort="date_desc",
+        limit=100000,
+        offset=0,
+    )
+    items = data["items"]
+
+    with db.session() as conn:
+        raw_map = {
+            r["id"]: r["raw_json"]
+            for r in conn.execute("SELECT id, raw_json FROM transactions WHERE raw_json LIKE '%\"amazon_match\"%'").fetchall()
+        }
+
+    buf = _io.StringIO()
+    buf.write("\ufeff")
+    writer = _csv.writer(buf, delimiter=";")
+    writer.writerow([
+        "id",
+        "sens",
+        "tranche_montant",
+        "tiers_anonyme",
+        "libelle_anonyme",
+        "categorie",
+        "cout_fixe",
+    ])
+    for t in items:
+        amt = float(t["amount"])
+        desc_src = t["description"] or ""
+        raw_j = raw_map.get(t["id"])
+        if raw_j:
+            try:
+                amz_items = (_json.loads(raw_j).get("amazon_match") or {}).get("items") or []
+                if amz_items:
+                    desc_src = "Produits Amazon : " + " ; ".join(str(x) for x in amz_items[:6])
+            except Exception:
+                pass
+        writer.writerow([
+            t["id"],
+            "revenu" if amt >= 0 else "depense",
+            amount_bucket(amt),
+            anonymize_text(t["counterparty"] or ""),
+            anonymize_text(desc_src),
+            t["category_name"],
+            "Oui" if t.get("is_fixed") else "Non",
+        ])
+
+    filename = f"hafinance_anonyme_ia_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
     return Response(
         content=buf.getvalue().encode("utf-8"),
         media_type="text/csv; charset=utf-8",

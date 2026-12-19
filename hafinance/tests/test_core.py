@@ -485,6 +485,15 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         assert reimp["updated"] == 1
         assert reimp["created_categories"] == 1
 
+        # Test anonymized CSV export strips dates and exact amounts while keeping merchant & bucket
+        anon_resp = client.get("/api/transactions/export-anonymized.csv")
+        assert anon_resp.status_code == 200
+        assert "DECATHLON" in anon_resp.text
+        assert "15-50€" in anon_resp.text
+        assert "2026-11-10" not in anon_resp.text
+        assert "24,50" not in anon_resp.text
+        assert "24.50" not in anon_resp.text
+
         prev_all = client.post("/api/ai/categorize/preview?scope=all&offset=0&max_groups=10&period=2026-11").json()
         assert prev_all["total_groups"] == 1
         assert prev_all["has_more"] is False

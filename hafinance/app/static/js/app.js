@@ -579,13 +579,14 @@ async function renderTransactions() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = `
-    <a class="btn btn-secondary btn-sm" id="btn-tx-export-filtered" href="${esc(api.txExportCsvUrl(state.txFilters))}" download>📥 Exporter CSV (filtré)</a>
-    <a class="btn btn-secondary btn-sm" id="btn-tx-export-all" href="${esc(api.txExportCsvUrl({}))}" download>📥 Exporter TOUT (CSV)</a>
+    <a class="btn btn-secondary btn-sm" id="btn-tx-export-anon" href="${esc(api.txExportAnonCsvUrl({}))}" download title="Sans dates, sans montants exacts, sans IBAN ni références">🛡️ Export anonymisé (IA)</a>
+    <a class="btn btn-secondary btn-sm" id="btn-tx-export-all" href="${esc(api.txExportCsvUrl({}))}" download>📥 Export CSV complet</a>
+    <a class="btn btn-ghost btn-sm" id="btn-tx-export-filtered" href="${esc(api.txExportCsvUrl(state.txFilters))}" download>📥 Export filtré</a>
     <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
       📤 Réimporter catégories CSV
       <input type="file" id="input-reimport-cats-csv" accept=".csv" style="display:none;" />
     </label>
-    <button class="btn btn-sm" id="btn-tx-go-ai">🤖 Catégoriser par IA</button>`;
+    <button class="btn btn-sm" id="btn-tx-go-ai">🤖 IA</button>`;
   document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => switchTab("sync"));
   document.getElementById("input-reimport-cats-csv")?.addEventListener("change", async (e) => {
     const file = e.target.files[0];

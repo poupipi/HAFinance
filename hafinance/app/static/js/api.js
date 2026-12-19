@@ -100,6 +100,13 @@ export const api = {
     });
     return apiUrl(`api/transactions/export.csv?${qs.toString()}`);
   },
+  txExportAnonCsvUrl: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (k !== "limit" && k !== "offset" && k !== "sort" && v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    return apiUrl(`api/transactions/export-anonymized.csv?${qs.toString()}`);
+  },
   importCategoriesCsv: (file) => uploadFileChunked(file, "categories_csv"),
   txDuplicates: () => apiRequest("api/transactions/duplicates"),
   txDeleteDuplicates: (deleteIds, preservePairs = []) =>
