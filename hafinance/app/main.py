@@ -2827,6 +2827,7 @@ def get_analytics(
     expenses = build_series("expense")
     expenses_by_category = expenses if mode == "category" else build_series("expense", "category")
     income = build_series("income")
+    income_by_category = income if mode == "category" else build_series("income", "category")
     n_months = max(1, len(selected_months))
     net_savings = round(income["total"] - expenses["total"], 2)
     savings_rate = round((net_savings / income["total"]) * 100.0, 1) if income["total"] > 0 else 0.0
@@ -2841,6 +2842,7 @@ def get_analytics(
         "expenses": expenses,
         "expenses_by_category": expenses_by_category,
         "income": income,
+        "income_by_category": income_by_category,
         "summary": {
             "total_income": income["total"],
             "total_expenses": expenses["total"],

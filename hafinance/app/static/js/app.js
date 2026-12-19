@@ -1835,13 +1835,15 @@ async function renderAnalytics() {
   const f = state.analyticsFilters;
   const s = data.summary;
 
-  const trendSeries = data.expenses_by_category || data.expenses;
-  const trendCats = trendSeries?.categories || [];
-  const validTrendNames = new Set(trendCats.map((c) => c.name));
+  const trendExpSeries = data.expenses_by_category || data.expenses;
+  const trendIncSeries = data.income_by_category || data.income;
+  const trendExpCats = (trendExpSeries?.categories || []).map((c) => ({ ...c, dir: "expense", key: `expense::${c.name}` }));
+  const trendIncCats = (trendIncSeries?.categories || []).map((c) => ({ ...c, dir: "income", key: `income::${c.name}` }));
+  const validTrendKeys = new Set([...trendExpCats, ...trendIncCats].map((c) => c.key));
   if (state.analyticsTrend.selectedCats === null) {
-    state.analyticsTrend.selectedCats = trendCats.slice(0, 5).map((c) => c.name);
+    state.analyticsTrend.selectedCats = trendExpCats.slice(0, 5).map((c) => c.key);
   } else {
-    state.analyticsTrend.selectedCats = state.analyticsTrend.selectedCats.filter((n) => validTrendNames.has(n));
+    state.analyticsTrend.selectedCats = state.analyticsTrend.selectedCats.filter((k) => validTrendKeys.has(k));
   }
 
   let trendMonths = data.months || [];
@@ -1997,17 +1999,18 @@ async function renderAnalytics() {
     <div class="card" style="margin-bottom:20px;">
       <div class="section-header" style="flex-wrap:wrap;gap:10px;">
         <div>
-          <h2>📈 Évolution mensuelle des dépenses par catégorie</h2>
-          <div class="muted" style="font-size:0.8rem;">Suit la plage sélectionnée ci-dessus • Par défaut les 5 catégories les plus coûteuses (clique pour afficher/masquer)</div>
+          <h2>📈 Évolution mensuelle par catégorie (Dépenses & Revenus)</h2>
+          <div class="muted" style="font-size:0.8rem;">Suit la plage sélectionnée ci-dessus • Par défaut les 5 dépenses les plus coûteuses (clique sur une catégorie de dépense ou de revenu pour l'afficher/masquer)</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-top5">Top 5</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-top5">Top 5 dépenses</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-add-inc">+ Revenus</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-all">Toutes</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-trend-none">Aucune</button>
         </div>
       </div>
       <div id="an-trend-chart-wrap"></div>
-      <div id="an-trend-cat-pills" style="display:flex;gap:7px;flex-wrap:wrap;margin-top:12px;"></div>
+      <div id="an-trend-cat-pills" style="display:flex;flex-direction:column;gap:10px;margin-top:12px;"></div>
     </div>
 
     <div class="grid-2">
@@ -2193,7 +2196,7 @@ async function renderAnalytics() {
     loadSegmentPanel(state.analyticsSelectedSeg);
   }
 
-  // Render & bind interactive 1-year category spending trend chart
+  // Render & bind interactive category spending & income trend chart
   const renderTrendWidget = () => {
     const chartBox = document.getElementById("an-trend-chart-wrap");
     const pillsBox = document.getElementById("an-trend-cat-pills");
@@ -2201,7 +2204,7 @@ async function renderAnalytics() {
 
     const sel = state.analyticsTrend.selectedCats || [];
     const selSet = new Set(sel);
-    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendSeries, sel);
+    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendExpSeries, sel, trendIncSeries);
 
     chartBox.querySelectorAll(".an-trend-dot").forEach((dot) => {
       dot.addEventListener("click", () => {
@@ -2213,7 +2216,7 @@ async function renderAnalytics() {
           date_from: "",
           date_to: "",
           search: "",
-          direction: "expense",
+          direction: dot.dataset.dir || "expense",
           fixed_filter: "all",
           min_amount: "",
           max_amount: "",
@@ -2226,27 +2229,48 @@ async function renderAnalytics() {
       });
     });
 
-    pillsBox.innerHTML = trendCats
-      .map((c) => {
-        const active = selSet.has(c.name);
-        const bg = active ? hexToRgba(c.color, 0.2) : "var(--bg)";
-        const border = active ? hexToRgba(c.color, 0.7) : "var(--border)";
-        return `
-          <button type="button" class="btn-trend-toggle" data-cat-name="${esc(c.name)}"
-            style="cursor:pointer;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:${bg};border:1px solid ${border};color:var(--text);font-size:0.78rem;opacity:${active ? "1" : "0.58"};">
-            <span class="dot" style="background:${esc(c.color)}"></span>
-            <strong>${esc(c.name)}</strong>
-            <span class="muted">${fmtEur(c.total)}</span>
-          </button>`;
-      })
-      .join("");
+    const renderPillRow = (list, sign) =>
+      list
+        .map((c) => {
+          const active = selSet.has(c.key);
+          const bg = active ? hexToRgba(c.color, 0.2) : "var(--bg)";
+          const border = active ? hexToRgba(c.color, 0.72) : "var(--border)";
+          const borderStyle = c.dir === "income" ? "dashed" : "solid";
+          return `
+            <button type="button" class="btn-trend-toggle" data-cat-key="${esc(c.key)}"
+              style="cursor:pointer;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:${bg};border:1.5px ${borderStyle} ${border};color:var(--text);font-size:0.78rem;opacity:${active ? "1" : "0.58"};">
+              <span class="dot" style="background:${esc(c.color)}"></span>
+              <strong>${esc(c.name)}</strong>
+              <span class="muted">${sign}${fmtEur(c.total)}</span>
+            </button>`;
+        })
+        .join("");
+
+    pillsBox.innerHTML = `
+      ${
+        trendExpCats.length
+          ? `<div>
+              <div class="muted" style="font-size:0.73rem;font-weight:700;margin-bottom:5px;">DÉPENSES (courbe pleine)</div>
+              <div style="display:flex;gap:7px;flex-wrap:wrap;">${renderPillRow(trendExpCats, "-")}</div>
+            </div>`
+          : ""
+      }
+      ${
+        trendIncCats.length
+          ? `<div>
+              <div class="muted" style="font-size:0.73rem;font-weight:700;margin-bottom:5px;">REVENUS (courbe pointillée)</div>
+              <div style="display:flex;gap:7px;flex-wrap:wrap;">${renderPillRow(trendIncCats, "+")}</div>
+            </div>`
+          : ""
+      }
+    `;
 
     pillsBox.querySelectorAll(".btn-trend-toggle").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const cname = btn.dataset.catName;
+        const ckey = btn.dataset.catKey;
         const cur = new Set(state.analyticsTrend.selectedCats || []);
-        if (cur.has(cname)) cur.delete(cname);
-        else cur.add(cname);
+        if (cur.has(ckey)) cur.delete(ckey);
+        else cur.add(ckey);
         state.analyticsTrend.selectedCats = Array.from(cur);
         renderTrendWidget();
       });
@@ -2255,11 +2279,17 @@ async function renderAnalytics() {
   renderTrendWidget();
 
   document.getElementById("btn-trend-top5")?.addEventListener("click", () => {
-    state.analyticsTrend.selectedCats = trendCats.slice(0, 5).map((c) => c.name);
+    state.analyticsTrend.selectedCats = trendExpCats.slice(0, 5).map((c) => c.key);
+    renderTrendWidget();
+  });
+  document.getElementById("btn-trend-add-inc")?.addEventListener("click", () => {
+    const cur = new Set(state.analyticsTrend.selectedCats || []);
+    trendIncCats.forEach((c) => cur.add(c.key));
+    state.analyticsTrend.selectedCats = Array.from(cur);
     renderTrendWidget();
   });
   document.getElementById("btn-trend-all")?.addEventListener("click", () => {
-    state.analyticsTrend.selectedCats = trendCats.map((c) => c.name);
+    state.analyticsTrend.selectedCats = [...trendExpCats, ...trendIncCats].map((c) => c.key);
     renderTrendWidget();
   });
   document.getElementById("btn-trend-none")?.addEventListener("click", () => {

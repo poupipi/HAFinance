@@ -996,33 +996,39 @@ export function renderMarketRatesChart(ratesData, userLoanRate = null, fixedEndD
   `;
 }
 
-export function renderCategoryTrendLineChart(months, expensesSeries, selectedNames = []) {
+export function renderCategoryTrendLineChart(months, expensesSeries, selectedKeys = [], incomeSeries = null) {
   const allMonths = months || [];
-  const allCats = expensesSeries?.categories || [];
-  const bars = expensesSeries?.bars || [];
-  const selSet = new Set(selectedNames || []);
-  const activeCats = allCats.filter((c) => selSet.has(c.name));
+  const expCats = (expensesSeries?.categories || []).map((c) => ({ ...c, dir: "expense", key: `expense::${c.name}` }));
+  const incCats = (incomeSeries?.categories || []).map((c) => ({ ...c, dir: "income", key: `income::${c.name}` }));
+  const allCats = [...expCats, ...incCats];
+
+  const selSet = new Set(selectedKeys || []);
+  const activeCats = allCats.filter((c) => selSet.has(c.key) || selSet.has(c.name));
 
   if (!allMonths.length || !allCats.length) {
-    return `<div class="muted" style="padding:28px;text-align:center;">Aucune dépense enregistrée sur cette année.</div>`;
+    return `<div class="muted" style="padding:28px;text-align:center;">Aucune donnée enregistrée sur cette période.</div>`;
   }
   if (!activeCats.length) {
-    return `<div class="muted" style="padding:28px;text-align:center;">Sélectionne au moins une catégorie ci-dessous pour afficher son évolution mensuelle.</div>`;
+    return `<div class="muted" style="padding:28px;text-align:center;">Sélectionne au moins une catégorie (dépense ou revenu) ci-dessous pour afficher son évolution mensuelle.</div>`;
   }
 
-  // Sum per (month, categoryName) across fixed + variable segments
+  // Sum per (direction, month, categoryName) across fixed + variable segments
   const amountMap = new Map();
-  for (const bar of bars) {
-    for (const seg of bar.segments || []) {
-      const k = `${bar.month}||${seg.name}`;
-      amountMap.set(k, (amountMap.get(k) || 0) + Number(seg.amount || 0));
+  const ingestBars = (dir, bars) => {
+    for (const bar of bars || []) {
+      for (const seg of bar.segments || []) {
+        const k = `${dir}||${bar.month}||${seg.name}`;
+        amountMap.set(k, (amountMap.get(k) || 0) + Number(seg.amount || 0));
+      }
     }
-  }
+  };
+  ingestBars("expense", expensesSeries?.bars);
+  ingestBars("income", incomeSeries?.bars);
 
   const seriesData = activeCats.map((cat) => {
     const pts = allMonths.map((m) => ({
       month: m,
-      amount: Math.round((amountMap.get(`${m}||${cat.name}`) || 0) * 100) / 100,
+      amount: Math.round((amountMap.get(`${cat.dir}||${m}||${cat.name}`) || 0) * 100) / 100,
     }));
     return { ...cat, pts };
   });
@@ -1055,19 +1061,23 @@ export function renderCategoryTrendLineChart(months, expensesSeries, selectedNam
 
   let paths = "";
   let dots = "";
+  const hasIncomeCurve = seriesData.some((s) => s.dir === "income");
   seriesData.forEach((s) => {
     const col = s.color || "#3b82f6";
+    const isInc = s.dir === "income";
     const dPath = s.pts
       .map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(p.amount).toFixed(1)}`)
       .join(" ");
-    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" />`;
+    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="${isInc ? "2.4" : "2.2"}" ${isInc ? 'stroke-dasharray="7 4"' : ""} stroke-linejoin="round" stroke-linecap="round" />`;
 
     s.pts.forEach((p, i) => {
-      const tip = `${s.name} • ${fmtMonth(p.month)} : ${fmtEur(p.amount)}`;
+      const sign = isInc ? "+" : "-";
+      const dirTxt = isInc ? "Revenu" : "Dépense";
+      const tip = `${s.name} (${dirTxt}) • ${fmtMonth(p.month)} : ${sign}${fmtEur(p.amount)}`;
       dots += `
         <circle class="an-trend-dot" cx="${xOf(i).toFixed(1)}" cy="${yOf(p.amount).toFixed(1)}" r="${p.amount > 0 ? "3.8" : "2.4"}"
           fill="${col}" stroke="var(--card)" stroke-width="1.2" style="cursor:pointer;"
-          data-month="${escSvg(p.month)}" data-cat-id="${s.category_id ?? ""}">
+          data-month="${escSvg(p.month)}" data-cat-id="${s.category_id ?? ""}" data-dir="${s.dir}">
           <title>${escSvg(tip)}</title>
         </circle>`;
     });
@@ -1089,7 +1099,7 @@ export function renderCategoryTrendLineChart(months, expensesSeries, selectedNam
       ${xLabels}
     </svg>
     <div class="muted" style="font-size:0.75rem;text-align:center;margin-top:4px;">
-      💡 Survole un point pour voir le montant exact • Clique sur un point pour ouvrir les transactions de ce mois
+      ${hasIncomeCurve ? "Ligne pleine = Dépenses • Ligne pointillée = Revenus • " : ""}💡 Survole un point pour le montant exact • Clique sur un point pour ouvrir les transactions
     </div>
   `;
 }
