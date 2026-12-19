@@ -45,7 +45,7 @@ class DuplicateService:
     def __init__(self, database: Database | None = None):
         self.db = database or default_db
 
-    def find_duplicates(self) -> dict[str, Any]:
+    def find_duplicates(self, include_same_source: bool = False) -> dict[str, Any]:
         with self.db.session() as conn:
             ignored_keys = {
                 r["group_key"]
@@ -106,6 +106,11 @@ class DuplicateService:
                 for r in rows:
                     r["source"] = detect_tx_source(r)
                     r.pop("raw_json", None)
+
+                distinct_sources = {r["source"] for r in rows}
+                if not include_same_source and len(distinct_sources) < 2:
+                    # Same source (e.g. 2 real purchases from Enable Banking or 2 from Finanzguru) -> not a duplicate!
+                    continue
 
                 eb_rows = [r for r in rows if r["source"] == "enable_banking"]
                 fg_rows = [r for r in rows if r["source"] == "finanzguru"]

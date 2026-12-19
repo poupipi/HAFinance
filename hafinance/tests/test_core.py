@@ -721,8 +721,9 @@ def test_duplicate_detection_prefers_enable_banking_and_preserves_category(
         )
 
     with TestClient(main_mod.app) as client:
+        # By default (cross-source only), same-source EB pair is NOT flagged as duplicate!
         dups = client.get("/api/transactions/duplicates").json()
-        assert dups["summary"]["total_groups"] == 2
+        assert dups["summary"]["total_groups"] == 1
         assert dups["summary"]["eb_vs_fg_groups"] == 1
         assert dups["summary"]["suggested_deletions"] == 1
 
@@ -743,12 +744,13 @@ def test_duplicate_detection_prefers_enable_banking_and_preserves_category(
         kept = next(t for t in txs if t["id"] == eb_id)
         assert kept["category_name"] == "Courses & Alimentation"
 
-        # Dismiss the remaining non-duplicate pair (same amount, different merchants)
-        dups_after = client.get("/api/transactions/duplicates").json()
+        # Default cross-source view is now 0 duplicates; include_same_source=true shows the same-source pair for optional dismiss
+        assert client.get("/api/transactions/duplicates").json()["summary"]["total_groups"] == 0
+        dups_after = client.get("/api/transactions/duplicates?include_same_source=true").json()
         assert dups_after["summary"]["total_groups"] == 1
         assert dups_after["groups"][0]["kind"] == "same_amount_review"
         client.post("/api/transactions/duplicates/dismiss", json={"group_keys": [dups_after["groups"][0]["group_key"]]})
-        dups_clean = client.get("/api/transactions/duplicates").json()
+        dups_clean = client.get("/api/transactions/duplicates?include_same_source=true").json()
         assert dups_clean["summary"]["total_groups"] == 0
         assert dups_clean["summary"]["ignored_groups"] == 1
 

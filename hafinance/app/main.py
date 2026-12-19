@@ -691,8 +691,8 @@ class DuplicateDeletePayload(BaseModel):
 
 
 @app.get("/api/transactions/duplicates")
-def list_duplicate_transactions() -> dict[str, Any]:
-    return DuplicateService(db).find_duplicates()
+def list_duplicate_transactions(include_same_source: bool = Query(False)) -> dict[str, Any]:
+    return DuplicateService(db).find_duplicates(include_same_source=include_same_source)
 
 
 class DuplicateDismissPayload(BaseModel):
