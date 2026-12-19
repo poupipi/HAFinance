@@ -18,6 +18,7 @@ const state = {
     account_id: "",
     security_id: "",
     period: "1y",
+    chart_mode: "weighted", // "weighted" | "compare" | "unit"
   },
   txViewMode: "list", // "list" | "categories" | "duplicates"
   txFilters: {
@@ -1765,6 +1766,25 @@ async function renderInvestments() {
     )
     .join("");
 
+  const modeBtns = [
+    ["weighted", "💼 Valeur pondérée (€)"],
+    ["compare", "📊 Comparaison (%)"],
+    ["unit", "💶 Cours unitaire (€)"],
+  ]
+    .map(
+      ([val, lbl]) =>
+        `<button class="btn btn-sm ${invF.chart_mode === val ? "" : "btn-secondary"} btn-inv-mode" data-mode="${val}" style="padding:4px 10px;">${lbl}</button>`
+    )
+    .join("");
+  const chartTitle =
+    invF.chart_mode === "weighted"
+      ? invF.security_id
+        ? "💼 Valeur pondérée de la position (€ + investi)"
+        : "💼 Valeur pondérée du portefeuille (€ empilé par titre)"
+      : invF.chart_mode === "unit"
+      ? "💶 Cours unitaire des titres (€)"
+      : "📊 Comparaison de performance (%)";
+
   root.innerHTML = `
     <div class="card" style="margin-bottom:18px;">
       <div class="filters-bar" style="margin-bottom:0;align-items:center;">
@@ -1773,7 +1793,7 @@ async function renderInvestments() {
           ${invFilterAccOpts}
         </select>
         <select id="inv-sec-filter">
-          <option value="">📊 Tous les titres (comparaison %)</option>
+          <option value="">📊 Tous les titres (portefeuille complet)</option>
           ${secFilterOpts}
         </select>
         <div style="display:flex;gap:5px;flex-wrap:wrap;flex:0 0 auto;">
@@ -1809,10 +1829,13 @@ async function renderInvestments() {
 
     <div class="card" style="margin-bottom:18px;">
       <div class="section-header" style="flex-wrap:wrap;gap:8px;">
-        <h2>📈 Évolution des cours ${invF.security_id ? "(€ + ligne PRU)" : "(comparaison % sur la période)"}</h2>
-        ${invF.security_id ? `<button class="btn btn-ghost btn-sm" id="btn-inv-show-all">← Comparer tous les titres</button>` : `<span class="muted" style="font-size:0.8rem;">Clique sur un titre pour voir sa courbe en € + PRU</span>`}
+        <h2>${chartTitle}</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          ${modeBtns}
+          ${invF.security_id ? `<button class="btn btn-ghost btn-sm" id="btn-inv-show-all">← Tous les titres</button>` : ""}
+        </div>
       </div>
-      ${renderSecurityPriceChart(histResp.series, { mode: invF.security_id ? "single" : "auto" })}
+      ${renderSecurityPriceChart(histResp, { mode: invF.chart_mode })}
     </div>
 
     <div class="grid-2">
@@ -1919,6 +1942,12 @@ async function renderInvestments() {
   document.querySelectorAll(".btn-inv-period").forEach((b) =>
     b.addEventListener("click", () => {
       state.invFilters.period = b.dataset.period;
+      renderInvestments();
+    })
+  );
+  document.querySelectorAll(".btn-inv-mode").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.invFilters.chart_mode = b.dataset.mode;
       renderInvestments();
     })
   );

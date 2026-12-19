@@ -285,11 +285,23 @@ class MarketPriceService:
             sec_meta[sid]["quantity"] += float(h["quantity"])
             sec_meta[sid]["cost_basis"] += float(h["cost_basis"])
 
+        # Sort securities by descending current market value so the largest holding sits at the bottom of stacked charts
+        sorted_meta = sorted(
+            sec_meta.values(),
+            key=lambda m: float(m["quantity"]) * float(m["current_price"] or 0.0),
+            reverse=True,
+        )
+
         palette = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#ef4444", "#84cc16"]
         series_list: list[dict[str, Any]] = []
+        raw_prices_by_sid: dict[int, dict[str, float]] = {}
+        first_price_by_sid: dict[int, float] = {}
+        qty_by_sid: dict[int, float] = {}
+        all_dates_set: set[str] = set()
 
         with self.db.session() as conn:
-            for idx, (sid, meta) in enumerate(sec_meta.items()):
+            for idx, meta in enumerate(sorted_meta):
+                sid = meta["security_id"]
                 if cutoff:
                     rows = conn.execute(
                         "SELECT price_date, close_price FROM price_history WHERE security_id = ? AND price_date >= ? ORDER BY price_date ASC",
@@ -301,7 +313,23 @@ class MarketPriceService:
                         (sid,),
                     ).fetchall()
 
-                pts = [{"date": r["price_date"], "price": round(float(r["close_price"]), 4)} for r in rows]
+                qty = float(meta["quantity"])
+                qty_by_sid[sid] = qty
+                raw_pts = [
+                    {
+                        "date": r["price_date"],
+                        "price": round(float(r["close_price"]), 4),
+                        "value": round(float(r["close_price"]) * qty, 2),
+                    }
+                    for r in rows
+                ]
+                if raw_pts:
+                    raw_prices_by_sid[sid] = {p["date"]: p["price"] for p in raw_pts}
+                    first_price_by_sid[sid] = raw_pts[0]["price"]
+                    for p in raw_pts:
+                        all_dates_set.add(p["date"])
+
+                pts = raw_pts
                 # Downsample gently to <= 180 points while preserving first & last exact points
                 if len(pts) > 180:
                     step = (len(pts) - 1) / 179.0
@@ -312,8 +340,8 @@ class MarketPriceService:
                 start_p = pts[0]["price"] if pts else 0.0
                 end_p = pts[-1]["price"] if pts else meta["current_price"]
                 ret_pct = round(((end_p - start_p) / start_p) * 100.0, 2) if start_p > 0 else 0.0
-                qty = meta["quantity"]
                 avg_cost = round(meta["cost_basis"] / qty, 4) if qty > 0 else 0.0
+                cost_basis = round(meta["cost_basis"], 2)
 
                 series_list.append(
                     {
@@ -323,19 +351,72 @@ class MarketPriceService:
                         "name": meta["name"],
                         "currency": meta["currency"],
                         "avg_cost": avg_cost,
+                        "cost_basis": cost_basis,
                         "quantity": round(qty, 6),
                         "color": palette[idx % len(palette)],
                         "start_price": start_p,
                         "end_price": end_p,
+                        "start_value": round(start_p * qty, 2),
+                        "end_value": round(end_p * qty, 2),
                         "period_return_pct": ret_pct,
                         "points_count": len(pts),
                         "points": pts,
                     }
                 )
 
+        # Build unified quantity-weighted portfolio timeline with forward/initial-fill to avoid exchange-holiday dips
+        all_dates = sorted(all_dates_set)
+        included_series = [s for s in series_list if s["security_id"] in raw_prices_by_sid]
+        weighted_points: list[dict[str, Any]] = []
+
+        if all_dates and included_series:
+            last_known = {s["security_id"]: first_price_by_sid[s["security_id"]] for s in included_series}
+            full_weighted: list[dict[str, Any]] = []
+            for dt in all_dates:
+                vals: dict[str, float] = {}
+                total_val = 0.0
+                for s in included_series:
+                    sid = s["security_id"]
+                    p = raw_prices_by_sid[sid].get(dt)
+                    if p is not None:
+                        last_known[sid] = p
+                    val = round(last_known[sid] * qty_by_sid[sid], 2)
+                    vals[str(sid)] = val
+                    total_val += val
+                full_weighted.append(
+                    {
+                        "date": dt,
+                        "total_value": round(total_val, 2),
+                        "values": vals,
+                    }
+                )
+
+            if len(full_weighted) > 180:
+                step = (len(full_weighted) - 1) / 179.0
+                sampled_w = [full_weighted[int(round(i * step))] for i in range(180)]
+                sampled_w[-1] = full_weighted[-1]
+                weighted_points = sampled_w
+            else:
+                weighted_points = full_weighted
+
+        w_start = weighted_points[0]["total_value"] if weighted_points else 0.0
+        w_end = weighted_points[-1]["total_value"] if weighted_points else 0.0
+        w_diff = round(w_end - w_start, 2)
+        w_ret_pct = round((w_diff / w_start) * 100.0, 2) if w_start > 0 else 0.0
+        total_cost_basis = round(sum(s["cost_basis"] for s in included_series), 2)
+
         return {
             "period": period,
             "series": series_list,
+            "portfolio_weighted": {
+                "total_cost_basis": total_cost_basis,
+                "start_value": w_start,
+                "end_value": w_end,
+                "period_diff_eur": w_diff,
+                "period_return_pct": w_ret_pct,
+                "points_count": len(weighted_points),
+                "points": weighted_points,
+            },
         }
 
     def get_portfolio_holdings(self, account_id: int | None = None) -> list[dict[str, Any]]:

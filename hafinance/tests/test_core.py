@@ -1147,8 +1147,27 @@ def test_ing_depot_csv_importer_and_reimport(tmp_path: Path, monkeypatch: pytest
         s0 = hist_child["series"][0]
         assert s0["isin"] == "IE00BK5BQT80"
         assert s0["avg_cost"] == 100.0
+        assert s0["cost_basis"] == 1500.0
+        assert s0["start_value"] == 1350.0
+        assert s0["end_value"] == 1800.0
         assert len(s0["points"]) >= 3
         assert s0["period_return_pct"] == 33.33
+        pw_child = hist_child["portfolio_weighted"]
+        assert pw_child["total_cost_basis"] == 1500.0
+        assert pw_child["start_value"] == 1350.0
+        assert pw_child["end_value"] == 1800.0
+        assert pw_child["period_diff_eur"] == 450.0
+        assert pw_child["period_return_pct"] == 33.33
+
+        # Full portfolio across all 3 holdings: verify weighted sum equals sum(qty * price)
+        hist_all = client.get("/api/investments/history?period=1y").json()
+        assert len(hist_all["series"]) == 3
+        pw_all = hist_all["portfolio_weighted"]
+        # 110.5 + 20.25 + 15 = 145.75 total shares, all at 120€ on last day -> 17490.0€
+        assert pw_all["end_value"] == pytest.approx(145.75 * 120.0, rel=1e-4)
+        assert pw_all["total_cost_basis"] == pytest.approx(9061.0 + 1012.5 + 1500.0, rel=1e-4)
+        last_pt = pw_all["points"][-1]
+        assert sum(last_pt["values"].values()) == pytest.approx(last_pt["total_value"], rel=1e-4)
 
 
 def test_enable_banking_incremental_sync_and_rate_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
