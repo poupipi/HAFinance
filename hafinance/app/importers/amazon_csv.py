@@ -27,48 +27,92 @@ from app.services.categorizer import CategorizerService
 
 AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
 
-# Product keyword heuristics (DE / FR / EN) -> HAFinance category name
-AMAZON_PRODUCT_CATEGORY_HINTS: list[tuple[tuple[str, ...], str]] = [
+# Product keyword heuristics (DE / FR / EN) -> prioritized candidate HAFinance category names
+AMAZON_PRODUCT_CATEGORY_HINTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (
         (
-            "kaffee", "coffee", "cafe", "tee", "tea", "schokolade", "snack", "bio ", "müsli", "protein",
-            "pampers", "windel", "couche", "shampoo", "duschgel", "zahnbürste", "zahnpasta", "seife",
-            "waschmittel", "spülmaschinen", "toilettenpapier", "küchenrolle", "creme", "deo", "rasier",
-            "katzenfutter", "hundefutter", "tierfutter", "nahrung", "lebensmittel",
+            "kaffee", "coffee", "cafe", "tee", "tea", "schokolade", "snack", "müsli", "protein",
+            "katzenfutter", "hundefutter", "tierfutter", "nahrung", "lebensmittel", "gewürz",
         ),
-        "Courses & Alimentation",
+        ("Courses & Alimentation",),
     ),
     (
         (
-            "buch", "book", "livre", "roman", "kindle", "lego", "playmobil", "spiel", "puzzle", "brettspiel",
-            "fahrrad", "camping", "zelt", "wandern", "fitness", "hantel", "yoga", "schwimm", "koffer",
-            "reisetasche", "kamera", "gitarre", "playstation", "nintendo", "xbox", "kopfhörer",
+            "shampoo", "duschgel", "duschbalsam", "zahnbürste", "zahnpasta", "seife", "mascara",
+            "creme", "crememaske", "deo", "rasier", "parfum", "kosmetik", "pflege", "sonnencreme",
+            "pampers", "windel", "couche", "waschmittel", "spülmaschinen", "toilettenpapier", "küchenrolle",
         ),
-        "Loisirs & Voyages",
+        ("Drogerie & Hygiène", "Courses & Alimentation"),
     ),
     (
         (
             "vitamin", "magnesium", "pflaster", "verband", "fieberthermometer", "apotheke", "medizin",
             "maske", "blutdruck", "nasenspray", "desinfekt", "salbe", "omega", "nahrungsergänzung",
         ),
-        "Assurances & Santé",
+        ("Santé & Pharmacie", "Assurances & Santé"),
     ),
     (
         (
-            "auto", "scheibenwischer", "motoröl", "reifendruck", "kfz", "kindersitz", "fahrradhelm",
-            "fahrradschloss", "e-bike", "ladegerät auto", "dashcam",
+            "playmobil", "lego", "kindergeburtstag", "kinderspielzeug", "lernspielzeug", "bastelset",
+            "hot wheels", "toniebox", "tonie", "kinderbuch", "vorschul", "schreiblernheft", "brotdose",
+            "lunchbox", "trinkflasche kinder", "kinderkamera", "tretroller", "amazon kids",
+            "einladungskarten", "tortenaufleger", "kinderzimmer", "schienbeinschützer", "spielset",
         ),
-        "Transports & Mobilité",
+        ("Enfants & Scolarité", "Sport & Loisirs", "Loisirs & Voyages"),
     ),
     (
         (
-            "usb", "kabel", "cable", "adapter", "ssd", "festplatte", "ram", "raspberry", "monitor",
-            "tastatur", "maus", "drucker", "tinte", "toner", "akku", "batterie", "lampe", "led",
-            "werkzeug", "bohrer", "schrauben", "pfanne", "topf", "messer", "kissen", "bettwäsche",
-            "handtuch", "kleidung", "t-shirt", "hose", "schuhe", "jacke", "socken", "regal", "möbel",
-            "staubsauger", "filter", "thermostat", "smart home", "zigbee", "steckdose",
+            "raspberry", "shelly", "zigbee", "hutschiene", "din-rail", "router", "microsd", "micro sd",
+            "sd card", "ssd", "festplatte", "usb c", "usb-c", "charging cable", "ladekabel", "adapter",
+            "netzteil", "kopfhörer", "headset", "smartphone", "xiaomi", "iphone", "pixel", "handyhülle",
+            "screen protector", "sat receiver", "fernbedienung", "monitor", "tastatur", "maus", "smart home",
+            "rollotron", "gurtwickler", "drucker", "tinte", "toner", "powerbank",
         ),
-        "Shopping & Maison",
+        ("Tech, Télécom & Logiciels", "Abonnements & Logiciels", "Shopping & Divers", "Shopping & Maison"),
+    ),
+    (
+        (
+            "motoröl", "ölwanne", "wagenheber", "scissor jack", "torque wrench", "drehmomentschlüssel",
+            "scheibenwischer", "reifendruck", "kfz", "kindersitz", "dashcam", "key fob", "key shell",
+            "ford fiesta", "ford focus", "auto ",
+        ),
+        ("Auto & Transports", "Carburant & Véhicule", "Transports & Mobilité"),
+    ),
+    (
+        (
+            "umzugskarton", "moving box", "luftpolsterfolie",
+        ),
+        ("Logement & Crédit", "Bricolage, Jardin & Maison"),
+    ),
+    (
+        (
+            "hausschuhe", "pantoffel", "sandalen", "turnschuhe", "sneaker", "kinderschuhe", "unterwäsche",
+            "unterhosen", "boxershorts", "pullover", "leggings", "t-shirt", "hose", "jacke", "kleid",
+            "socken", "schuheinlagen", "einlegesohle", "vest ", "schuh",
+        ),
+        ("Vêtements & Mode", "Shopping & Divers", "Shopping & Maison"),
+    ),
+    (
+        (
+            "rasen", "hochbeet", "kompost", "garten", "rain barrel", "rain collector", "lawnmower",
+            "farbroller", "malervlies", "painter", "buntlack", "varnish", "sander", "bohrer", "schrauben",
+            "werkzeug", "wago", "teflon tape", "laser rangefinder", "rauchmelder", "smoke detector",
+            "ceiling light", "lampe", "leuchte", "pfanne", "topf", "messer", "springform", "brotkasten",
+            "weingläser", "müslischale", "bettwäsche", "handtuch", "kissen", "teppich", "tv cabinet",
+            "lowboard", "bean bag", "bilderrahmen", "aufbewahrungsbox", "laundry basket", "rubbish bin",
+            "staubsauger", "bügeleisen", "ventilator", "grill", "reinigungsmittel", "soap dispenser",
+            "aquaclean", "filter", "regal", "möbel",
+        ),
+        ("Bricolage, Jardin & Maison", "Bricolage & Jardin", "Shopping & Maison", "Shopping & Divers"),
+    ),
+    (
+        (
+            "climbing", "kletter", "tennisschläger", "bicycle", "fahrrad", "bike", "metronome", "piano",
+            "klavier", "gitarre", "garmin", "buch", "book", "livre", "roman", "kindle", "puzzle",
+            "brettspiel", "acrylfarben", "camping", "zelt", "wandern", "fitness", "hantel", "yoga",
+            "schwimm", "playstation", "nintendo", "xbox", "kixi", "[omu]", "[dt./ov]",
+        ),
+        ("Sport & Loisirs", "Loisirs & Voyages"),
     ),
 ]
 
@@ -171,11 +215,19 @@ def parse_amazon_csv(raw_bytes: bytes) -> list[dict[str, Any]]:
     return items
 
 
-def suggest_amazon_category(product_names: list[str]) -> str | None:
+def suggest_amazon_category(
+    product_names: list[str],
+    available_categories: dict[str, int] | None = None,
+) -> str | None:
     haystack = " ".join(product_names).lower()
-    for keywords, category_name in AMAZON_PRODUCT_CATEGORY_HINTS:
+    for keywords, candidate_names in AMAZON_PRODUCT_CATEGORY_HINTS:
         if any(kw in haystack for kw in keywords):
-            return category_name
+            if available_categories is not None:
+                for cname in candidate_names:
+                    if cname in available_categories:
+                        return cname
+            else:
+                return candidate_names[0]
     return None
 
 
@@ -256,7 +308,7 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
             for r in conn.execute("SELECT id, name FROM categories").fetchall()
         }
         uncat_id = cat_name_to_id.get("Non catégorisé")
-        shopping_id = cat_name_to_id.get("Shopping & Maison")
+        shopping_id = cat_name_to_id.get("Shopping & Divers") or cat_name_to_id.get("Shopping & Maison")
 
         # Load unmatched Amazon order rows
         order_rows = [
@@ -334,8 +386,8 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                 if rule_cat and rule_cat != uncat_id:
                     new_cat_id = rule_cat
                 else:
-                    # 2. Built-in FR/DE/EN Amazon product hints
-                    hint_name = suggest_amazon_category(names)
+                    # 2. Built-in FR/DE/EN Amazon product hints (resolved dynamically to user's taxonomy)
+                    hint_name = suggest_amazon_category(names, available_categories=cat_name_to_id)
                     if hint_name and hint_name in cat_name_to_id:
                         new_cat_id = cat_name_to_id[hint_name]
                     elif shopping_id:

@@ -956,6 +956,89 @@ def test_recurring_mortgage_cross_source_and_fixed_filter(tmp_path: Path, monkey
         assert last_inc_bar["segments"][0]["is_fixed"] is True
 
 
+def test_smart_future_categorization_sign_history_and_amazon(tmp_path: Path):
+    from app.importers.amazon_csv import suggest_amazon_category
+    from app.services.categorizer import CategorizerService
+
+    test_db = Database(tmp_path / "smart_cat.db")
+    test_db.init_db()
+
+    with test_db.session() as conn:
+        # Add clean custom taxonomy categories
+        extra_cats = [
+            ("Drogerie & Hygiène", "expense", "#ec4899"),
+            ("Enfants & Scolarité", "expense", "#0ea5e9"),
+            ("Tech, Télécom & Logiciels", "expense", "#3b82f6"),
+            ("Bricolage, Jardin & Maison", "expense", "#a855f7"),
+            ("Auto & Transports", "expense", "#eab308"),
+            ("Vêtements & Mode", "expense", "#d946ef"),
+            ("Restaurants & Sorties", "expense", "#fb7185"),
+            ("Shopping & Divers", "expense", "#fb923c"),
+            ("Salaire", "income", "#10b981"),
+            ("Allocations & Famille", "income", "#34d399"),
+            ("Dividendes & Intérêts", "income", "#84cc16"),
+            ("Remboursements & Retours", "income", "#38bdf8"),
+        ]
+        for name, kind, color in extra_cats:
+            conn.execute(
+                "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, 'tag')",
+                (name, kind, color),
+            )
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 1000, '2026-01-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+
+        # Seed categorized history: 1 manual restaurant, 2 DM drogerie, 2 Zalando expenses
+        seed_txs = [
+            ("h1", -28.0, "Bistro Soleil", "VISA Debit", cats["Restaurants & Sorties"]),
+            ("h2", -19.5, "DM.DROGERIE.SAGT.DANKE/Augsburg", "VISA Debit", cats["Drogerie & Hygiène"]),
+            ("h3", -24.0, "DM.DROGERIE.SAGT.DANKE/Augsburg", "VISA Debit", cats["Drogerie & Hygiène"]),
+            ("h4", -75.0, "Zalando", "VISA Debit", cats["Vêtements & Mode"]),
+            ("h5", -42.0, "Amazon", "ORDER", cats["Enfants & Scolarité"]),
+        ]
+        for dh, amt, cp, desc, cid in seed_txs:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, '2026-11-01', ?, 'EUR', ?, ?, ?, 'BOOK', '2026-11-01T00:00:00Z')",
+                (acc_id, dh, amt, cp, desc, cid),
+            )
+        # Add an explicit expense rule for Zalando
+        conn.execute(
+            "INSERT INTO categorization_rules (name, pattern, match_field, category_id, priority, is_regex, enabled) "
+            "VALUES ('Mode Zalando', 'Zalando', 'counterparty', ?, 5, 0, 1)",
+            (cats["Vêtements & Mode"],),
+        )
+
+    cat_svc = CategorizerService(test_db)
+
+    # 1. Sign-aware structural signatures
+    assert cat_svc.match_category_id("Max Mustermann", "ING-DIBA AG 999 ZINSEN 1200 TILGUNG 1300", -2500.0) == cats["Logement & Crédit"]
+    assert cat_svc.match_category_id("ING", "Sparplan ISIN IE00BM67HT60", -300.0) == cats["Épargne & Investissement"]
+    assert cat_svc.match_category_id("Employer", "Lohn/Gehalt 12/2026", 4200.0) == cats["Salaire"]
+    assert cat_svc.match_category_id("Bundesagentur fuer Arbeit", "Kindergeld", 500.0) == cats["Allocations & Famille"]
+    assert cat_svc.match_category_id("Societe Generale", "Paiement de dividende", 320.0) == cats["Dividendes & Intérêts"]
+
+    # 2. Sign-aware refund safeguard: positive Zalando credit -> Remboursements & Retours (NOT Vêtements & Mode!)
+    assert cat_svc.match_category_id("Zalando", "Zalando Payments DE", -60.0) == cats["Vêtements & Mode"]
+    assert cat_svc.match_category_id("Zalando", "Zalando Payments DE", +60.0) == cats["Remboursements & Retours"]
+
+    # 3. Continuous 1-shot manual learning & cross-city brand normalization
+    assert cat_svc.match_category_id("Bistro Soleil", "VISA Debit", -34.0) == cats["Restaurants & Sorties"]
+    assert cat_svc.match_category_id("DM.DROGERIE.SAGT.DANKE/Muenchen", "VISA Debit", -16.0) == cats["Drogerie & Hygiène"]
+    # Generic aggregator Amazon must NOT auto-learn Enfants from 1 past order
+    assert cat_svc.match_category_id("Amazon", "AMZN Mktp DE", -20.0) == cats["Non catégorisé"]
+
+    # 4. Dynamic Amazon product hints resolve to new taxonomy
+    assert suggest_amazon_category(["RasTech Raspberry Pi 5 Starter Kit"], cats) == "Tech, Télécom & Logiciels"
+    assert suggest_amazon_category(["PLAYMOBIL My Life Fussball"], cats) == "Enfants & Scolarité"
+    assert suggest_amazon_category(["Castrol MAGNATEC 0W-30 Motoröl"], cats) == "Auto & Transports"
+    assert suggest_amazon_category(["COMPO Rasendünger 12 kg"], cats) == "Bricolage, Jardin & Maison"
+    assert suggest_amazon_category(["Clinique High Impact Mascara"], cats) == "Drogerie & Hygiène"
+
+
 
 
 
