@@ -6,7 +6,19 @@ const state = {
   categories: [],
   accounts: [],
   recurringMonths: 12,
-  txFilters: { account_id: "", category_id: "", period: "", search: "", limit: 100, offset: 0 },
+  txViewMode: "list", // "list" | "categories"
+  txFilters: {
+    account_id: "",
+    category_id: "",
+    period: "",
+    search: "",
+    direction: "",
+    min_amount: "",
+    max_amount: "",
+    sort: "date_desc",
+    limit: 100,
+    offset: 0,
+  },
 };
 
 const TAB_META = {
@@ -591,6 +603,8 @@ async function renderTransactions() {
   const endIdx = Math.min(txResp.total, txResp.offset + txResp.items.length);
   const hasPrev = txResp.offset > 0;
   const hasNext = txResp.offset + txResp.items.length < txResp.total;
+  const txSum = txResp.summary || { total_income: 0, total_expenses: 0, net_total: 0 };
+  const byCat = txResp.by_category || [];
 
   const rowsHtml = txResp.items.length
     ? txResp.items
@@ -619,7 +633,89 @@ async function renderTransactions() {
         .join("")
     : `<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">Aucune transaction trouvée.</td></tr>`;
 
+  const donutData = byCat.map((c) => ({ name: c.name, total: c.total_abs, color: c.color }));
+  const catViewHtml = byCat.length
+    ? `
+      <div class="grid-2" style="margin-bottom:16px;">
+        <div class="step-box" style="margin-bottom:0;">
+          <div class="step-title">Répartition par catégorie (sur les ${txResp.total} opérations filtrées)</div>
+          ${renderDonutChart(donutData, state.txFilters.direction === "income" ? "Revenus" : "Total")}
+        </div>
+        <div class="step-box" style="margin-bottom:0;max-height:360px;overflow-y:auto;">
+          <div class="step-title">Détail par catégorie — clique pour filtrer</div>
+          ${byCat
+            .map(
+              (c) => `
+            <div class="account-row" style="padding:8px 0;">
+              <div style="flex:1;min-width:0;">
+                <div style="display:flex;align-items:center;gap:7px;">
+                  <span class="dot" style="background:${esc(c.color)}"></span>
+                  <strong>${esc(c.name)}</strong>
+                  <span class="badge">${c.count} op.</span>
+                </div>
+                <div class="progress-track" style="height:6px;margin:6px 0 2px;">
+                  <div class="progress-fill" style="width:${Math.min(100, c.pct)}%;background:${esc(c.color)};"></div>
+                </div>
+              </div>
+              <div style="text-align:right;margin-left:12px;">
+                <div class="num ${c.total_amount >= 0 ? "positive" : "negative"}" style="font-weight:700;">
+                  ${c.total_amount >= 0 ? "+" : ""}${fmtEur(c.total_amount)}
+                </div>
+                <button class="btn btn-ghost btn-sm btn-drill-cat" data-cat-id="${c.category_id ?? ""}" style="padding:2px 7px;font-size:0.73rem;margin-top:2px;">
+                  ${c.pct}% • Voir →
+                </button>
+              </div>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </div>`
+    : `<div class="muted" style="text-align:center;padding:28px;">Aucune opération à regrouper pour ces filtres.</div>`;
+
+  const listViewHtml = `
+    <div class="section-header" style="margin-bottom:10px;">
+      <div class="muted" style="font-size:0.82rem;">
+        Affichage <strong>${startIdx}–${endIdx}</strong> sur <strong>${txResp.total}</strong> opération(s)
+        ${txResp.min_date && txResp.max_date ? ` (${esc(txResp.min_date)} → ${esc(txResp.max_date)})` : ""}
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-secondary btn-sm" id="btn-tx-prev" ${hasPrev ? "" : "disabled"}>← Précédent</button>
+        <button class="btn btn-secondary btn-sm" id="btn-tx-next" ${hasNext ? "" : "disabled"}>Suivant →</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th></tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>`;
+
   root.innerHTML = `
+    <div class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">Opérations filtrées</div>
+        <div class="kpi-value">${txResp.total}</div>
+        <div class="kpi-sub">${txResp.min_date && txResp.max_date ? `${esc(txResp.min_date)} → ${esc(txResp.max_date)}` : "—"}</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Revenus (sélection)</div>
+        <div class="kpi-value positive">+${fmtEur(txSum.total_income)}</div>
+        <div class="kpi-sub">Total crédits</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Dépenses (sélection)</div>
+        <div class="kpi-value negative">-${fmtEur(txSum.total_expenses)}</div>
+        <div class="kpi-sub">Total débits</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Solde net (sélection)</div>
+        <div class="kpi-value ${txSum.net_total >= 0 ? "positive" : "negative"}">${txSum.net_total >= 0 ? "+" : ""}${fmtEur(txSum.net_total)}</div>
+        <div class="kpi-sub">${byCat.length} catégorie(s)</div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="filters-bar">
         <input type="text" id="tx-search" placeholder="Rechercher un tiers ou un libellé..." value="${esc(state.txFilters.search)}" />
@@ -630,26 +726,33 @@ async function renderTransactions() {
         </select>
         <select id="tx-acc-filter"><option value="">Tous les comptes</option>${accOpts}</select>
         <select id="tx-cat-filter"><option value="">Toutes les catégories</option>${catOpts}</select>
-        <button class="btn btn-sm" id="btn-tx-filter">Filtrer</button>
       </div>
-      <div class="section-header" style="margin-bottom:10px;">
-        <div class="muted" style="font-size:0.82rem;">
-          Affichage <strong>${startIdx}–${endIdx}</strong> sur <strong>${txResp.total}</strong> opération(s)
-          ${txResp.min_date && txResp.max_date ? ` (${esc(txResp.min_date)} → ${esc(txResp.max_date)})` : ""}
+      <div class="filters-bar" style="margin-bottom:14px;">
+        <select id="tx-dir-filter">
+          <option value="" ${state.txFilters.direction === "" ? "selected" : ""}>Revenus & Dépenses</option>
+          <option value="expense" ${state.txFilters.direction === "expense" ? "selected" : ""}>Dépenses uniquement (−)</option>
+          <option value="income" ${state.txFilters.direction === "income" ? "selected" : ""}>Revenus uniquement (+)</option>
+        </select>
+        <input type="number" step="0.01" min="0" id="tx-min-amt" placeholder="Montant min (€)" value="${esc(state.txFilters.min_amount)}" />
+        <input type="number" step="0.01" min="0" id="tx-max-amt" placeholder="Montant max (€)" value="${esc(state.txFilters.max_amount)}" />
+        <select id="tx-sort-filter">
+          <option value="date_desc" ${state.txFilters.sort === "date_desc" ? "selected" : ""}>Tri : Plus récentes</option>
+          <option value="date_asc" ${state.txFilters.sort === "date_asc" ? "selected" : ""}>Tri : Plus anciennes</option>
+          <option value="amount_desc" ${state.txFilters.sort === "amount_desc" ? "selected" : ""}>Tri : Plus gros montants</option>
+          <option value="amount_asc" ${state.txFilters.sort === "amount_asc" ? "selected" : ""}>Tri : Plus petits montants</option>
+        </select>
+        <div style="display:flex;gap:6px;flex:0 0 auto;">
+          <button class="btn btn-sm" id="btn-tx-filter">Filtrer</button>
+          <button class="btn btn-ghost btn-sm" id="btn-tx-reset" title="Réinitialiser tous les filtres">↺</button>
         </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn btn-secondary btn-sm" id="btn-tx-prev" ${hasPrev ? "" : "disabled"}>← Précédent</button>
-          <button class="btn btn-secondary btn-sm" id="btn-tx-next" ${hasNext ? "" : "disabled"}>Suivant →</button>
-        </div>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th></tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
+
+      <div style="display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
+        <button class="btn btn-sm ${state.txViewMode === "list" ? "" : "btn-secondary"}" id="btn-view-list">📋 Liste (${txResp.total})</button>
+        <button class="btn btn-sm ${state.txViewMode === "categories" ? "" : "btn-secondary"}" id="btn-view-cats">📊 Vue par catégorie (${byCat.length})</button>
       </div>
+
+      ${state.txViewMode === "categories" ? catViewHtml : listViewHtml}
     </div>
   `;
 
@@ -658,13 +761,48 @@ async function renderTransactions() {
     state.txFilters.period = document.getElementById("tx-period-filter").value;
     state.txFilters.account_id = document.getElementById("tx-acc-filter").value;
     state.txFilters.category_id = document.getElementById("tx-cat-filter").value;
+    state.txFilters.direction = document.getElementById("tx-dir-filter").value;
+    state.txFilters.min_amount = document.getElementById("tx-min-amt").value;
+    state.txFilters.max_amount = document.getElementById("tx-max-amt").value;
+    state.txFilters.sort = document.getElementById("tx-sort-filter").value;
     state.txFilters.offset = 0;
     renderTransactions();
   };
   document.getElementById("btn-tx-filter")?.addEventListener("click", applyFilter);
-  document.getElementById("tx-period-filter")?.addEventListener("change", applyFilter);
-  document.getElementById("tx-acc-filter")?.addEventListener("change", applyFilter);
-  document.getElementById("tx-cat-filter")?.addEventListener("change", applyFilter);
+  document.getElementById("btn-tx-reset")?.addEventListener("click", () => {
+    state.txFilters = {
+      account_id: "", category_id: "", period: "", search: "", direction: "",
+      min_amount: "", max_amount: "", sort: "date_desc", limit: 100, offset: 0,
+    };
+    renderTransactions();
+  });
+  ["tx-period-filter", "tx-acc-filter", "tx-cat-filter", "tx-dir-filter", "tx-sort-filter"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", applyFilter);
+  });
+  ["tx-search", "tx-min-amt", "tx-max-amt"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") applyFilter();
+    });
+  });
+
+  document.getElementById("btn-view-list")?.addEventListener("click", () => {
+    state.txViewMode = "list";
+    renderTransactions();
+  });
+  document.getElementById("btn-view-cats")?.addEventListener("click", () => {
+    state.txViewMode = "categories";
+    renderTransactions();
+  });
+
+  document.querySelectorAll(".btn-drill-cat").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.txFilters.category_id = btn.dataset.catId;
+      state.txFilters.offset = 0;
+      state.txViewMode = "list";
+      renderTransactions();
+    });
+  });
+
   document.getElementById("btn-tx-prev")?.addEventListener("click", () => {
     state.txFilters.offset = Math.max(0, state.txFilters.offset - state.txFilters.limit);
     renderTransactions();
@@ -672,9 +810,6 @@ async function renderTransactions() {
   document.getElementById("btn-tx-next")?.addEventListener("click", () => {
     state.txFilters.offset += state.txFilters.limit;
     renderTransactions();
-  });
-  document.getElementById("tx-search")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") applyFilter();
   });
 
   document.querySelectorAll(".tx-cat-select").forEach((sel) => {

@@ -556,6 +556,10 @@ def list_transactions(
     month: str | None = None,
     period: str | None = None,
     search: str | None = None,
+    direction: str | None = Query(None, pattern="^(expense|income)$"),
+    min_amount: float | None = Query(None, ge=0),
+    max_amount: float | None = Query(None, ge=0),
+    sort: str = Query("date_desc", pattern="^(date_desc|date_asc|amount_desc|amount_asc)$"),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
@@ -578,15 +582,70 @@ def list_transactions(
         clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ?)")
         like = f"%{search.lower().strip()}%"
         params.extend([like, like])
+    if direction == "expense":
+        clauses.append("t.amount < 0")
+    elif direction == "income":
+        clauses.append("t.amount > 0")
+    if min_amount is not None:
+        clauses.append("ABS(t.amount) >= ?")
+        params.append(float(min_amount))
+    if max_amount is not None:
+        clauses.append("ABS(t.amount) <= ?")
+        params.append(float(max_amount))
+
+    order_sql = {
+        "date_desc": "t.booking_date DESC, t.id DESC",
+        "date_asc": "t.booking_date ASC, t.id ASC",
+        "amount_desc": "ABS(t.amount) DESC, t.booking_date DESC",
+        "amount_asc": "ABS(t.amount) ASC, t.booking_date DESC",
+    }[sort]
 
     where_sql = " AND ".join(clauses)
     with db.session() as conn:
         stats = conn.execute(
-            f"SELECT COUNT(*) AS cnt, MIN(t.booking_date) AS min_d, MAX(t.booking_date) AS max_d "
-            f"FROM transactions t WHERE {where_sql}",
+            f"""
+            SELECT
+                COUNT(*) AS cnt,
+                MIN(t.booking_date) AS min_d,
+                MAX(t.booking_date) AS max_d,
+                ROUND(COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0), 2) AS total_income,
+                ROUND(COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0), 2) AS total_expenses,
+                ROUND(COALESCE(SUM(t.amount), 0), 2) AS net_total
+            FROM transactions t
+            WHERE {where_sql}
+            """,
             params,
         ).fetchone()
         total = int(stats["cnt"])
+
+        cat_rows = conn.execute(
+            f"""
+            SELECT
+                t.category_id,
+                COALESCE(c.name, 'Non catégorisé') AS name,
+                COALESCE(c.color, '#64748b') AS color,
+                COALESCE(c.kind, 'expense') AS kind,
+                COUNT(*) AS count,
+                ROUND(SUM(t.amount), 2) AS total_amount,
+                ROUND(SUM(ABS(t.amount)), 2) AS total_abs
+            FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE {where_sql}
+            GROUP BY t.category_id, COALESCE(c.name, 'Non catégorisé'), COALESCE(c.color, '#64748b'), COALESCE(c.kind, 'expense')
+            ORDER BY total_abs DESC
+            """,
+            params,
+        ).fetchall()
+
+        grand_abs = sum(float(r["total_abs"] or 0.0) for r in cat_rows)
+        by_category = [
+            {
+                **dict(r),
+                "pct": round((float(r["total_abs"] or 0.0) / grand_abs) * 100.0, 1) if grand_abs > 0 else 0.0,
+            }
+            for r in cat_rows
+        ]
+
         rows = conn.execute(
             f"""
             SELECT
@@ -599,7 +658,7 @@ def list_transactions(
             JOIN accounts a ON t.account_id = a.id
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE {where_sql}
-            ORDER BY t.booking_date DESC, t.id DESC
+            ORDER BY {order_sql}
             LIMIT ? OFFSET ?
             """,
             [*params, limit, offset],
@@ -610,6 +669,12 @@ def list_transactions(
         "offset": offset,
         "min_date": stats["min_d"],
         "max_date": stats["max_d"],
+        "summary": {
+            "total_income": float(stats["total_income"]),
+            "total_expenses": float(stats["total_expenses"]),
+            "net_total": float(stats["net_total"]),
+        },
+        "by_category": by_category,
         "items": [dict(r) for r in rows],
     }
 

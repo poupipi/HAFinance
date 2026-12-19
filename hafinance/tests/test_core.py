@@ -666,6 +666,16 @@ def test_recurring_tariff_increase_and_expired_rent(tmp_path: Path, monkeypatch:
         assert len(ov["expired_proposals"]) == 1
         assert "Müller" in ov["expired_proposals"][0]["name"]
 
+        # Test fine transaction filtering (direction, amount range, sort, by_category)
+        tx_big = client.get("/api/transactions?direction=expense&min_amount=1000&sort=amount_desc").json()
+        assert tx_big["total"] == 7  # 3x1100 + 4x1350 (excludes 950€ rent)
+        assert tx_big["items"][0]["amount"] == -1350.0
+        assert len(tx_big["by_category"]) == 1
+        assert tx_big["summary"]["total_expenses"] == pytest.approx(3 * 1100 + 4 * 1350)
+
+        tx_inc = client.get("/api/transactions?direction=income").json()
+        assert tx_inc["total"] == 0
+
 
 
 
