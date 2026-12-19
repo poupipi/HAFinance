@@ -171,9 +171,9 @@ export async function renderInvestments() {
             </div>
             <div class="field"><label>ISIN</label><input name="isin" placeholder="IE00BK5BQT80" required /></div>
             <div class="field"><label>Nom du titre</label><input name="security_name" placeholder="Vanguard FTSE All-World" required /></div>
-            <div class="field"><label>Quantité</label><input type="number" step="0.0001" name="quantity" placeholder="10" required /></div>
-            <div class="field"><label>Prix unitaire (€)</label><input type="number" step="0.0001" name="unit_price" placeholder="125.50" required /></div>
-            <div class="field"><label>Frais (€)</label><input type="number" step="0.01" name="fees" value="0" /></div>
+            <div class="field"><label>Quantité</label><input type="number" step="any" name="quantity" placeholder="10" required /></div>
+            <div class="field"><label>Prix unitaire (€)</label><input type="number" step="any" name="unit_price" placeholder="125.50" required /></div>
+            <div class="field"><label>Frais (€)</label><input type="number" step="any" name="fees" value="0" /></div>
           </div>
           <button class="btn btn-sm" type="submit">+ Enregistrer l'opération</button>
         </form>`
@@ -208,10 +208,16 @@ export async function renderInvestments() {
                 <td>${esc(fmtDate(tr.trade_date))}</td>
                 <td>${esc(tr.account_name)}</td>
                 <td><span class="badge">${esc(tr.trade_type)}</span></td>
-                <td>${esc(tr.security_name)} <span class="muted">(${esc(tr.isin)})</span></td>
+                <td>
+                  <div>${esc(tr.security_name)} <span class="muted">(${esc(tr.isin)})</span></div>
+                  ${tr.notes ? `<div class="muted" style="font-size:0.75rem;">📝 ${esc(tr.notes)}</div>` : ""}
+                </td>
                 <td class="num">${tr.quantity}</td>
                 <td class="num">${fmtEur(tr.total_amount)}</td>
-                <td class="num"><button class="btn btn-danger btn-sm btn-del-trade" data-id="${tr.id}">×</button></td>
+                <td class="num" style="white-space:nowrap;">
+                  <button class="btn btn-secondary btn-sm btn-edit-trade" data-id="${tr.id}" title="Modifier cet ordre">✏️</button>
+                  <button class="btn btn-danger btn-sm btn-del-trade" data-id="${tr.id}" title="Supprimer cet ordre">×</button>
+                </td>
               </tr>`
               )
               .join("")}
@@ -285,6 +291,133 @@ export async function renderInvestments() {
     await api.createTrade(payload);
     toast("Opération boursière ajoutée !", "success");
     renderInvestments();
+  });
+
+  const tradeById = new Map(trades.map((tr) => [String(tr.id), tr]));
+
+  const openEditTradeModal = (trade) => {
+    document.getElementById("trade-edit-modal")?.remove();
+    const backdrop = document.createElement("div");
+    backdrop.id = "trade-edit-modal";
+    backdrop.className = "modal-backdrop";
+
+    const accOptsHtml = invAccounts
+      .map(
+        (a) =>
+          `<option value="${a.id}" ${Number(a.id) === Number(trade.account_id) ? "selected" : ""}>${esc(a.name)}</option>`
+      )
+      .join("");
+    const types = [
+      ["buy", "Achat / Sparplan"],
+      ["sell", "Vente"],
+      ["dividend", "Dividende"],
+      ["fee", "Frais"],
+      ["transfer_in", "Position initiale / Transfert"],
+    ];
+    const typeOptsHtml = types
+      .map(([v, l]) => `<option value="${v}" ${trade.trade_type === v ? "selected" : ""}>${l}</option>`)
+      .join("");
+
+    backdrop.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" style="max-width:580px;">
+        <div class="modal-header">
+          <div style="min-width:0;">
+            <h3 style="margin:0;font-size:1.05rem;">✏️ Modifier l'ordre #${trade.id}</h3>
+            <div class="muted" style="font-size:0.8rem;margin-top:3px;">
+              ${esc(trade.security_name)} • <code>${esc(trade.isin)}</code>
+            </div>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-close-trade-modal" aria-label="Fermer">✕</button>
+        </div>
+        <div class="modal-body">
+          <form id="form-edit-trade">
+            <div class="form-grid">
+              <div class="field"><label>Compte</label><select name="account_id" required>${accOptsHtml}</select></div>
+              <div class="field"><label>Date</label><input type="date" name="trade_date" value="${esc(String(trade.trade_date || "").slice(0, 10))}" required /></div>
+              <div class="field"><label>Type</label><select name="trade_type" id="edit-tr-type">${typeOptsHtml}</select></div>
+              <div class="field"><label>Quantité</label><input type="number" step="any" name="quantity" id="edit-tr-qty" value="${trade.quantity}" required /></div>
+              <div class="field"><label>Prix unitaire (€)</label><input type="number" step="any" name="unit_price" id="edit-tr-price" value="${trade.unit_price}" required /></div>
+              <div class="field"><label>Frais (€)</label><input type="number" step="any" name="fees" id="edit-tr-fees" value="${trade.fees || 0}" /></div>
+              <div class="field"><label>Taxes (€)</label><input type="number" step="any" name="taxes" id="edit-tr-taxes" value="${trade.taxes || 0}" /></div>
+              <div class="field"><label>Montant total (€)</label><input type="number" step="any" name="total_amount" id="edit-tr-total" value="${trade.total_amount}" required /></div>
+            </div>
+            <div class="field" style="margin-top:8px;">
+              <label>Notes</label>
+              <input type="text" name="notes" value="${esc(trade.notes || "")}" placeholder="Ex : Plan ESOP 2023 (51 achetées + 28 offertes)..." />
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-trade-modal">Annuler</button>
+              <button type="submit" class="btn btn-sm">💾 Enregistrer les modifications</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    document.body.appendChild(backdrop);
+
+    const closeModal = () => {
+      backdrop.remove();
+      document.removeEventListener("keydown", onKeyDown);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") closeModal();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeModal();
+    });
+    backdrop.querySelector("#btn-close-trade-modal")?.addEventListener("click", closeModal);
+    backdrop.querySelector("#btn-cancel-trade-modal")?.addEventListener("click", closeModal);
+
+    // Auto-recompute total_amount when qty / unit_price / fees change unless user manually edits total
+    let totalManuallyEdited = false;
+    const totalEl = backdrop.querySelector("#edit-tr-total");
+    const recalcTotal = () => {
+      if (totalManuallyEdited) return;
+      const tType = backdrop.querySelector("#edit-tr-type")?.value;
+      if (tType === "dividend") return;
+      const q = Number(backdrop.querySelector("#edit-tr-qty")?.value || 0);
+      const p = Number(backdrop.querySelector("#edit-tr-price")?.value || 0);
+      const f = Number(backdrop.querySelector("#edit-tr-fees")?.value || 0);
+      if (q > 0 && p > 0 && totalEl) {
+        totalEl.value = (q * p + f).toFixed(2);
+      }
+    };
+    totalEl?.addEventListener("input", () => {
+      totalManuallyEdited = true;
+    });
+    ["#edit-tr-qty", "#edit-tr-price", "#edit-tr-fees"].forEach((sel) => {
+      backdrop.querySelector(sel)?.addEventListener("input", recalcTotal);
+    });
+
+    backdrop.querySelector("#form-edit-trade")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api.updateTrade(trade.id, {
+          account_id: Number(fd.get("account_id")),
+          trade_date: String(fd.get("trade_date")),
+          trade_type: String(fd.get("trade_type")),
+          quantity: Number(fd.get("quantity")),
+          unit_price: Number(fd.get("unit_price")),
+          fees: Number(fd.get("fees") || 0),
+          taxes: Number(fd.get("taxes") || 0),
+          total_amount: Number(fd.get("total_amount")),
+          notes: String(fd.get("notes") || ""),
+        });
+        toast("Opération boursière mise à jour !", "success");
+        closeModal();
+        renderInvestments();
+      } catch (err) {
+        toast(err.message || "Erreur lors de la mise à jour.", "error");
+      }
+    });
+  };
+
+  document.querySelectorAll(".btn-edit-trade").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tr = tradeById.get(String(btn.dataset.id));
+      if (tr) openEditTradeModal(tr);
+    });
   });
 
   document.querySelectorAll(".btn-del-trade").forEach((btn) => {

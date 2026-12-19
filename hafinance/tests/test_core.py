@@ -1695,6 +1695,67 @@ def test_transaction_notes_search_and_bulk_category(tmp_path: Path, monkeypatch:
         assert {it["id"] for it in r_check["items"]} == {tx_ids[0], tx_ids[1]}
 
 
+def test_patch_investment_trade_updates_holdings_and_balance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """PATCH /api/investments/trades/{id} updates qty/price/notes and recalculates portfolio & account balance."""
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "inv_patch.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('CTO Test', 'SG', 'investment', 'EUR', 0, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+
+    with TestClient(main_mod.app) as client:
+        # 1. Create initial manual trade
+        r_create = client.post(
+            "/api/investments/trades",
+            json={
+                "account_id": acc_id,
+                "isin": "FR0000000001",
+                "security_name": "Action Test",
+                "trade_date": "2026-03-01",
+                "trade_type": "buy",
+                "quantity": 50,
+                "unit_price": 100.0,
+                "fees": 0.0,
+            },
+        )
+        assert r_create.status_code == 200
+        trades = client.get("/api/investments/trades").json()
+        assert len(trades) == 1
+        tr_id = trades[0]["id"]
+        assert trades[0]["total_amount"] == pytest.approx(5000.0)
+
+        # 2. Patch quantity, unit_price, and notes -> total_amount auto-recalculated
+        r_patch = client.patch(
+            f"/api/investments/trades/{tr_id}",
+            json={
+                "quantity": 79,
+                "unit_price": 76.8608,
+                "notes": "Plan actions salariés corrigé",
+            },
+        )
+        assert r_patch.status_code == 200
+        patched = r_patch.json()
+        assert patched["quantity"] == pytest.approx(79.0)
+        assert patched["total_amount"] == pytest.approx(6072.0, abs=0.05)
+        assert patched["notes"] == "Plan actions salariés corrigé"
+
+        # 3. Portfolio reflects updated quantity & cost basis
+        pf = client.get(f"/api/investments/portfolio?account_id={acc_id}").json()
+        assert len(pf["holdings"]) == 1
+        assert pf["holdings"][0]["quantity"] == pytest.approx(79.0)
+        assert pf["total_cost"] == pytest.approx(6072.0, abs=0.05)
+
+        # 4. Non-existent trade returns 404
+        r_missing = client.patch("/api/investments/trades/99999", json={"quantity": 10})
+        assert r_missing.status_code == 404
+
+
 
 
 

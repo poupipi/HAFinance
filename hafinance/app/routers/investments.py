@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.database import make_hash, utc_now_iso
@@ -29,6 +29,18 @@ class ManualTradeCreate(BaseModel):
     total_amount: float = 0.0
     currency: str = "EUR"
     notes: str = ""
+
+
+class ManualTradePatch(BaseModel):
+    account_id: int | None = None
+    trade_date: str | None = None
+    trade_type: str | None = Field(None, pattern="^(buy|sell|dividend|fee|transfer_in)$")
+    quantity: float | None = None
+    unit_price: float | None = None
+    fees: float | None = None
+    taxes: float | None = None
+    total_amount: float | None = None
+    notes: str | None = None
 
 
 
@@ -144,6 +156,78 @@ def create_manual_trade(payload: ManualTradeCreate) -> dict[str, Any]:
     )
     MarketPriceService(get_db()).recalculate_investment_account_balances()
     return {"inserted": inserted}
+
+
+@router.patch("/api/investments/trades/{trade_id}")
+def update_trade(trade_id: int, payload: ManualTradePatch) -> dict[str, Any]:
+    with get_db().session() as conn:
+        existing = conn.execute("SELECT * FROM investment_trades WHERE id = ?", (trade_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Opération boursière introuvable.")
+
+        new_account_id = payload.account_id if payload.account_id is not None else int(existing["account_id"])
+        if payload.account_id is not None:
+            acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (new_account_id,)).fetchone()
+            if not acc:
+                raise HTTPException(status_code=404, detail="Compte cible introuvable.")
+
+        new_date = (payload.trade_date or existing["trade_date"]).strip()
+        new_type = payload.trade_type or existing["trade_type"]
+        new_qty = float(payload.quantity) if payload.quantity is not None else float(existing["quantity"])
+        new_price = float(payload.unit_price) if payload.unit_price is not None else float(existing["unit_price"])
+        new_fees = float(payload.fees) if payload.fees is not None else float(existing["fees"] or 0.0)
+        new_taxes = float(payload.taxes) if payload.taxes is not None else float(existing["taxes"] or 0.0)
+        new_notes = payload.notes.strip() if payload.notes is not None else (existing["notes"] or "")
+
+        if payload.total_amount is not None:
+            new_total = round(float(payload.total_amount), 2)
+        elif (
+            new_type != "dividend"
+            and new_qty > 0
+            and new_price > 0
+            and any(v is not None for v in (payload.quantity, payload.unit_price, payload.fees))
+        ):
+            new_total = round(new_qty * new_price + new_fees, 2)
+        else:
+            new_total = float(existing["total_amount"])
+
+        conn.execute(
+            """
+            UPDATE investment_trades
+            SET account_id = ?, trade_date = ?, trade_type = ?,
+                quantity = ?, unit_price = ?, fees = ?, taxes = ?,
+                total_amount = ?, notes = ?
+            WHERE id = ?
+            """,
+            (
+                new_account_id,
+                new_date,
+                new_type,
+                new_qty,
+                new_price,
+                new_fees,
+                new_taxes,
+                new_total,
+                new_notes,
+                trade_id,
+            ),
+        )
+        updated = conn.execute(
+            """
+            SELECT t.*, a.name AS account_name, s.isin, s.name AS security_name, s.ticker
+            FROM investment_trades t
+            JOIN accounts a ON t.account_id = a.id
+            JOIN securities s ON t.security_id = s.id
+            WHERE t.id = ?
+            """,
+            (trade_id,),
+        ).fetchone()
+
+    MarketPriceService(get_db()).recalculate_investment_account_balances()
+    summary = compute_summary()
+    record_snapshot(summary)
+    HomeAssistantNotifier().publish_sensors(summary)
+    return dict(updated)
 
 
 @router.delete("/api/investments/trades/{trade_id}")

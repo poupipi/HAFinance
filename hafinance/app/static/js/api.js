@@ -209,6 +209,7 @@ export const api = {
     return apiRequest(`api/investments/history?${qs.toString()}`);
   },
   createTrade: (payload) => apiRequest("api/investments/trades", { method: "POST", body: payload }),
+  updateTrade: (id, payload) => apiRequest(`api/investments/trades/${id}`, { method: "PATCH", body: payload }),
   deleteTrade: (id) => apiRequest(`api/investments/trades/${id}`, { method: "DELETE" }),
   refreshPrices: (fullHistory = false) =>
     apiRequest(`api/investments/prices/refresh?full_history=${fullHistory ? "true" : "false"}`, { method: "POST" }),
