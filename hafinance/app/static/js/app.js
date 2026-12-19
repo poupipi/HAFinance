@@ -3937,6 +3937,18 @@ async function renderSync() {
       </label>
       <button class="btn btn-danger btn-sm" id="btn-reset-data">🧹 Réinitialiser toutes les données financières</button>
     </div>
+
+    <div class="card" style="margin-top:20px;border-color:rgba(16,185,129,0.35);">
+      <div class="section-header" style="flex-wrap:wrap;gap:10px;">
+        <div>
+          <h2>💾 Sauvegarde complète de la base HAFinance</h2>
+          <div class="muted" style="font-size:0.82rem;">
+            Télécharge une copie à chaud cohérente (<code>SQLite .db</code>) contenant l'intégralité de tes transactions, catégories, règles, abonnements, investissements, biens immobiliers et crédit.
+          </div>
+        </div>
+        <a class="btn btn-success btn-sm" href="${api.backupDbUrl()}" download>💾 Télécharger sauvegarde (.db)</a>
+      </div>
+    </div>
   `;
 
   // Event bindings

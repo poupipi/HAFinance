@@ -1618,6 +1618,21 @@ def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monke
         assert an_range["expenses"]["total"] == 115.0  # Bistro 35 + DB 80
         assert len(an_range["expenses_by_category"]["categories"]) == 2
 
+        # Hot SQLite backup download returns a valid SQLite3 database with all rows intact
+        import sqlite3 as _sqlite3
+
+        bk_resp = client.get("/api/admin/backup.db")
+        assert bk_resp.status_code == 200
+        assert bk_resp.content.startswith(b"SQLite format 3\x00")
+        bk_path = tmp_path / "downloaded_backup.db"
+        bk_path.write_bytes(bk_resp.content)
+        conn_bk = _sqlite3.connect(str(bk_path))
+        try:
+            cnt = conn_bk.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            assert cnt == 4
+        finally:
+            conn_bk.close()
+
 
 
 

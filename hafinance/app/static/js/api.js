@@ -258,6 +258,7 @@ export const api = {
   deleteRealEstate: (id) => apiRequest(`api/real-estate/${id}`, { method: "DELETE" }),
 
   syncRuns: () => apiRequest("api/sync-runs"),
+  backupDbUrl: () => apiUrl("api/admin/backup.db"),
   seedDemo: () => apiRequest("api/demo/seed", { method: "POST" }),
   clearDemo: () => apiRequest("api/demo/clear", { method: "POST" }),
   resetData: (keepEbConnections = true) =>

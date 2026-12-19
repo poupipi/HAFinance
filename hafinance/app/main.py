@@ -2919,6 +2919,35 @@ def api_reset_data(payload: ResetDataPayload) -> dict[str, Any]:
     }
 
 
+@app.get("/api/admin/backup.db")
+def download_sqlite_backup() -> Response:
+    """Create a WAL-consistent hot backup of the SQLite database using sqlite3.backup()."""
+    import sqlite3 as _sqlite3
+    import tempfile as _tempfile
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    tmp_file = Path(_tempfile.gettempdir()) / f"hafinance_backup_{ts}.db"
+    try:
+        with db.connect() as src:
+            dst = _sqlite3.connect(str(tmp_file))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        raw = tmp_file.read_bytes()
+    finally:
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return Response(
+        content=raw,
+        media_type="application/x-sqlite3",
+        headers={"Content-Disposition": f'attachment; filename="hafinance_backup_{ts}.db"'},
+    )
+
+
 @app.post("/api/demo/clear")
 def api_clear_demo() -> dict[str, Any]:
     return clear_demo_data(db)
