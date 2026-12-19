@@ -152,12 +152,6 @@ function applyCategoryTintToRowAndSelect(txId, categoryId) {
   const cat = (state.categories || []).find((c) => String(c.id) === String(categoryId));
   const color = cat?.color || "#64748b";
   const isLight = document.body.classList.contains("light");
-  const row = document.querySelector(`.tx-clickable-row[data-tx-id="${txId}"]`);
-  if (row) {
-    row.style.setProperty("--row-cat-bg", hexToRgba(color, isLight ? 0.09 : 0.11));
-    row.style.setProperty("--row-cat-hover", hexToRgba(color, isLight ? 0.16 : 0.19));
-    row.style.setProperty("--row-cat-accent", color);
-  }
   const sel = document.querySelector(`.tx-cat-select[data-tx-id="${txId}"]`);
   if (sel && cat) {
     sel.value = String(categoryId);
@@ -752,7 +746,7 @@ async function renderTransactions() {
           const selectOpts = renderGroupedCategoryOptions(categories, t.category_id);
           const rowCat = catById.get(String(t.category_id)) || { color: t.category_color || "#64748b" };
           return `
-        <tr class="tx-clickable-row" data-tx-id="${t.id}" style="${categoryRowStyle(rowCat.color)}" title="Cliquer pour voir tous les détails">
+        <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
           <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
           <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
