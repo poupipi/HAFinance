@@ -188,6 +188,7 @@ CREATE TABLE IF NOT EXISTS net_worth_snapshots (
     snapshot_date TEXT PRIMARY KEY,
     cash_total REAL NOT NULL DEFAULT 0.0,
     investments_total REAL NOT NULL DEFAULT 0.0,
+    real_estate_total REAL NOT NULL DEFAULT 0.0,
     loans_total REAL NOT NULL DEFAULT 0.0,
     net_worth REAL NOT NULL DEFAULT 0.0,
     details_json TEXT
@@ -304,6 +305,9 @@ class Database:
             loan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loans)").fetchall()}
             if "loan_iban" not in loan_cols:
                 conn.execute("ALTER TABLE loans ADD COLUMN loan_iban TEXT DEFAULT ''")
+            snap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(net_worth_snapshots)").fetchall()}
+            if "real_estate_total" not in snap_cols:
+                conn.execute("ALTER TABLE net_worth_snapshots ADD COLUMN real_estate_total REAL NOT NULL DEFAULT 0.0")
             for name, kind, color, icon in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, ?)",

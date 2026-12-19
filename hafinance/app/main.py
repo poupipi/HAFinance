@@ -81,11 +81,13 @@ def _record_net_worth_snapshot(summary: dict[str, float]) -> None:
     with db.session() as conn:
         conn.execute(
             """
-            INSERT INTO net_worth_snapshots (snapshot_date, cash_total, investments_total, loans_total, net_worth)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO net_worth_snapshots
+                (snapshot_date, cash_total, investments_total, real_estate_total, loans_total, net_worth)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(snapshot_date) DO UPDATE SET
                 cash_total = excluded.cash_total,
                 investments_total = excluded.investments_total,
+                real_estate_total = excluded.real_estate_total,
                 loans_total = excluded.loans_total,
                 net_worth = excluded.net_worth
             """,
@@ -93,6 +95,7 @@ def _record_net_worth_snapshot(summary: dict[str, float]) -> None:
                 today,
                 summary["cash_total"],
                 summary["investments_total"],
+                summary.get("real_estate_total", 0.0),
                 summary["loans_total"],
                 summary["net_worth"],
             ),
@@ -319,6 +322,47 @@ def get_dashboard() -> dict[str, Any]:
     rec_overview = RecurringService(db).get_overview()
     expiring = EnableBankingConnector(db).get_expiring_connections(within_days=14)
 
+    # Month-end cashflow forecast ("Reste à vivre") & upcoming fixed bills in next 30 days
+    import calendar as _cal
+    from datetime import date as _date, timedelta as _td
+
+    today_dt = _date.today()
+    last_day = _cal.monthrange(today_dt.year, today_dt.month)[1]
+    month_end_dt = _date(today_dt.year, today_dt.month, last_day)
+    horizon_30d = today_dt + _td(days=30)
+
+    upcoming_this_month: list[dict[str, Any]] = []
+    upcoming_30d: list[dict[str, Any]] = []
+    for rec in rec_overview["confirmed"]:
+        nxt = str(rec.get("next_expected_date") or "")[:10]
+        if len(nxt) != 10:
+            continue
+        try:
+            nxt_dt = datetime.strptime(nxt, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if today_dt <= nxt_dt <= horizon_30d:
+            days_left = (nxt_dt - today_dt).days
+            entry = {
+                "id": rec["id"],
+                "name": rec["name"],
+                "frequency": rec["frequency"],
+                "expected_amount": float(rec["expected_amount"] or 0.0),
+                "next_expected_date": nxt,
+                "days_until": days_left,
+                "category_name": rec.get("category_name", ""),
+                "category_color": rec.get("category_color", "#64748b"),
+                "in_current_month": nxt_dt <= month_end_dt,
+            }
+            upcoming_30d.append(entry)
+            if nxt_dt <= month_end_dt:
+                upcoming_this_month.append(entry)
+
+    upcoming_30d.sort(key=lambda x: (x["next_expected_date"], -x["expected_amount"]))
+    remaining_fixed_month = round(sum(x["expected_amount"] for x in upcoming_this_month), 2)
+    upcoming_30d_total = round(sum(x["expected_amount"] for x in upcoming_30d), 2)
+    projected_month_end_cash = round(summary["cash_total"] - remaining_fixed_month, 2)
+
     return {
         "summary": summary,
         "accounts": accounts,
@@ -329,6 +373,17 @@ def get_dashboard() -> dict[str, Any]:
         "recurring": rec_overview["confirmed"],
         "recurring_proposals_count": rec_overview["summary"]["proposals_count"],
         "recurring_monthly_total": rec_overview["summary"]["monthly_total"],
+        "cash_forecast": {
+            "today": today_dt.isoformat(),
+            "month_end": month_end_dt.isoformat(),
+            "days_left_in_month": (month_end_dt - today_dt).days,
+            "current_cash": summary["cash_total"],
+            "remaining_fixed_this_month": remaining_fixed_month,
+            "projected_month_end_cash": projected_month_end_cash,
+            "upcoming_this_month_count": len(upcoming_this_month),
+            "upcoming_30d_total": upcoming_30d_total,
+            "upcoming_30d": upcoming_30d,
+        },
         "snapshots": snapshots,
         "expiring_connections": expiring,
         "has_demo_data": has_demo,

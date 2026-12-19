@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { fmtDate, fmtEur, fmtMonth, renderCashflowChart, renderDonutChart } from "../charts.js";
+import { fmtDate, fmtEur, fmtMonth, renderCashflowChart, renderDonutChart, renderNetWorthChart } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 
 export async function renderDashboard() {
@@ -99,6 +99,31 @@ export async function renderDashboard() {
         }
       </div>`;
 
+  const cf = data.cash_forecast || {};
+  const upcoming30d = cf.upcoming_30d || [];
+  const upcomingHtml = upcoming30d.length
+    ? upcoming30d
+        .slice(0, 6)
+        .map(
+          (u) => `
+      <div class="account-row" style="padding:7px 0;">
+        <div>
+          <div style="font-weight:600;font-size:0.88rem;">
+            ${esc(u.name)}
+            <span class="badge ${u.frequency === "yearly" || u.frequency === "quarterly" ? "badge-loan" : ""}" style="margin-left:4px;">${freqLabel(u.frequency)}</span>
+            ${u.in_current_month ? `<span class="badge badge-checking" style="margin-left:3px;">Ce mois</span>` : ""}
+          </div>
+          <div class="muted" style="font-size:0.76rem;">
+            <span class="dot" style="background:${esc(u.category_color)}"></span>
+            ${esc(fmtDate(u.next_expected_date))} (${u.days_until === 0 ? "aujourd'hui" : `dans ${u.days_until} j`})
+          </div>
+        </div>
+        <div class="num negative" style="font-weight:700;">-${fmtEur(u.expected_amount)}</div>
+      </div>`
+        )
+        .join("")
+    : `<div class="muted" style="font-size:0.83rem;padding:8px 0;">Aucune échéance fixe confirmée dans les 30 prochains jours.</div>`;
+
   root.innerHTML = `
     <div class="kpi-grid">
       <div class="card kpi-card">
@@ -130,11 +155,39 @@ export async function renderDashboard() {
 
     <div class="grid-2">
       <div class="card">
+        <div class="section-header"><h2>📈 Évolution du Patrimoine Net</h2></div>
+        ${renderNetWorthChart(data.snapshots, s)}
+      </div>
+      <div class="card">
+        <div class="section-header">
+          <h2>🔮 Prévision fin de mois & Échéances (30 j)</h2>
+          <span class="badge">${cf.days_left_in_month ?? 0} j restants</span>
+        </div>
+        <div class="kpi-grid" style="margin-bottom:10px;grid-template-columns:repeat(2,minmax(0,1fr));">
+          <div class="step-box" style="margin-bottom:0;">
+            <div class="kpi-label">Reste à vivre estimé (fin de mois)</div>
+            <div style="font-size:1.25rem;font-weight:750;" class="${(cf.projected_month_end_cash ?? s.cash_total) >= 0 ? "positive" : "negative"}">
+              ${fmtEur(cf.projected_month_end_cash ?? s.cash_total)}
+            </div>
+            <div class="muted" style="font-size:0.74rem;">Solde ${fmtEur(s.cash_total)} − Fixes restants ${fmtEur(cf.remaining_fixed_this_month || 0)}</div>
+          </div>
+          <div class="step-box" style="margin-bottom:0;">
+            <div class="kpi-label">Prélèvements fixes (30 prochains j)</div>
+            <div style="font-size:1.25rem;font-weight:750;" class="negative">-${fmtEur(cf.upcoming_30d_total || 0)}</div>
+            <div class="muted" style="font-size:0.74rem;">${upcoming30d.length} échéance(s) confirmée(s)</div>
+          </div>
+        </div>
+        ${upcomingHtml}
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
         <div class="section-header"><h2>Trésorerie mensuelle (6 mois)</h2></div>
         <div class="chart-box">${renderCashflowChart(data.monthly_cashflow)}</div>
       </div>
       <div class="card">
-        <div class="section-header"><h2>Dépenses par catégorie (${esc(data.active_month)})</h2></div>
+        <div class="section-header"><h2>Dépenses par catégorie (${esc(fmtMonth(data.active_month))})</h2></div>
         <div class="chart-box">${renderDonutChart(data.category_breakdown, "Dépenses")}</div>
       </div>
     </div>

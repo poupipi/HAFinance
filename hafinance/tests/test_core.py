@@ -1319,6 +1319,9 @@ def test_real_estate_assets_and_net_worth(tmp_path: Path, monkeypatch: pytest.Mo
         assert dash["summary"]["loans_total"] == 400000.0
         assert dash["summary"]["net_worth"] == 120000.0
         assert len(dash["real_estate"]) == 1
+        assert "cash_forecast" in dash
+        assert "projected_month_end_cash" in dash["cash_forecast"]
+        assert dash["snapshots"][-1]["real_estate_total"] == 520000.0
 
         # Re-evaluate property upward
         patched = client.patch(

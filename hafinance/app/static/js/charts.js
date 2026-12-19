@@ -1388,3 +1388,113 @@ export function renderCategoryTrendLineChart(months, expensesSeries, selectedKey
     </div>
   `;
 }
+
+export function renderNetWorthChart(snapshots, summary = {}) {
+  const pts = (snapshots || []).filter((s) => s && s.snapshot_date);
+  const cash = Math.max(0, Number(summary.cash_total || 0));
+  const inv = Math.max(0, Number(summary.investments_total || 0));
+  const re = Math.max(0, Number(summary.real_estate_total || 0));
+  const assets = Math.max(1, cash + inv + re);
+  const pCash = (cash / assets) * 100;
+  const pInv = (inv / assets) * 100;
+  const pRe = (re / assets) * 100;
+
+  const compositionBar = `
+    <div style="margin-top:10px;">
+      <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:var(--text-muted);margin-bottom:4px;flex-wrap:wrap;gap:6px;">
+        <span>Répartition des actifs bruts (${fmtEur(cash + inv + re)})</span>
+        <span>
+          <span class="dot" style="background:#3b82f6"></span> Cash ${pCash.toFixed(0)}%
+          &nbsp;<span class="dot" style="background:#10b981"></span> Bourse ${pInv.toFixed(0)}%
+          ${re > 0 ? `&nbsp;<span class="dot" style="background:#8b5cf6"></span> Immo ${pRe.toFixed(0)}%` : ""}
+        </span>
+      </div>
+      <div style="display:flex;height:10px;border-radius:999px;overflow:hidden;background:var(--bg);border:1px solid var(--border);">
+        ${pCash > 0 ? `<div style="width:${pCash.toFixed(2)}%;background:#3b82f6;" title="Liquidités : ${fmtEur(cash)}"></div>` : ""}
+        ${pInv > 0 ? `<div style="width:${pInv.toFixed(2)}%;background:#10b981;" title="Investissements : ${fmtEur(inv)}"></div>` : ""}
+        ${pRe > 0 ? `<div style="width:${pRe.toFixed(2)}%;background:#8b5cf6;" title="Immobilier : ${fmtEur(re)}"></div>` : ""}
+      </div>
+    </div>`;
+
+  if (pts.length < 2) {
+    const firstDt = pts.length === 1 ? fmtDate(pts[0].snapshot_date) : "aujourd'hui";
+    return `
+      <div style="padding:12px 4px;">
+        <div class="muted" style="font-size:0.84rem;margin-bottom:10px;">
+          📊 1er relevé enregistré le <strong>${escSvg(firstDt)}</strong> (${fmtEur(summary.net_worth || 0)}).
+          La courbe d'évolution du patrimoine net s'affichera automatiquement dès le 2e jour de suivi.
+        </div>
+        ${compositionBar}
+      </div>`;
+  }
+
+  const vals = pts.map((p) => Number(p.net_worth || 0));
+  const rawMin = Math.min(...vals);
+  const rawMax = Math.max(...vals);
+  const pad = Math.max(500, (rawMax - rawMin) * 0.14);
+  const yMin = rawMin - pad;
+  const yMax = rawMax + pad;
+
+  const w = 540;
+  const h = 195;
+  const padL = 68;
+  const padR = 16;
+  const padT = 16;
+  const padB = 28;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+
+  const xOf = (i) => padL + (i / (pts.length - 1)) * cw;
+  const yOf = (v) => padT + ch - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * ch;
+
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const gy = padT + (ch / 3) * i;
+    const val = yMax - ((yMax - yMin) / 3) * i;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${fmtAxisEur(val)}</text>`;
+  }
+
+  const delta = vals[vals.length - 1] - vals[0];
+  const strokeCol = delta >= 0 ? "#10b981" : "#ef4444";
+  const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(p.net_worth).toFixed(1)}`).join(" ");
+  const areaD = `${lineD} L${xOf(pts.length - 1).toFixed(1)},${(padT + ch).toFixed(1)} L${xOf(0).toFixed(1)},${(padT + ch).toFixed(1)} Z`;
+
+  const dotStep = Math.max(1, Math.floor(pts.length / 24));
+  let dots = "";
+  pts.forEach((p, i) => {
+    if (i % dotStep === 0 || i === pts.length - 1) {
+      const tip = `${fmtDate(p.snapshot_date)} • Patrimoine net : ${fmtEur(p.net_worth)} (Cash ${fmtEur(p.cash_total)} • Bourse ${fmtEur(p.investments_total)}${p.real_estate_total ? ` • Immo ${fmtEur(p.real_estate_total)}` : ""} • Crédits -${fmtEur(p.loans_total)})`;
+      dots += `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(p.net_worth).toFixed(1)}" r="${i === pts.length - 1 ? "3.8" : "2.6"}" fill="${strokeCol}" stroke="var(--card)" stroke-width="1"><title>${escSvg(tip)}</title></circle>`;
+    }
+  });
+
+  const tickCount = Math.min(5, pts.length);
+  let xLabels = "";
+  for (let i = 0; i < tickCount; i++) {
+    const idx = tickCount === 1 ? 0 : Math.round((i / (tickCount - 1)) * (pts.length - 1));
+    xLabels += `<text x="${xOf(idx).toFixed(1)}" y="${h - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">${fmtDate(pts[idx].snapshot_date)}</text>`;
+  }
+
+  const deltaSign = delta >= 0 ? "+" : "";
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.8rem;margin-bottom:4px;flex-wrap:wrap;gap:6px;">
+      <span class="muted">Variation depuis le ${fmtDate(pts[0].snapshot_date)} :</span>
+      <strong class="${delta >= 0 ? "positive" : "negative"}">${deltaSign}${fmtEur(delta)}</strong>
+    </div>
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      <defs>
+        <linearGradient id="nwGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${strokeCol}" stop-opacity="0.32" />
+          <stop offset="100%" stop-color="${strokeCol}" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      ${grid}
+      <path d="${areaD}" fill="url(#nwGrad)" />
+      <path d="${lineD}" fill="none" stroke="${strokeCol}" stroke-width="2.4" stroke-linejoin="round" />
+      ${dots}
+      ${xLabels}
+    </svg>
+    ${compositionBar}
+  `;
+}
