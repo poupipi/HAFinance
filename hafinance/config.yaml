@@ -1,5 +1,5 @@
 name: HAFinance
-version: "0.2.0"
+version: "0.2.1"
 slug: hafinance
 description: "Gestionnaire financier et patrimonial souverain (DKB, ING ETF & Crédit, SG CTO)"
 url: "https://github.com/poupipi/HAFinance"
@@ -16,9 +16,9 @@ panel_title: HAFinance
 homeassistant_api: true
 hassio_api: true
 ports:
-  8099/tcp: null
+  8099/tcp: 8099
 ports_description:
-  8099/tcp: "Interface web directe (optionnel si tu utilises uniquement Home Assistant Ingress)"
+  8099/tcp: "Interface web directe (http://192.168.x.x:8099)"
 options:
   enable_banking_app_id: ""
   enable_banking_redirect_url: "https://localhost:8099/api/enablebanking/callback"
