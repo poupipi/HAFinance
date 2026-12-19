@@ -695,12 +695,26 @@ def list_duplicate_transactions() -> dict[str, Any]:
     return DuplicateService(db).find_duplicates()
 
 
+class DuplicateDismissPayload(BaseModel):
+    group_keys: list[str]
+
+
 @app.post("/api/transactions/duplicates/delete")
 def delete_duplicate_transactions(payload: DuplicateDeletePayload) -> dict[str, int]:
     return DuplicateService(db).delete_duplicates(
         delete_ids=payload.delete_ids,
         preserve_pairs=[p.model_dump() for p in payload.preserve_pairs],
     )
+
+
+@app.post("/api/transactions/duplicates/dismiss")
+def dismiss_duplicate_groups(payload: DuplicateDismissPayload) -> dict[str, int]:
+    return {"dismissed": DuplicateService(db).dismiss_groups(payload.group_keys)}
+
+
+@app.post("/api/transactions/duplicates/restore")
+def restore_duplicate_groups() -> dict[str, int]:
+    return {"restored": DuplicateService(db).restore_dismissed()}
 
 
 @app.patch("/api/transactions/{tx_id}")

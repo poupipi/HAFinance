@@ -224,6 +224,11 @@ CREATE TABLE IF NOT EXISTS recurring_items (
     notes TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ignored_duplicate_groups (
+    group_key TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
 """
 
 DEFAULT_CATEGORIES = [

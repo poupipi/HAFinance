@@ -92,6 +92,12 @@ export const api = {
       method: "POST",
       body: { delete_ids: deleteIds, preserve_pairs: preservePairs },
     }),
+  txDismissDuplicates: (groupKeys) =>
+    apiRequest("api/transactions/duplicates/dismiss", {
+      method: "POST",
+      body: { group_keys: groupKeys },
+    }),
+  txRestoreDuplicates: () => apiRequest("api/transactions/duplicates/restore", { method: "POST" }),
 
   categories: () => apiRequest("api/categories"),
   createCategory: (payload) => apiRequest("api/categories", { method: "POST", body: payload }),

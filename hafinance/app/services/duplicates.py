@@ -12,7 +12,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from app.database import Database, db as default_db
+from app.database import Database, db as default_db, utc_now_iso
 
 
 def detect_tx_source(tx: dict[str, Any]) -> str:
@@ -47,6 +47,10 @@ class DuplicateService:
 
     def find_duplicates(self) -> dict[str, Any]:
         with self.db.session() as conn:
+            ignored_keys = {
+                r["group_key"]
+                for r in conn.execute("SELECT group_key FROM ignored_duplicate_groups").fetchall()
+            }
             dup_keys = conn.execute(
                 """
                 SELECT account_id, booking_date, ROUND(amount, 2) AS amt, COUNT(*) AS cnt
@@ -64,6 +68,7 @@ class DuplicateService:
                         "total_groups": 0,
                         "eb_vs_fg_groups": 0,
                         "suggested_deletions": 0,
+                        "ignored_groups": len(ignored_keys),
                     },
                 }
 
@@ -72,6 +77,10 @@ class DuplicateService:
             suggested_deletions = 0
 
             for k in dup_keys:
+                gkey = f"{k['account_id']}:{k['booking_date']}:{float(k['amt']):.2f}"
+                if gkey in ignored_keys:
+                    continue
+
                 rows = [
                     dict(r)
                     for r in conn.execute(
@@ -96,7 +105,6 @@ class DuplicateService:
 
                 for r in rows:
                     r["source"] = detect_tx_source(r)
-                    # Don't bloat API payload with huge raw_json
                     r.pop("raw_json", None)
 
                 eb_rows = [r for r in rows if r["source"] == "enable_banking"]
@@ -106,19 +114,15 @@ class DuplicateService:
                 keep_id: int
 
                 if eb_rows and fg_rows:
-                    # Case 1: Enable Banking + Finanzguru overlap -> keep Enable Banking, suggest deleting Finanzguru
                     kind = "eb_vs_finanzguru"
                     eb_vs_fg_groups += 1
                     keep_id = eb_rows[0]["id"]
                     for r in fg_rows:
                         suggested_delete_ids.add(r["id"])
-                    # Also any extra non-EB CSV copies if present
                     for r in rows:
                         if r["source"] == "csv":
                             suggested_delete_ids.add(r["id"])
                 else:
-                    # Case 2: Same source (e.g. duplicate Finanzguru import or two identical rows)
-                    # Prefer keeping the row with a non-default category, else lowest id
                     preferred = sorted(
                         rows,
                         key=lambda r: (
@@ -129,21 +133,26 @@ class DuplicateService:
                     )
                     keep_row = preferred[0]
                     keep_id = keep_row["id"]
+                    # If ALL rows are official Enable Banking entries with distinct bank external_ids,
+                    # the bank itself confirmed they are distinct transactions -> never auto-check!
+                    distinct_eb_ids = (
+                        len(eb_rows) == len(rows)
+                        and len({r["external_id"] for r in eb_rows if r.get("external_id")}) == len(rows)
+                    )
                     all_similar = all(_is_similar_merchant(keep_row, r) for r in rows[1:])
-                    if all_similar:
+                    if all_similar and not distinct_eb_ids:
                         kind = "same_source_exact"
                         for r in rows:
                             if r["id"] != keep_id:
                                 suggested_delete_ids.add(r["id"])
                     else:
-                        # Different merchants with same amount on same day -> show for review, NOT pre-checked!
                         kind = "same_amount_review"
 
                 suggested_deletions += len(suggested_delete_ids)
 
                 groups.append(
                     {
-                        "group_key": f"{k['account_id']}:{k['booking_date']}:{k['amt']:.2f}",
+                        "group_key": gkey,
                         "account_id": k["account_id"],
                         "account_name": rows[0]["account_name"],
                         "booking_date": k["booking_date"],
@@ -165,10 +174,7 @@ class DuplicateService:
                     }
                 )
 
-        # Show high-confidence EB vs Finanzguru duplicates first
         priority = {"eb_vs_finanzguru": 0, "same_source_exact": 1, "same_amount_review": 2}
-        groups.sort(key=lambda g: (priority.get(g["kind"], 9), g["booking_date"]), reverse=False)
-        # Keep newest dates first within each priority tier
         groups.sort(key=lambda g: g["booking_date"], reverse=True)
         groups.sort(key=lambda g: priority.get(g["kind"], 9))
 
@@ -178,8 +184,29 @@ class DuplicateService:
                 "total_groups": len(groups),
                 "eb_vs_fg_groups": eb_vs_fg_groups,
                 "suggested_deletions": suggested_deletions,
+                "ignored_groups": len(ignored_keys),
             },
         }
+
+    def dismiss_groups(self, group_keys: list[str]) -> int:
+        now = utc_now_iso()
+        added = 0
+        with self.db.session() as conn:
+            for gk in group_keys:
+                clean = str(gk).strip()
+                if not clean:
+                    continue
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO ignored_duplicate_groups (group_key, created_at) VALUES (?, ?)",
+                    (clean, now),
+                )
+                added += cur.rowcount
+        return added
+
+    def restore_dismissed(self) -> int:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM ignored_duplicate_groups")
+            return int(cur.rowcount)
 
     def delete_duplicates(
         self,

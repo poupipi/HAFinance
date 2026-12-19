@@ -687,15 +687,17 @@ async function renderTransactions() {
     return `<span class="badge">Même montant le même jour (à vérifier)</span>`;
   };
 
+  const reviewGroupKeys = dupGroups.filter((g) => g.kind === "same_amount_review").map((g) => g.group_key);
   const dupViewHtml = dupGroups.length
     ? `
       <div class="section-header" style="margin-bottom:12px;">
         <div class="muted" style="font-size:0.84rem;">
           <strong>${dupSum.total_groups}</strong> groupe(s) détecté(s) (dont <strong>${dupSum.eb_vs_fg_groups}</strong> chevauchement(s) Enable Banking / Finanzguru) —
           <strong>${dupSum.suggested_deletions}</strong> doublon(s) pré-sélectionné(s).
-          Les catégories des lignes Finanzguru supprimées sont automatiquement transférées si la ligne Enable Banking gardée est non catégorisée.
+          ${dupSum.ignored_groups ? `<button class="btn btn-ghost btn-sm" id="btn-dup-restore" style="margin-left:6px;padding:2px 8px;">↺ Réafficher ${dupSum.ignored_groups} ignoré(s)</button>` : ""}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${reviewGroupKeys.length ? `<button class="btn btn-secondary btn-sm" id="btn-dup-dismiss-review">✓ Valider les ${reviewGroupKeys.length} "À vérifier" comme non-doublons</button>` : ""}
           <button class="btn btn-secondary btn-sm" id="btn-dup-select-fg">☑ Cocher tous les Finanzguru</button>
           <button class="btn btn-ghost btn-sm" id="btn-dup-uncheck-all">☐ Tout décocher</button>
           <button class="btn btn-danger btn-sm" id="btn-dup-delete-selected">🗑 Supprimer les doublons cochés</button>
@@ -710,7 +712,10 @@ async function renderTransactions() {
               <strong>${esc(g.booking_date)}</strong> • <span class="badge">${esc(g.account_name)}</span> •
               <strong class="${g.amount >= 0 ? "positive" : "negative"}">${g.amount >= 0 ? "+" : ""}${fmtEur(g.amount)}</strong>
             </div>
-            ${kindLabel(g.kind)}
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              ${kindLabel(g.kind)}
+              <button class="btn btn-secondary btn-sm btn-dup-not-dup" data-group-key="${esc(g.group_key)}">✓ Pas un doublon</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table style="font-size:0.83rem;">
@@ -753,7 +758,10 @@ async function renderTransactions() {
         </div>`
         )
         .join("")}`
-    : `<div class="muted" style="text-align:center;padding:32px;">✅ Aucun doublon détecté (aucune paire même compte + même date + même montant) !</div>`;
+    : `<div class="muted" style="text-align:center;padding:32px;">
+        ✅ Aucun doublon en attente !
+        ${dupSum.ignored_groups ? `<div style="margin-top:10px;"><button class="btn btn-ghost btn-sm" id="btn-dup-restore">↺ Réafficher les ${dupSum.ignored_groups} groupe(s) marqués « Pas un doublon »</button></div>` : ""}
+      </div>`;
 
   const listViewHtml = `
     <div class="section-header" style="margin-bottom:10px;">
@@ -893,6 +901,24 @@ async function renderTransactions() {
     document.querySelectorAll(".dup-del-chk").forEach((chk) => {
       chk.checked = false;
     });
+  });
+  document.querySelectorAll(".btn-dup-not-dup").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api.txDismissDuplicates([btn.dataset.groupKey]);
+      toast("Marqué comme « Pas un doublon » (ne sera plus proposé).", "success");
+      renderTransactions();
+    });
+  });
+  document.getElementById("btn-dup-dismiss-review")?.addEventListener("click", async () => {
+    if (!reviewGroupKeys.length) return;
+    await api.txDismissDuplicates(reviewGroupKeys);
+    toast(`${reviewGroupKeys.length} groupe(s) marqués comme non-doublons.`, "success");
+    renderTransactions();
+  });
+  document.getElementById("btn-dup-restore")?.addEventListener("click", async () => {
+    await api.txRestoreDuplicates();
+    toast("Groupes ignorés réaffichés.", "info");
+    renderTransactions();
   });
   document.getElementById("btn-dup-delete-selected")?.addEventListener("click", async () => {
     const deleteIds = [];
