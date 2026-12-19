@@ -223,6 +223,12 @@ export function renderAmortizationChart(yearly) {
   );
 
   const labelStep = Math.max(1, Math.ceil(yearly.length / 7));
+  const vGrid = pts
+    .map((p, i) => {
+      const major = i % labelStep === 0 || i === pts.length - 1;
+      return `<line x1="${p.x.toFixed(1)}" y1="${padT}" x2="${p.x.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="var(--border)" stroke-dasharray="2 3" opacity="${major ? "0.75" : "0.35"}" />`;
+    })
+    .join("");
   const xLabels = pts
     .filter((_, i) => i % labelStep === 0 || i === pts.length - 1)
     .map((p) => `<text x="${p.x}" y="${h - 6}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${p.year}</text>`)
@@ -236,6 +242,7 @@ export function renderAmortizationChart(yearly) {
           <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.02" />
         </linearGradient>
       </defs>
+      ${vGrid}
       ${grid}
       <path d="${areaPath}" fill="url(#loanGrad)" />
       <path d="${linePath}" fill="none" stroke="#3b82f6" stroke-width="2.5" />
@@ -903,17 +910,20 @@ export function renderLoanComparisonChart(simData) {
 
   let dots = "";
   let xLabels = "";
+  let vGrid = "";
   const step = Math.max(1, Math.ceil(allYears.length / 8));
   allYears.forEach((yr, i) => {
     const bp = basePts[i];
     const sp = simPts[i];
+    const major = i % step === 0 || i === allYears.length - 1;
+    vGrid += `<line x1="${sp.x.toFixed(1)}" y1="${padT}" x2="${sp.x.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="var(--border)" stroke-dasharray="2 3" opacity="${major ? "0.75" : "0.35"}" />`;
     const diff = Math.max(0, bp.v - sp.v);
     const tip = `Fin ${yr} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)} (écart : -${fmtEur(diff)})`;
     dots += `
       <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="3.2" fill="#10b981" stroke="var(--card)" stroke-width="1">
         <title>${escSvg(tip)}</title>
       </circle>`;
-    if (i % step === 0 || i === allYears.length - 1) {
+    if (major) {
       xLabels += `<text x="${sp.x.toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${yr}</text>`;
     }
   });
@@ -926,6 +936,7 @@ export function renderLoanComparisonChart(simData) {
           <stop offset="100%" stop-color="#10b981" stop-opacity="0.02" />
         </linearGradient>
       </defs>
+      ${vGrid}
       ${grid}
       ${fixedMarker}
       <path d="${simArea}" fill="url(#loanSimGrad)" />
