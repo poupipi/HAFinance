@@ -570,8 +570,11 @@ def list_transactions(
         clauses.append("t.account_id = ?")
         params.append(account_id)
     if category_id is not None:
-        clauses.append("t.category_id = ?")
-        params.append(category_id)
+        if category_id == 0:
+            clauses.append("t.category_id IS NULL")
+        else:
+            clauses.append("t.category_id = ?")
+            params.append(category_id)
     eff_period = (period or month or "").strip()
     if len(eff_period) == 4 and eff_period.isdigit():
         clauses.append("substr(t.booking_date, 1, 4) = ?")

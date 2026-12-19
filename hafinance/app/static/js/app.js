@@ -12,6 +12,7 @@ const state = {
     exclude_transfers: true,
     exclude_investments: false,
   },
+  analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, amount }
   txViewMode: "list", // "list" | "categories" | "duplicates"
   txFilters: {
     account_id: "",
@@ -991,10 +992,16 @@ async function renderAnalytics() {
   actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-an-reset">↺ Réinitialiser filtres</button>`;
   document.getElementById("btn-an-reset")?.addEventListener("click", () => {
     state.analyticsFilters = { period: "12m", account_id: "", exclude_transfers: true, exclude_investments: false };
+    state.analyticsSelectedSeg = null;
     renderAnalytics();
   });
 
-  const [data, accounts] = await Promise.all([api.analytics(state.analyticsFilters), api.accounts()]);
+  const [data, accounts, categories] = await Promise.all([
+    api.analytics(state.analyticsFilters),
+    api.accounts(),
+    api.categories(),
+  ]);
+  state.categories = categories;
   const f = state.analyticsFilters;
   const s = data.summary;
 
@@ -1095,7 +1102,8 @@ async function renderAnalytics() {
           <strong class="negative">-${fmtEur(data.expenses.total)}</strong>
         </div>
       </div>
-      ${renderGroupedStackedBarChart(data.months, data.income, data.expenses)}
+      <div id="an-chart-wrap">${renderGroupedStackedBarChart(data.months, data.income, data.expenses, state.analyticsSelectedSeg)}</div>
+      <div id="an-drilldown-panel" class="${state.analyticsSelectedSeg ? "an-drill-panel" : "hidden"}"></div>
     </div>
 
     <div class="grid-2">
@@ -1110,11 +1118,153 @@ async function renderAnalytics() {
     </div>
   `;
 
+  const loadSegmentPanel = async (seg) => {
+    const panel = document.getElementById("an-drilldown-panel");
+    const chartWrap = document.getElementById("an-chart-wrap");
+    if (!panel) return;
+
+    state.analyticsSelectedSeg = seg;
+    if (chartWrap) {
+      chartWrap.innerHTML = renderGroupedStackedBarChart(data.months, data.income, data.expenses, seg);
+      bindChartSegmentClicks();
+    }
+
+    if (!seg) {
+      panel.className = "hidden";
+      panel.innerHTML = "";
+      return;
+    }
+
+    panel.className = "an-drill-panel";
+    panel.innerHTML = `<div class="muted" style="padding:14px;">Chargement des opérations de <strong>${esc(seg.catName)}</strong> (${esc(seg.month)})...</div>`;
+
+    try {
+      const txResp = await api.transactions({
+        period: seg.month,
+        direction: seg.dir,
+        category_id: seg.catId,
+        account_id: state.analyticsFilters.account_id,
+        sort: "amount_desc",
+        limit: 200,
+      });
+
+      const items = txResp.items || [];
+      const totalAmt = seg.dir === "income" ? txResp.summary.total_income : txResp.summary.total_expenses;
+      const rows = items.length
+        ? items
+            .map((t) => {
+              const catSelectOpts = categories
+                .map((c) => `<option value="${c.id}" ${c.id === t.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+                .join("");
+              return `
+            <tr>
+              <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+              <td><span class="badge">${esc(t.account_name)}</span></td>
+              <td>
+                <div style="font-weight:600;">${esc(t.counterparty || "—")}</div>
+                <div class="muted" style="font-size:0.77rem;max-width:360px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</div>
+              </td>
+              <td>
+                <select class="an-panel-cat-sel" data-tx-id="${t.id}" style="min-width:155px;padding:4px 6px;">${catSelectOpts}</select>
+              </td>
+              <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:700;">
+                ${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}
+              </td>
+            </tr>`;
+            })
+            .join("")
+        : `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px;">Aucune opération trouvée dans ce segment.</td></tr>`;
+
+      panel.innerHTML = `
+        <div class="section-header" style="margin-bottom:10px;">
+          <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
+            <span class="dot" style="background:${esc(seg.catColor)};width:12px;height:12px;"></span>
+            <h3 style="margin:0;">${esc(seg.catName)} — ${esc(seg.month)}</h3>
+            <span class="badge">${seg.dir === "income" ? "Revenus" : "Dépenses"}</span>
+            <span class="badge">${txResp.total} op.</span>
+            <strong class="${seg.dir === "income" ? "positive" : "negative"}">
+              ${seg.dir === "income" ? "+" : "-"}${fmtEur(totalAmt)}
+            </strong>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" id="btn-an-open-tx">Ouvrir dans Transactions →</button>
+            <button class="btn btn-ghost btn-sm" id="btn-an-close-panel">✕ Fermer</button>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie (modifiable)</th><th class="num">Montant</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+
+      document.getElementById("btn-an-close-panel")?.addEventListener("click", () => loadSegmentPanel(null));
+      document.getElementById("btn-an-open-tx")?.addEventListener("click", () => {
+        state.txFilters = {
+          account_id: state.analyticsFilters.account_id,
+          category_id: seg.catId === "0" ? "" : seg.catId,
+          period: seg.month,
+          search: "",
+          direction: seg.dir,
+          min_amount: "",
+          max_amount: "",
+          sort: "amount_desc",
+          limit: 100,
+          offset: 0,
+        };
+        state.txViewMode = "list";
+        switchTab("transactions");
+      });
+
+      panel.querySelectorAll(".an-panel-cat-sel").forEach((sel) => {
+        sel.addEventListener("change", async (e) => {
+          await api.updateTxCategory(e.target.dataset.txId, e.target.value);
+          toast("Catégorie mise à jour — graphique recalculé !", "success");
+          renderAnalytics();
+        });
+      });
+    } catch (err) {
+      panel.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+    }
+  };
+
+  const bindChartSegmentClicks = () => {
+    document.querySelectorAll(".an-seg-rect").forEach((rect) => {
+      rect.addEventListener("click", () => {
+        const seg = {
+          month: rect.dataset.month,
+          dir: rect.dataset.dir,
+          catId: rect.dataset.catId,
+          catName: rect.dataset.catName,
+          catColor: rect.dataset.catColor,
+          amount: Number(rect.dataset.amount || 0),
+        };
+        // Clicking the already selected segment toggles it closed
+        if (
+          state.analyticsSelectedSeg &&
+          state.analyticsSelectedSeg.month === seg.month &&
+          state.analyticsSelectedSeg.dir === seg.dir &&
+          state.analyticsSelectedSeg.catName === seg.catName
+        ) {
+          loadSegmentPanel(null);
+        } else {
+          loadSegmentPanel(seg);
+        }
+      });
+    });
+  };
+
+  bindChartSegmentClicks();
+  if (state.analyticsSelectedSeg) {
+    loadSegmentPanel(state.analyticsSelectedSeg);
+  }
+
   const refresh = () => {
     state.analyticsFilters.period = document.getElementById("an-period").value;
     state.analyticsFilters.account_id = document.getElementById("an-account").value;
     state.analyticsFilters.exclude_transfers = document.getElementById("an-ex-transfers").checked;
     state.analyticsFilters.exclude_investments = document.getElementById("an-ex-investments").checked;
+    state.analyticsSelectedSeg = null;
     renderAnalytics();
   };
   ["an-period", "an-account", "an-ex-transfers", "an-ex-investments"].forEach((id) => {

@@ -255,7 +255,7 @@ export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur c
   `;
 }
 
-export function renderGroupedStackedBarChart(months, incomeSeries, expensesSeries) {
+export function renderGroupedStackedBarChart(months, incomeSeries, expensesSeries, selectedSeg = null) {
   if (!months || !months.length) {
     return `<div class="muted" style="padding:36px;text-align:center;">Aucune donnée sur cette période.</div>`;
   }
@@ -291,8 +291,11 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
 
   const showTopLabels = months.length <= 14;
   const xStep = Math.max(1, Math.ceil(months.length / 12));
+  const hasSelection = Boolean(selectedSeg);
 
-  const drawStack = (barData, x, dirLabel, topColor) => {
+  const escAttr = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+
+  const drawStack = (barData, x, dirKey, dirLabel, topColor) => {
     if (!barData || !barData.total) return "";
     let out = "";
     let currentY = padT + chartH;
@@ -301,10 +304,27 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       if (segH <= 0.3) return;
       currentY -= segH;
       const pct = barData.total > 0 ? ((seg.amount / barData.total) * 100).toFixed(1) : "0";
+      const isSelected =
+        hasSelection &&
+        selectedSeg.month === barData.month &&
+        selectedSeg.dir === dirKey &&
+        selectedSeg.catName === seg.name;
+      const opacity = hasSelection ? (isSelected ? "1" : "0.52") : "1";
+      const stroke = isSelected ? "#ffffff" : "var(--card)";
+      const strokeW = isSelected ? "2" : "0.7";
+      const catIdVal = seg.category_id === null || seg.category_id === undefined ? "0" : String(seg.category_id);
+
       out += `
-        <rect x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, segH).toFixed(1)}"
-          fill="${seg.color || "#3b82f6"}" stroke="var(--card)" stroke-width="0.7" rx="1.5">
-          <title>${barData.month} • ${dirLabel} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%)</title>
+        <rect class="an-seg-rect"
+          data-month="${escAttr(barData.month)}"
+          data-dir="${dirKey}"
+          data-cat-id="${catIdVal}"
+          data-cat-name="${escAttr(seg.name)}"
+          data-cat-color="${escAttr(seg.color || "#3b82f6")}"
+          data-amount="${seg.amount}"
+          x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, segH).toFixed(1)}"
+          fill="${seg.color || "#3b82f6"}" stroke="${stroke}" stroke-width="${strokeW}" opacity="${opacity}" rx="1.5">
+          <title>${barData.month} • ${dirLabel} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%) — Cliquer pour voir les transactions</title>
         </rect>`;
     });
     if (showTopLabels && barData.total > 0) {
@@ -320,10 +340,9 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
     const xInc = cx - gap / 2 - barW;
     const xExp = cx + gap / 2;
 
-    barsSvg += drawStack(incByMonth[m], xInc, "Revenus", "#10b981");
-    barsSvg += drawStack(expByMonth[m], xExp, "Dépenses", "#f87171");
+    barsSvg += drawStack(incByMonth[m], xInc, "income", "Revenus", "#10b981");
+    barsSvg += drawStack(expByMonth[m], xExp, "expense", "Dépenses", "#f87171");
 
-    // Subtle colored baseline markers (green under income bar, red under expense bar)
     barsSvg += `<rect x="${xInc.toFixed(1)}" y="${(padT + chartH + 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1" fill="#10b981" opacity="0.85" />`;
     barsSvg += `<rect x="${xExp.toFixed(1)}" y="${(padT + chartH + 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1" fill="#ef4444" opacity="0.85" />`;
 
@@ -352,9 +371,10 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
       ${grid}
       ${barsSvg}
     </svg>
-    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin:6px 0 12px;">
+    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin:6px 0 12px;flex-wrap:wrap;">
       <span><span class="dot" style="background:#10b981"></span> Barre gauche : <strong>Revenus</strong></span>
       <span><span class="dot" style="background:#ef4444"></span> Barre droite : <strong>Dépenses</strong></span>
+      <span>💡 <em>Clique sur un segment pour afficher ses transactions ci-dessous</em></span>
     </div>
     <div style="display:flex;flex-direction:column;gap:8px;">
       <div>

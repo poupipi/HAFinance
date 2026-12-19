@@ -443,6 +443,25 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
 .loading-state { padding: 48px; text-align: center; color: var(--text-muted); }
 
+.an-seg-rect {
+  cursor: pointer;
+  transition: opacity 0.15s ease, filter 0.15s ease;
+}
+.an-seg-rect:hover {
+  filter: brightness(1.2);
+  opacity: 1 !important;
+}
+.an-drill-panel {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  animation: fadeSlideIn 0.18s ease-out;
+}
+@keyframes fadeSlideIn {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 @media (max-width: 920px) {
   .sidebar { display: none; }
   .mobile-nav { display: flex; }
