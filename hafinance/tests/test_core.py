@@ -847,6 +847,95 @@ def test_duplicate_detection_prefers_enable_banking_and_preserves_category(
         assert len(client.get("/api/rules").json()) > 0
 
 
+def test_recurring_mortgage_cross_source_and_fixed_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+    from datetime import date, timedelta
+
+    test_db = Database(tmp_path / "mortgage_fixed.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    today = date.today()
+    months_ago = lambda n: (today.replace(day=15) - timedelta(days=30 * n)).isoformat()
+
+    with test_db.session() as conn:
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 3000, '2026-01-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+        log_id = conn.execute("SELECT id FROM categories WHERE name = 'Logement & Crédit'").fetchone()["id"]
+        inv_id = conn.execute("SELECT id FROM categories WHERE name = 'Épargne & Investissement'").fetchone()["id"]
+        gro_id = conn.execute("SELECT id FROM categories WHERE name = 'Courses & Alimentation'").fetchone()["id"]
+        sal_id = conn.execute("SELECT id FROM categories WHERE name = 'Salaire & Revenus'").fetchone()["id"]
+
+        rows = [
+            # Old Finanzguru mortgage installment at lower tariff (counterparty='ING')
+            ("m1", months_ago(5), -2030.63, "ING", "Ing-diba Ag 1111222233 Zinsen 1321,63 Tilgung 709,00", log_id),
+            ("m2", months_ago(4), -2030.63, "ING", "Ing-diba Ag 1111222233 Zinsen 1319,63 Tilgung 711,00", log_id),
+            # Tariff increase still under Finanzguru
+            ("m3", months_ago(3), -2525.42, "ING", "Ing-diba Ag 1111222233 Zinsen 1316,24 Tilgung 1209,18", log_id),
+            # Recent Enable Banking installments under account-holder name instead of 'ING'
+            ("m4", months_ago(2), -2525.42, "Max Mustermann", "ING-DIBA AG 1111222233 ZINSEN 1312,83 TILGUNG 1212,59", log_id),
+            ("m5", months_ago(1), -2525.42, "Max Mustermann", "ING-DIBA AG 1111222233 ZINSEN 1309,41 TILGUNG 1216,01", log_id),
+            # Separate ING ETF Sparplan (must NOT merge into mortgage!)
+            ("e1", months_ago(2), -300.00, "ING", "Sparplan ISIN IE00B4L5Y983", inv_id),
+            ("e2", months_ago(1), -300.00, "ING", "Sparplan ISIN IE00B4L5Y983", inv_id),
+            # Variable grocery purchase in last month
+            ("g1", months_ago(1), -45.20, "Kaufland", "VISA Debit", gro_id),
+            # Recurring income across 2 months
+            ("s1", months_ago(2), 3500.00, "Employer GmbH", "Lohn/Gehalt", sal_id),
+            ("s2", months_ago(1), 3500.00, "Employer GmbH", "Lohn/Gehalt", sal_id),
+        ]
+        for h, dt, amt, cp, desc, cid in rows:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc_id, h, dt, amt, cp, desc, cid),
+            )
+
+    with TestClient(main_mod.app) as client:
+        ov = client.get("/api/recurring?months=12").json()
+        mortgage_props = [p for p in ov["proposals"] if p["match_pattern"] == "ing-diba darlehen"]
+        assert len(mortgage_props) == 1
+        mp = mortgage_props[0]
+        assert mp["occurrences"] == 5
+        assert mp["expected_amount"] == 2525.42
+
+        # Confirm the mortgage
+        conf = client.post(
+            "/api/recurring/confirm",
+            json={
+                "name": "Crédit maison ING",
+                "match_pattern": mp["match_pattern"],
+                "frequency": "monthly",
+                "expected_amount": mp["expected_amount"],
+                "category_id": mp["suggested_category_id"],
+                "last_date": mp["last_date"],
+                "occurrences": mp["occurrences"],
+            },
+        ).json()
+        rec_id = conf["item"]["id"]
+
+        # Verify ALL 5 mortgage installments (old tariff + new tariff + both counterparties) are marked fixed!
+        tx_fixed = client.get("/api/transactions?fixed_filter=fixed&direction=expense").json()
+        assert tx_fixed["total"] == 5
+        assert all("1111222233" in t["description"] for t in tx_fixed["items"])
+
+        # Verify single-month filter still detects fixed income + fixed mortgage, while variable shows Kaufland + unconfirmed ETF
+        last_month = months_ago(1)[:7]
+        m_fixed = client.get(f"/api/transactions?period={last_month}&fixed_filter=fixed").json()
+        assert m_fixed["total"] == 2  # 1 mortgage + 1 salary
+        m_var = client.get(f"/api/transactions?period={last_month}&fixed_filter=variable").json()
+        assert m_var["total"] == 2  # Kaufland + unconfirmed ETF
+
+        # Verify PATCH /api/recurring/{id} lets user customize match_pattern (e.g. by contract number)
+        patched = client.patch(f"/api/recurring/{rec_id}", json={"match_pattern": "1111222233"}).json()
+        assert patched["match_pattern"] == "1111222233"
+        tx_fixed_after = client.get("/api/transactions?fixed_filter=fixed&direction=expense").json()
+        assert tx_fixed_after["total"] == 5
+
+
 
 
 

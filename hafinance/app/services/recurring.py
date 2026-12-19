@@ -63,13 +63,40 @@ PREFERRED_CONTRACT_WORDS = (
 )
 
 
+_UMLAUT_MAP = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\b(?:gmbh|ggmbh|ag|kg|ohg|ug|mbh|co|e\s*v|a\s*g|s\s*a|s\s*a\s*r\s*l|sarl|sas|limited|ltd|inc|stadtkasse)\b",
+    re.IGNORECASE,
+)
+
+
+def _fold_text(text: str) -> str:
+    return (text or "").lower().translate(_UMLAUT_MAP)
+
+
 def normalize_merchant_key(counterparty: str, description: str = "") -> str:
+    cp_fold = _fold_text(counterparty)
+    desc_fold = _fold_text(description)
+    combined = f"{cp_fold} {desc_fold}"
+
+    # Canonicalize mortgage / loan installments whose counterparty drifts between bank exports
+    # (e.g. Finanzguru 'ING' vs Enable Banking account-holder name, both having 'ING-DIBA AG ... ZINSEN ... TILGUNG')
+    if "ing-diba" in combined and any(
+        k in combined for k in ("zinsen", "tilgung", "darlehen", "baufinanzierung", "hypothek")
+    ):
+        return "ing-diba darlehen"
+    if "zinsen" in desc_fold and "tilgung" in desc_fold:
+        return "kredit darlehen"
+
     raw = (counterparty or "").strip() or (description or "").strip()
-    s = raw.lower()
+    s = _fold_text(raw)
+    if s.strip() == "1&1" or re.search(r"\b1&1\b", s):
+        return "1&1"
     s = re.sub(r"\b\d{2}[./-]\d{2}[./-]\d{2,4}\b", " ", s)
     s = re.sub(r"\d+", " ", s)
-    s = re.sub(r"[^a-zäöüßéèêàâôûîç\s&-]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"[^a-z\s&-]", " ", s)
+    s = _LEGAL_SUFFIX_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -")
     return s[:42]
 
 
@@ -247,11 +274,16 @@ class RecurringService:
             base, target_amt = parse_match_pattern(row["match_pattern"])
             if not base:
                 continue
-            name_match = base == merchant_key or base in merchant_key or merchant_key in base
+            norm_base = normalize_merchant_key(base) or _fold_text(base)
+            name_match = (
+                norm_base == merchant_key
+                or norm_base in merchant_key
+                or merchant_key in norm_base
+                or base == merchant_key
+            )
             if not name_match:
                 continue
             if target_amt is None:
-                # Legacy/merchant-wide pattern covers all amounts if expected_amount is close or ignored
                 if row["status"] == "ignored":
                     return True
                 exp = abs(float(row.get("expected_amount") or 0.0))
@@ -309,7 +341,22 @@ class RecurringService:
                 continue
             grouped[key].append(tx)
 
-        # Refresh live stats on confirmed items (respecting amount bucket when split!)
+        # Refresh live stats on confirmed items (using full debit history so tariff increases
+        # and earlier installments are all visible!)
+        all_debit_txs = self._load_debit_transactions(since_date=None) if yearly_cutoff_str else txs
+        grouped_all: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for tx in all_debit_txs:
+            k_all = normalize_merchant_key(tx["counterparty"], tx["description"])
+            if len(k_all) >= 3:
+                grouped_all[k_all].append(tx)
+
+        confirmed_base_counts: Counter[str] = Counter()
+        for it in saved_rows:
+            if it["status"] == "confirmed":
+                bp, _ = parse_match_pattern(it["match_pattern"])
+                if bp:
+                    confirmed_base_counts[normalize_merchant_key(bp) or bp] += 1
+
         confirmed: list[dict[str, Any]] = []
         archived: list[dict[str, Any]] = []
         ignored: list[dict[str, Any]] = []
@@ -318,14 +365,25 @@ class RecurringService:
                 ignored.append(item)
                 continue
             base_pat, target_amt = parse_match_pattern(item["match_pattern"])
-            matched = grouped.get(base_pat) or [
-                t for t in txs if base_pat in f"{t['counterparty']} {t['description']}".lower()
-            ]
+            norm_pat = normalize_merchant_key(base_pat) or base_pat
+            has_sibling = confirmed_base_counts.get(norm_pat, 0) > 1
+            item_cat_id = item.get("category_id")
+
+            candidates = list(grouped_all.get(norm_pat, []))
+            if not candidates:
+                bp_fold = _fold_text(base_pat)
+                candidates = [
+                    t for t in all_debit_txs
+                    if bp_fold in _fold_text(f"{t['counterparty']} {t['description']}")
+                ]
             if target_amt is not None:
                 matched = [
-                    t for t in matched
-                    if abs(abs(float(t["amount"])) - target_amt) <= max(2.0, target_amt * 0.20)
+                    t for t in candidates
+                    if abs(abs(float(t["amount"])) - target_amt) <= max(2.0, target_amt * 0.25)
+                    or (not has_sibling and item_cat_id is not None and t.get("category_id") == item_cat_id)
                 ]
+            else:
+                matched = candidates
             if matched:
                 last_d = matched[-1]["booking_date"][:10]
                 item["last_date"] = last_d
@@ -567,60 +625,113 @@ class RecurringService:
     def classify_fixed_transactions(self, tx_rows: list[dict[str, Any]]) -> dict[int, str]:
         """Map transaction IDs -> fixed contract/income label.
 
-        - Debits (< 0): matched against confirmed recurring_items (active or archived).
-        - Credits (> 0): matched as fixed income if recurring (>= 2 distinct months with
-          consistent amount, or matches regular salary/benefit keywords).
+        - Debits (< 0): matched against confirmed recurring_items (active or archived),
+          with normalized merchant keys and tariff-increase tolerance when no sibling
+          contract shares the same merchant.
+        - Credits (> 0): matched as fixed income using DB-wide recurring income history
+          (>= 2 distinct months with consistent amount, or regular salary/benefit keywords),
+          excluding internal transfers and merchant refunds/returns.
         """
         fixed_map: dict[int, str] = {}
         with self.db.session() as conn:
             confirmed_items = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT name, match_pattern, expected_amount FROM recurring_items WHERE status = 'confirmed'"
+                    "SELECT name, match_pattern, expected_amount, category_id FROM recurring_items WHERE status = 'confirmed'"
+                ).fetchall()
+            ]
+            # Compute recurring income keys across full DB so single-month filters stay accurate
+            all_pos_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                           COALESCE(c.kind, 'expense') AS cat_kind,
+                           COALESCE(c.name, '') AS cat_name
+                    FROM transactions t
+                    LEFT JOIN categories c ON t.category_id = c.id
+                    WHERE t.amount > 0
+                      AND COALESCE(c.kind, 'expense') != 'transfer'
+                    """
                 ).fetchall()
             ]
 
-        parsed_items = []
+        parsed_items: list[tuple[str, str, str, float | None, int | None]] = []
+        base_counts: Counter[str] = Counter()
         for item in confirmed_items:
             base_pat, target_amt = parse_match_pattern(item["match_pattern"])
             if base_pat:
-                parsed_items.append((item["name"], base_pat, target_amt))
+                norm_pat = normalize_merchant_key(base_pat) or base_pat
+                bp_fold = _fold_text(base_pat)
+                parsed_items.append((item["name"], bp_fold, norm_pat, target_amt, item.get("category_id")))
+                base_counts[norm_pat] += 1
 
-        # Group positive (income) transactions by merchant to detect recurring salaries/benefits
+        salary_re = re.compile(
+            r"gehalt|lohn|salaire|entgelt|kindergeld|elterngeld|bayerngeld|familienkasse|rente|pension|besoldung",
+            re.IGNORECASE,
+        )
+        refund_cat_re = re.compile(r"remboursement|retour|refund", re.IGNORECASE)
+
+        # Identify recurring positive income keys DB-wide
         income_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        salary_re = re.compile(r"gehalt|lohn|salaire|entgelt|kindergeld|elterngeld|rente|pension|besoldung", re.IGNORECASE)
+        for pr in all_pos_rows:
+            if refund_cat_re.search(pr.get("cat_name") or ""):
+                continue
+            nk = normalize_merchant_key(pr.get("counterparty") or "", pr.get("description") or "")
+            if len(nk) >= 3:
+                income_by_key[nk].append(pr)
 
-        for tx in tx_rows:
-            tid = tx["id"]
-            amt = float(tx["amount"])
-            cp = tx.get("counterparty") or ""
-            desc = tx.get("description") or ""
-            combined_low = f"{cp} {desc}".lower()
-            norm_key = normalize_merchant_key(cp, desc)
-
-            if amt < 0:
-                abs_amt = abs(amt)
-                for name, base_pat, target_amt in parsed_items:
-                    if base_pat in norm_key or base_pat in combined_low:
-                        if target_amt is None or abs(abs_amt - target_amt) <= max(2.0, target_amt * 0.25):
-                            fixed_map[tid] = name
-                            break
-            elif amt > 0:
-                if salary_re.search(combined_low):
-                    fixed_map[tid] = "Revenu régulier"
-                elif len(norm_key) >= 3:
-                    income_by_key[norm_key].append(tx)
-
+        recurring_income_keys: dict[str, str] = {}
         for key, items in income_by_key.items():
             months = {str(it["booking_date"])[:7] for it in items}
             if len(months) >= 2:
                 amts = [float(it["amount"]) for it in items]
                 med = statistics.median(amts)
                 if med > 0:
-                    consistent = sum(1 for a in amts if abs(a - med) / med <= 0.25)
+                    consistent = sum(1 for a in amts if abs(a - med) / med <= 0.30)
                     if consistent >= 2:
-                        for it in items:
-                            fixed_map[it["id"]] = f"Revenu régulier ({(it.get('counterparty') or key)[:30]})"
+                        sample_cp = (items[-1].get("counterparty") or key)[:30]
+                        recurring_income_keys[key] = f"Revenu régulier ({sample_cp})"
+
+        for tx in tx_rows:
+            tid = tx["id"]
+            amt = float(tx["amount"])
+            cp = tx.get("counterparty") or ""
+            desc = tx.get("description") or ""
+            combined_fold = _fold_text(f"{cp} {desc}")
+            norm_key = normalize_merchant_key(cp, desc)
+            cat_kind = tx.get("category_kind") or tx.get("cat_kind") or "expense"
+            cat_name = tx.get("category_name") or tx.get("cat_name") or ""
+
+            if cat_kind == "transfer":
+                continue
+
+            if amt < 0:
+                abs_amt = abs(amt)
+                tx_cat_id = tx.get("category_id")
+                for name, bp_fold, norm_pat, target_amt, item_cat_id in parsed_items:
+                    is_match = (
+                        norm_pat == norm_key
+                        or (len(norm_pat) >= 3 and norm_pat in norm_key)
+                        or (len(bp_fold) >= 3 and bp_fold in combined_fold)
+                    )
+                    if not is_match:
+                        continue
+                    has_sibling = base_counts[norm_pat] > 1
+                    if (
+                        target_amt is None
+                        or abs(abs_amt - target_amt) <= max(2.0, target_amt * 0.25)
+                        or (not has_sibling and item_cat_id is not None and tx_cat_id == item_cat_id)
+                    ):
+                        fixed_map[tid] = name
+                        break
+            elif amt > 0:
+                if refund_cat_re.search(cat_name):
+                    continue
+                if salary_re.search(combined_fold):
+                    fixed_map[tid] = "Revenu régulier"
+                elif norm_key in recurring_income_keys:
+                    fixed_map[tid] = recurring_income_keys[norm_key]
 
         return fixed_map
 
@@ -749,3 +860,31 @@ class RecurringService:
         with self.db.session() as conn:
             cur = conn.execute("DELETE FROM recurring_items WHERE id = ?", (item_id,))
             return cur.rowcount > 0
+
+    def update_item(
+        self,
+        item_id: int,
+        name: str | None = None,
+        match_pattern: str | None = None,
+        frequency: str | None = None,
+        expected_amount: float | None = None,
+    ) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM recurring_items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return None
+            new_name = (name or row["name"]).strip()
+            new_pat = (match_pattern or row["match_pattern"]).strip().lower()
+            new_freq = frequency if frequency in FREQUENCY_FACTORS else row["frequency"]
+            new_amt = round(abs(float(expected_amount)), 2) if expected_amount is not None else float(row["expected_amount"])
+            new_monthly = compute_monthly_equivalent(new_amt, new_freq)
+            conn.execute(
+                """
+                UPDATE recurring_items
+                SET name = ?, match_pattern = ?, frequency = ?, expected_amount = ?, monthly_equivalent = ?
+                WHERE id = ?
+                """,
+                (new_name, new_pat, new_freq, new_amt, new_monthly, item_id),
+            )
+            updated = conn.execute("SELECT * FROM recurring_items WHERE id = ?", (item_id,)).fetchone()
+            return dict(updated) if updated else None

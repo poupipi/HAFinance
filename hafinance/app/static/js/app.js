@@ -345,6 +345,7 @@ async function renderRecurring() {
         <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
         <td class="num muted">${fmtEur(r.monthly_equivalent)}/mois</td>
         <td class="num" style="white-space:nowrap;">
+          <button class="btn btn-secondary btn-sm btn-rec-edit" data-id="${r.id}" data-name="${esc(r.name)}" data-pattern="${esc(r.match_pattern)}" title="Modifier le motif de détection (ex: numéro de contrat)">✏️</button>
           <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${r.id}" data-active="false" title="Marquer comme terminé / résilié">📦 Terminer</button>
           <button class="btn btn-danger btn-sm btn-rec-del" data-id="${r.id}">×</button>
         </td>
@@ -535,6 +536,23 @@ async function renderRecurring() {
       await api.recurringDelete(btn.dataset.id);
       toast("Entrée supprimée / restaurée.", "success");
       renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-edit").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nextPattern = window.prompt(
+        `Motif de détection pour "${btn.dataset.name}" (ex: numéro de contrat ou nom de marchand sans ::montant pour inclure les hausses de tarif) :`,
+        btn.dataset.pattern
+      );
+      if (!nextPattern || !nextPattern.trim() || nextPattern.trim() === btn.dataset.pattern) return;
+      try {
+        await api.recurringPatch(btn.dataset.id, { match_pattern: nextPattern.trim() });
+        toast(`Motif mis à jour : "${nextPattern.trim()}"`, "success");
+        renderRecurring();
+      } catch (err) {
+        toast(err.message, "error");
+      }
     });
   });
 
@@ -856,6 +874,11 @@ async function renderTransactions() {
           <option value="expense" ${state.txFilters.direction === "expense" ? "selected" : ""}>Dépenses uniquement (−)</option>
           <option value="income" ${state.txFilters.direction === "income" ? "selected" : ""}>Revenus uniquement (+)</option>
         </select>
+        <select id="tx-fixed-filter">
+          <option value="all" ${(state.txFilters.fixed_filter || "all") === "all" ? "selected" : ""}>Fixes & Variables (tous)</option>
+          <option value="fixed" ${state.txFilters.fixed_filter === "fixed" ? "selected" : ""}>🔁 Fixes uniquement (abos & revenus réguliers)</option>
+          <option value="variable" ${state.txFilters.fixed_filter === "variable" ? "selected" : ""}>⚡ Variables uniquement</option>
+        </select>
         <input type="number" step="0.01" min="0" id="tx-min-amt" placeholder="Montant min (€)" value="${esc(state.txFilters.min_amount)}" />
         <input type="number" step="0.01" min="0" id="tx-max-amt" placeholder="Montant max (€)" value="${esc(state.txFilters.max_amount)}" />
         <select id="tx-sort-filter">
@@ -888,6 +911,7 @@ async function renderTransactions() {
     state.txFilters.account_id = document.getElementById("tx-acc-filter").value;
     state.txFilters.category_id = document.getElementById("tx-cat-filter").value;
     state.txFilters.direction = document.getElementById("tx-dir-filter").value;
+    state.txFilters.fixed_filter = document.getElementById("tx-fixed-filter").value;
     state.txFilters.min_amount = document.getElementById("tx-min-amt").value;
     state.txFilters.max_amount = document.getElementById("tx-max-amt").value;
     state.txFilters.sort = document.getElementById("tx-sort-filter").value;
@@ -902,7 +926,7 @@ async function renderTransactions() {
     };
     renderTransactions();
   });
-  ["tx-period-filter", "tx-acc-filter", "tx-cat-filter", "tx-dir-filter", "tx-sort-filter"].forEach((id) => {
+  ["tx-period-filter", "tx-acc-filter", "tx-cat-filter", "tx-dir-filter", "tx-fixed-filter", "tx-sort-filter"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", applyFilter);
   });
   ["tx-search", "tx-min-amt", "tx-max-amt"].forEach((id) => {

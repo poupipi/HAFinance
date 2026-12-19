@@ -424,6 +424,27 @@ def ignore_recurring(payload: RecurringIgnorePayload) -> dict[str, Any]:
     )
 
 
+class RecurringPatchPayload(BaseModel):
+    name: str | None = None
+    match_pattern: str | None = None
+    frequency: str | None = None
+    expected_amount: float | None = None
+
+
+@app.patch("/api/recurring/{item_id}")
+def patch_recurring(item_id: int, payload: RecurringPatchPayload) -> dict[str, Any]:
+    updated = RecurringService(db).update_item(
+        item_id,
+        name=payload.name,
+        match_pattern=payload.match_pattern,
+        frequency=payload.frequency,
+        expected_amount=payload.expected_amount,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Dépense récurrente introuvable")
+    return updated
+
+
 @app.delete("/api/recurring/{item_id}")
 def delete_recurring(item_id: int) -> dict[str, Any]:
     deleted = RecurringService(db).delete_item(item_id)
