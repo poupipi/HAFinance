@@ -1714,7 +1714,7 @@ def refresh_market_prices() -> dict[str, Any]:
 # ------------------------------------------------------------------
 # File Imports (ING PDF, SG CTO CSV, Bank CSV, Finanzguru XLSX + Chunked Upload)
 # ------------------------------------------------------------------
-def _process_ing_depot_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str, Any]:
+def _process_ing_depot_csv_bytes(account_id: int | None, raw: bytes, fname: str) -> dict[str, Any]:
     safe_name = f"ing_depot_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
     (settings.imports_dir / safe_name).write_bytes(raw)
     res = import_ing_depot_csv(account_id, raw, filename=safe_name, database=db)
@@ -1726,7 +1726,7 @@ def _process_ing_depot_csv_bytes(account_id: int, raw: bytes, fname: str) -> dic
         status="success",
         items_imported=res["imported"],
         items_skipped=0,
-        message=f"{res['imported']} position(s) ETF ING importée(s) (Depotübersicht du {res['snapshot_date']}).",
+        message=f"{res['imported']} position(s) ETF ING -> {res['account_name']} (Depot {res.get('depot_number') or '?'}).",
     )
     return res
 
@@ -2018,7 +2018,7 @@ async def import_ing_pdfs(
 
 @app.post("/api/imports/ing-depot-csv")
 async def import_ing_depot_csv_endpoint(
-    account_id: int = Form(...),
+    account_id: int | None = Form(None),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
     try:
@@ -2131,17 +2131,17 @@ def chunk_upload_finalize(upload_id: str, payload: ChunkFinalizePayload) -> dict
         return _process_amazon_csv_bytes(raw, payload.filename)
     if payload.target == "categories_csv":
         return _process_categories_csv_bytes(raw)
+    if payload.target == "ing_depot_csv":
+        try:
+            return _process_ing_depot_csv_bytes(payload.account_id, raw, payload.filename)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"{payload.filename}: {exc}") from exc
     if payload.account_id is None:
         raise HTTPException(status_code=400, detail="account_id requis pour ce type d'import")
     if payload.target == "bank_csv":
         return _process_bank_csv_bytes(payload.account_id, raw, payload.filename)
     if payload.target == "sg_csv":
         return _process_sg_csv_bytes(payload.account_id, raw, payload.filename)
-    if payload.target == "ing_depot_csv":
-        try:
-            return _process_ing_depot_csv_bytes(payload.account_id, raw, payload.filename)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"{payload.filename}: {exc}") from exc
     if payload.target == "ing_pdf":
         try:
             res = _process_ing_pdf_bytes(payload.account_id, raw, payload.filename)

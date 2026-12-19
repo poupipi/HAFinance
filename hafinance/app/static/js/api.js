@@ -184,22 +184,24 @@ export const api = {
   refreshPrices: () => apiRequest("api/investments/prices/refresh", { method: "POST" }),
 
   importIngDepotCsv: (accountId, file) =>
-    uploadFileChunked(file, "ing_depot_csv", { account_id: Number(accountId) }),
+    uploadFileChunked(file, "ing_depot_csv", { account_id: accountId ? Number(accountId) : null }),
   importIngPdfs: async (accountId, files) => {
     let imported = 0;
     let skipped = 0;
+    const routed = [];
     const errors = [];
     for (const f of files) {
       try {
         const target = f.name.toLowerCase().endsWith(".csv") ? "ing_depot_csv" : "ing_pdf";
-        const r = await uploadFileChunked(f, target, { account_id: Number(accountId) });
+        const r = await uploadFileChunked(f, target, { account_id: accountId ? Number(accountId) : null });
         imported += r.imported || 0;
         skipped += r.skipped || 0;
+        if (r.account_name) routed.push(`${r.account_name} (${r.imported})`);
       } catch (err) {
         errors.push(`${f.name}: ${err.message}`);
       }
     }
-    return { imported, skipped, errors };
+    return { imported, skipped, routed, errors };
   },
   importSgCsv: (accountId, file) =>
     uploadFileChunked(file, "sg_csv", { account_id: Number(accountId) }),

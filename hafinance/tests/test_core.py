@@ -1101,6 +1101,30 @@ def test_ing_depot_csv_importer_and_reimport(tmp_path: Path, monkeypatch: pytest
         assert msci["quantity"] == 110.5
         assert msci["market_value"] == 11050.0
 
+        # Auto-routing by Depotnummer stored in account's iban field (without passing account_id)
+        child_acc = client.post(
+            "/api/accounts",
+            json={"name": "ING Enfant", "institution": "ING", "account_type": "investment", "iban": "9876543210"},
+        ).json()
+        child_csv = (
+            "Depotübersicht vom 19.12.2026 12:20\n"
+            "Kunde;Junior Mustermann\n"
+            "Depotnummer;9876543210\n\n"
+            "ISIN;Wertpapiername;Stück/Nominale;Einheitskennzeichen;Einstandskurs;Währung;"
+            "Einstandswert;Währung;Bewertungskurs;Währung;Zeit;Handelsplatz;Kurswert;Währung;"
+            "Gewinn/Verlust;Währung;Gewinn/Verlust (%)\n"
+            "IE00BK5BQT80;Vanguard FTSE All-World UCITS ETF;15;Stück;100,00;EUR;1.500,00;EUR;120,00;EUR;19.12.2026 11:00;Xetra;1.800,00;EUR;300,00;EUR;20,00\n"
+        ).encode("utf-8")
+        r_auto = client.post(
+            "/api/imports/ing-depot-csv",
+            files={"file": ("Depot_enfant.csv", child_csv, "text/csv")},
+        )
+        assert r_auto.status_code == 200
+        assert r_auto.json()["account_id"] == child_acc["id"]
+        assert r_auto.json()["account_name"] == "ING Enfant"
+        child_port = client.get(f"/api/investments/portfolio?account_id={child_acc['id']}").json()
+        assert child_port["total_value"] == 1800.0
+
 
 
 

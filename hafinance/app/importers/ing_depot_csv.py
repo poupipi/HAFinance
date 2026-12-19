@@ -47,8 +47,9 @@ def parse_ing_depot_csv(raw_bytes: bytes, filename: str = "") -> dict[str, Any]:
     if not lines:
         return {"snapshot_date": datetime.now(timezone.utc).date().isoformat(), "positions": []}
 
-    # Extract snapshot date from metadata header lines (e.g. "Depotübersicht vom 19.12.2026 12:18")
+    # Extract snapshot date & Depotnummer from metadata header lines
     snapshot_date = datetime.now(timezone.utc).date().isoformat()
+    depot_number = ""
     header_idx = -1
     for i, line in enumerate(lines[:30]):
         stripped = line.strip()
@@ -59,6 +60,10 @@ def parse_ing_depot_csv(raw_bytes: bytes, filename: str = "") -> dict[str, Any]:
             m_dt = SNAPSHOT_DATE_RE.search(stripped)
             if m_dt:
                 snapshot_date = parse_german_date(m_dt.group(1))
+        if low.startswith("depotnummer") or low.startswith('"depotnummer"'):
+            parts = re.split(r"[;,\t]", stripped, maxsplit=1)
+            if len(parts) == 2:
+                depot_number = re.sub(r"[^A-Za-z0-9]", "", parts[1]).strip()
         if low.startswith("isin;") or low.startswith('"isin";') or low.startswith("isin,"):
             header_idx = i
             break
@@ -70,7 +75,7 @@ def parse_ing_depot_csv(raw_bytes: bytes, filename: str = "") -> dict[str, Any]:
     delimiter = ";" if table_lines[0].count(";") >= table_lines[0].count(",") else ","
     rows = list(csv.reader(io.StringIO("\n".join(table_lines)), delimiter=delimiter))
     if len(rows) < 2:
-        return {"snapshot_date": snapshot_date, "positions": []}
+        return {"snapshot_date": snapshot_date, "depot_number": depot_number, "positions": []}
 
     raw_headers = rows[0]
     norm_headers = [_norm_col(h) for h in raw_headers]
@@ -159,30 +164,72 @@ def parse_ing_depot_csv(raw_bytes: bytes, filename: str = "") -> dict[str, Any]:
             }
         )
 
-    return {"snapshot_date": snapshot_date, "positions": positions}
+    return {"snapshot_date": snapshot_date, "depot_number": depot_number, "positions": positions}
+
+
+def _find_account_by_depot_number(conn, depot_number: str) -> dict[str, Any] | None:
+    if not depot_number or len(depot_number) < 5:
+        return None
+    target = re.sub(r"[^A-Za-z0-9]", "", depot_number).lower()
+    rows = conn.execute(
+        "SELECT id, name, iban, account_type FROM accounts WHERE account_type = 'investment' ORDER BY id ASC"
+    ).fetchall()
+    # 1. Exact match on iban/ref (normalized)
+    for r in rows:
+        norm_iban = re.sub(r"[^A-Za-z0-9]", "", r["iban"] or "").lower()
+        if norm_iban and norm_iban == target:
+            return dict(r)
+    # 2. Substring match on iban/ref or account name (e.g. IBAN containing depot number)
+    for r in rows:
+        norm_iban = re.sub(r"[^A-Za-z0-9]", "", r["iban"] or "").lower()
+        norm_name = re.sub(r"[^A-Za-z0-9]", "", r["name"] or "").lower()
+        if (norm_iban and target in norm_iban) or (norm_name and target in norm_name):
+            return dict(r)
+    return None
 
 
 def import_ing_depot_csv(
-    account_id: int,
+    account_id: int | None,
     raw_bytes: bytes,
     filename: str = "ing_depot.csv",
     database: Database | None = None,
 ) -> dict[str, Any]:
-    """Replace ING Depot CSV snapshot positions for `account_id` and seed latest prices."""
+    """Replace ING Depot CSV snapshot positions for the matched account and seed latest prices.
+
+    If `account_id` is None (Auto mode) or if the CSV's Depotnummer matches an investment account's
+    IBAN/Réf field, routes automatically to that exact account.
+    """
     d = database or default_db
     parsed = parse_ing_depot_csv(raw_bytes, filename=filename)
     positions = parsed["positions"]
     snapshot_date = parsed["snapshot_date"]
+    depot_number = parsed.get("depot_number") or ""
     now = utc_now_iso()
 
     if not positions:
         raise ValueError("Aucune position ETF/titre valide trouvée dans ce CSV ING.")
 
     with d.session() as conn:
+        matched_acc = _find_account_by_depot_number(conn, depot_number) if depot_number else None
+        if matched_acc is not None:
+            resolved_account_id = int(matched_acc["id"])
+            resolved_account_name = matched_acc["name"]
+        elif account_id is not None:
+            acc_row = conn.execute("SELECT id, name FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if not acc_row:
+                raise ValueError(f"Compte cible introuvable (id={account_id}).")
+            resolved_account_id = int(acc_row["id"])
+            resolved_account_name = acc_row["name"]
+        else:
+            raise ValueError(
+                f"Aucun compte Bourse ne correspond au Depotnummer '{depot_number or 'inconnu'}'. "
+                "Renseigne ce numéro dans le champ IBAN/Réf du compte ou sélectionne le compte cible."
+            )
+
         # Cleanly replace any prior ING Depot CSV snapshot on this account so re-imports never double shares
         del_cur = conn.execute(
             "DELETE FROM investment_trades WHERE account_id = ? AND source_file LIKE 'ing_depot_csv:%'",
-            (account_id,),
+            (resolved_account_id,),
         )
         replaced = int(del_cur.rowcount)
 
@@ -230,7 +277,7 @@ def import_ing_depot_csv(
 
             h = make_hash(
                 "ing_depot_csv",
-                account_id,
+                resolved_account_id,
                 pos["isin"],
                 snapshot_date,
                 f"{pos['quantity']:.6f}",
@@ -244,7 +291,7 @@ def import_ing_depot_csv(
                 VALUES (?, ?, ?, 'transfer_in', ?, ?, 0.0, 0.0, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    account_id,
+                    resolved_account_id,
                     sec_id,
                     snapshot_date,
                     pos["quantity"],
@@ -264,5 +311,8 @@ def import_ing_depot_csv(
         "imported": imported,
         "replaced": replaced,
         "snapshot_date": snapshot_date,
+        "depot_number": depot_number,
+        "account_id": resolved_account_id,
+        "account_name": resolved_account_name,
         "positions": positions,
     }

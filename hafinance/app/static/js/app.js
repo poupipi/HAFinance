@@ -2138,7 +2138,13 @@ async function renderSync() {
         ${
           invAccounts.length
             ? `<form id="form-ing-pdf">
-          <div class="field" style="margin-bottom:8px;"><label>Compte ING Depot</label><select name="account_id">${invAccOpts}</select></div>
+          <div class="field" style="margin-bottom:8px;">
+            <label>Compte ING Depot (CSV : routage auto via Depotnummer)</label>
+            <select name="account_id">
+              <option value="">✨ Auto par Depotnummer (recommandé pour CSV ING)</option>
+              ${invAccOpts}
+            </select>
+          </div>
           <div class="dropzone"><input type="file" name="files" accept=".csv,.pdf" multiple required /></div>
           <button class="btn btn-sm full-width" type="submit">📥 Importer CSV / PDF ING</button>
         </form>`
@@ -2578,11 +2584,12 @@ async function renderSync() {
     const files = e.target.querySelector("input[type=file]").files;
     const res = await api.importIngPdfs(accId, files);
     const hasCsv = Array.from(files).some((f) => f.name.toLowerCase().endsWith(".csv"));
+    const routedInfo = res.routed?.length ? ` → ${res.routed.join(", ")}` : "";
     toast(
       res.errors.length
         ? `Erreur import ING : ${res.errors.join(" | ")}`
         : hasCsv
-        ? `${res.imported} position(s) ETF ING importée(s) et valorisée(s) !`
+        ? `${res.imported} position(s) ETF ING importée(s)${routedInfo} !`
         : `${res.imported} PDF ING importé(s), ${res.skipped} doublon(s).`,
       res.errors.length ? "error" : "success"
     );
