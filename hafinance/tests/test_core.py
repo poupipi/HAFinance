@@ -1039,6 +1039,69 @@ def test_smart_future_categorization_sign_history_and_amazon(tmp_path: Path):
     assert suggest_amazon_category(["Clinique High Impact Mascara"], cats) == "Drogerie & Hygiène"
 
 
+def test_ing_depot_csv_importer_and_reimport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+    from app.config import settings
+
+    sample_csv = (
+        "Depotübersicht vom 19.12.2026 12:18\n"
+        "Kunde;Max Mustermann\n"
+        "\n"
+        "Depotnummer;1234567890\n"
+        "\n"
+        "ISIN;Wertpapiername;Stück/Nominale;Einheitskennzeichen;Einstandskurs;Währung;"
+        "Einstandswert;Währung;Bewertungskurs;Währung;Zeit;Handelsplatz;Kurswert;Währung;"
+        "Gewinn/Verlust;Währung;Gewinn/Verlust (%)\n"
+        "IE00B4L5Y983;iShares Core MSCI World UCITS ETF;100,5;Stück;80,00;EUR;8.040,00;EUR;100,00;EUR;19.12.2026 11:00;Xetra;10.050,00;EUR;2.010,00;EUR;25,00\n"
+        "IE00BM67HT60;Xtrackers MSCI World Info Tech;20,25;Stück;50,00;EUR;1.012,50;EUR;60,00;EUR;19.12.2026 11:00;Xetra;1.215,00;EUR;202,50;EUR;20,00\n"
+        ";Gesamtsumme;;;;;;;;;;;11.265,00;EUR;2.212,50;EUR;\n"
+    ).encode("cp1252")
+
+    test_db = Database(tmp_path / "ing_depot.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(settings, "imports_dir", tmp_path / "imports")
+    (tmp_path / "imports").mkdir()
+
+    with TestClient(main_mod.app) as client:
+        acc = client.post(
+            "/api/accounts",
+            json={"name": "ING Direkt-Depot", "institution": "ING", "account_type": "investment"},
+        ).json()
+        acc_id = acc["id"]
+
+        r1 = client.post(
+            "/api/imports/ing-depot-csv",
+            data={"account_id": str(acc_id)},
+            files={"file": ("Depotuebersicht.csv", sample_csv, "text/csv")},
+        )
+        assert r1.status_code == 200
+        body = r1.json()
+        assert body["imported"] == 2
+        assert body["snapshot_date"] == "2026-12-19"
+
+        port = client.get("/api/investments/portfolio").json()
+        assert port["total_cost"] == 9052.5
+        assert port["total_value"] == 11265.0
+        assert port["total_pnl"] == 2212.5
+        assert len(port["holdings"]) == 2
+
+        # Re-importing an updated snapshot replaces prior snapshot cleanly (no doubled shares!)
+        updated_csv = sample_csv.decode("cp1252").replace("100,5;Stück;80,00;EUR;8.040,00", "110,5;Stück;82,00;EUR;9.061,00").encode("cp1252")
+        r2 = client.post(
+            "/api/imports/ing-depot-csv",
+            data={"account_id": str(acc_id)},
+            files={"file": ("Depotuebersicht_new.csv", updated_csv, "text/csv")},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["replaced"] == 2
+        assert r2.json()["imported"] == 2
+        port2 = client.get("/api/investments/portfolio").json()
+        msci = next(h for h in port2["holdings"] if h["isin"] == "IE00B4L5Y983")
+        assert msci["quantity"] == 110.5
+        assert msci["market_value"] == 11050.0
+
+
 
 
 

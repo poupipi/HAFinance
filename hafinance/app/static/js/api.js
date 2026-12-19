@@ -183,13 +183,16 @@ export const api = {
   deleteTrade: (id) => apiRequest(`api/investments/trades/${id}`, { method: "DELETE" }),
   refreshPrices: () => apiRequest("api/investments/prices/refresh", { method: "POST" }),
 
+  importIngDepotCsv: (accountId, file) =>
+    uploadFileChunked(file, "ing_depot_csv", { account_id: Number(accountId) }),
   importIngPdfs: async (accountId, files) => {
     let imported = 0;
     let skipped = 0;
     const errors = [];
     for (const f of files) {
       try {
-        const r = await uploadFileChunked(f, "ing_pdf", { account_id: Number(accountId) });
+        const target = f.name.toLowerCase().endsWith(".csv") ? "ing_depot_csv" : "ing_pdf";
+        const r = await uploadFileChunked(f, target, { account_id: Number(accountId) });
         imported += r.imported || 0;
         skipped += r.skipped || 0;
       } catch (err) {

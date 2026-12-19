@@ -2131,16 +2131,16 @@ async function renderSync() {
 
     <div class="grid-3">
       <div class="card">
-        <div class="section-header"><h3>2. Import PDF ING (ETF)</h3></div>
+        <div class="section-header"><h3>2. Import ING Direkt-Depot (CSV / PDF)</h3></div>
         <p class="muted" style="font-size:0.82rem;margin-top:0;">
-          Importe tes relevés PDF ING (<em>Wertpapierabrechnung Kauf/Verkauf, Sparplan, Ertragsabrechnung</em>). Multi-fichiers supporté.
+          Importe ton export <strong>CSV <code>Depotübersicht</code></strong> (recommandé : 1 clic, met à jour toutes tes positions ETF + PRU + cours) ou tes relevés PDF (<em>Wertpapierabrechnung / Ertragsabrechnung</em>).
         </p>
         ${
           invAccounts.length
             ? `<form id="form-ing-pdf">
           <div class="field" style="margin-bottom:8px;"><label>Compte ING Depot</label><select name="account_id">${invAccOpts}</select></div>
-          <div class="dropzone"><input type="file" name="files" accept=".pdf" multiple required /></div>
-          <button class="btn btn-sm full-width" type="submit">📄 Importer les PDF ING</button>
+          <div class="dropzone"><input type="file" name="files" accept=".csv,.pdf" multiple required /></div>
+          <button class="btn btn-sm full-width" type="submit">📥 Importer CSV / PDF ING</button>
         </form>`
             : `<div class="muted" style="font-size:0.83rem;">Crée d'abord ton compte <strong>ING Direkt-Depot</strong> (type Bourse) ci-dessous.</div>`
         }
@@ -2577,7 +2577,15 @@ async function renderSync() {
     const accId = e.target.querySelector("select").value;
     const files = e.target.querySelector("input[type=file]").files;
     const res = await api.importIngPdfs(accId, files);
-    toast(`${res.imported} PDF ING importé(s), ${res.skipped} doublon(s).`, res.errors.length ? "error" : "success");
+    const hasCsv = Array.from(files).some((f) => f.name.toLowerCase().endsWith(".csv"));
+    toast(
+      res.errors.length
+        ? `Erreur import ING : ${res.errors.join(" | ")}`
+        : hasCsv
+        ? `${res.imported} position(s) ETF ING importée(s) et valorisée(s) !`
+        : `${res.imported} PDF ING importé(s), ${res.skipped} doublon(s).`,
+      res.errors.length ? "error" : "success"
+    );
     renderSync();
   });
 

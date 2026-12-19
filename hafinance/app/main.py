@@ -21,6 +21,7 @@ from app.database import db, make_hash, utc_now_iso
 from app.importers.amazon_csv import import_and_reconcile_amazon_csv, reconcile_amazon_orders
 from app.importers.csv_importer import parse_bank_csv
 from app.importers.finanzguru_xlsx import parse_finanzguru_xlsx
+from app.importers.ing_depot_csv import import_ing_depot_csv
 from app.importers.ing_pdf import parse_ing_pdf_bytes
 from app.importers.sg_cto import parse_sg_cto_csv
 from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService, amount_bucket, anonymize_text
@@ -1713,6 +1714,23 @@ def refresh_market_prices() -> dict[str, Any]:
 # ------------------------------------------------------------------
 # File Imports (ING PDF, SG CTO CSV, Bank CSV, Finanzguru XLSX + Chunked Upload)
 # ------------------------------------------------------------------
+def _process_ing_depot_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str, Any]:
+    safe_name = f"ing_depot_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
+    (settings.imports_dir / safe_name).write_bytes(raw)
+    res = import_ing_depot_csv(account_id, raw, filename=safe_name, database=db)
+    summary = _compute_summary_numbers()
+    _record_net_worth_snapshot(summary)
+    HomeAssistantNotifier().publish_sensors(summary)
+    db.log_sync_run(
+        source="ing_depot_csv",
+        status="success",
+        items_imported=res["imported"],
+        items_skipped=0,
+        message=f"{res['imported']} position(s) ETF ING importée(s) (Depotübersicht du {res['snapshot_date']}).",
+    )
+    return res
+
+
 def _process_ing_pdf_bytes(account_id: int, raw: bytes, fname: str) -> dict[str, Any]:
     safe_name = f"ing_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
     (settings.imports_dir / safe_name).write_bytes(raw)
@@ -1998,6 +2016,17 @@ async def import_ing_pdfs(
     return {"imported": imported, "skipped": skipped, "items": parsed_items, "errors": errors}
 
 
+@app.post("/api/imports/ing-depot-csv")
+async def import_ing_depot_csv_endpoint(
+    account_id: int = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        return _process_ing_depot_csv_bytes(account_id, await file.read(), file.filename or "ing_depot.csv")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/imports/sg-csv")
 async def import_sg_csv(
     account_id: int = Form(...),
@@ -2045,7 +2074,7 @@ def api_reconcile_amazon() -> dict[str, Any]:
 
 
 class ChunkFinalizePayload(BaseModel):
-    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf|amazon_csv|categories_csv)$")
+    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf|ing_depot_csv|amazon_csv|categories_csv)$")
     filename: str
     account_id: int | None = None
     fallback_account_id: int | None = None
@@ -2108,6 +2137,11 @@ def chunk_upload_finalize(upload_id: str, payload: ChunkFinalizePayload) -> dict
         return _process_bank_csv_bytes(payload.account_id, raw, payload.filename)
     if payload.target == "sg_csv":
         return _process_sg_csv_bytes(payload.account_id, raw, payload.filename)
+    if payload.target == "ing_depot_csv":
+        try:
+            return _process_ing_depot_csv_bytes(payload.account_id, raw, payload.filename)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"{payload.filename}: {exc}") from exc
     if payload.target == "ing_pdf":
         try:
             res = _process_ing_pdf_bytes(payload.account_id, raw, payload.filename)
