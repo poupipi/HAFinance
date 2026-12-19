@@ -131,10 +131,13 @@ export const api = {
     }),
   deleteCategory: (id) => apiRequest(`api/categories/${id}`, { method: "DELETE" }),
   createCategoriesBulk: (categories) => apiRequest("api/categories/bulk", { method: "POST", body: { categories } }),
+  cleanupEmptyCategories: () => apiRequest("api/categories/cleanup-empty", { method: "POST" }),
+  harmonizeCategoryColors: () => apiRequest("api/categories/harmonize-colors", { method: "POST" }),
   rules: () => apiRequest("api/rules"),
   createRule: (payload) => apiRequest("api/rules", { method: "POST", body: payload }),
   deleteRule: (id) => apiRequest(`api/rules/${id}`, { method: "DELETE" }),
   applyRules: () => apiRequest("api/rules/apply", { method: "POST" }),
+  learnRulesFromHistory: () => apiRequest("api/rules/learn-from-history", { method: "POST" }),
 
   aiStatus: () => apiRequest("api/ai/status"),
   aiModels: () => apiRequest("api/ai/models"),

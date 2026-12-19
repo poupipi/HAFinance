@@ -473,7 +473,7 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         assert m_res["merged"] is True
         assert client.delete(f"/api/categories/{c_new['id']}").status_code == 200
 
-        # Test CSV export + category reimport round-trip
+        # Test CSV export + category reimport round-trip (verifying distinct auto-color)
         csv_resp = client.get("/api/transactions/export.csv")
         assert csv_resp.status_code == 200
         assert "DECATHLON" in csv_resp.text
@@ -484,6 +484,40 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         ).json()
         assert reimp["updated"] == 1
         assert reimp["created_categories"] == 1
+        cats_after = {c["name"]: c for c in client.get("/api/categories").json()}
+        assert cats_after["Sport Perso"]["color"] != "#3b82f6"
+
+        # Harmonize colors & cleanup empty categories
+        harm = client.post("/api/categories/harmonize-colors").json()
+        assert "updated" in harm
+        cleanup = client.post("/api/categories/cleanup-empty").json()
+        assert cleanup["deleted"] >= 1
+        cats_clean = {c["name"]: c for c in client.get("/api/categories").json()}
+        assert "Sport Perso" in cats_clean
+        assert "Non catégorisé" in cats_clean
+        assert "Enfants & Crèche" not in cats_clean
+
+        # Learn rules from history (needs >=2 consistent tx; skips Amazon/PayPal)
+        with test_db.session() as conn:
+            sp_id = cats_clean["Sport Perso"]["id"]
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at)
+                VALUES (?, 'ai-dec2', '2026-11-12', -30.0, 'EUR', 'DECATHLON DEUTSCHLAND', 'ACHAT', ?, 'BOOK', '2026-12-01T00:00:00Z'),
+                       (?, 'ai-amz1', '2026-11-13', -12.0, 'EUR', 'Amazon', 'ORDER 1', ?, 'BOOK', '2026-12-01T00:00:00Z'),
+                       (?, 'ai-amz2', '2026-11-14', -18.0, 'EUR', 'Amazon', 'ORDER 2', ?, 'BOOK', '2026-12-01T00:00:00Z')
+                """,
+                (acc_id, sp_id, acc_id, sp_id, acc_id, sp_id),
+            )
+        learned = client.post("/api/rules/learn-from-history").json()
+        assert learned["created"] == 1
+        assert learned["merchants_learned"] == 1  # DECATHLON learned, Amazon skipped
+        rules_list = client.get("/api/rules").json()
+        auto_rules = [r for r in rules_list if r["name"] == "Auto : Sport Perso"]
+        assert len(auto_rules) == 1
+        assert auto_rules[0]["priority"] == 5
+        assert "DECATHLON" in auto_rules[0]["pattern"]
+        assert "Amazon" not in auto_rules[0]["pattern"]
 
         # Test anonymized CSV export strips dates and exact amounts while keeping merchant & bucket
         anon_resp = client.get("/api/transactions/export-anonymized.csv")
@@ -495,7 +529,7 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         assert "24.50" not in anon_resp.text
 
         prev_all = client.post("/api/ai/categorize/preview?scope=all&offset=0&max_groups=10&period=2026-11").json()
-        assert prev_all["total_groups"] == 1
+        assert prev_all["total_groups"] >= 1
         assert prev_all["has_more"] is False
 
         prev_empty_year = client.post("/api/ai/categorize/preview?scope=all&period=2024").json()

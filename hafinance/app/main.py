@@ -857,6 +857,62 @@ def export_transactions_anonymized_csv(
     )
 
 
+_CATEGORY_COLOR_PALETTE: list[str] = [
+    "#f97316", "#6366f1", "#10b981", "#ec4899", "#0ea5e9", "#eab308",
+    "#14b8a6", "#a855f7", "#ef4444", "#3b82f6", "#fb7185", "#8b5cf6",
+    "#22c55e", "#f59e0b", "#d946ef", "#06b6d4", "#84cc16", "#f43f5e",
+    "#38bdf8", "#2dd4bf", "#fb923c", "#dc2626", "#64748b", "#78716c",
+]
+
+_CATEGORY_META_HINTS: list[tuple[tuple[str, ...], str, str]] = [
+    (("virement", "transfer"), "transfer", "#94a3b8"),
+    (("épargne", "epargne", "invest", "bourse", "etf"), "investment", "#22c55e"),
+    (("salaire",), "income", "#10b981"),
+    (("allocation", "kindergeld"), "income", "#34d399"),
+    (("participation", "foyer"), "income", "#06b6d4"),
+    (("dividende", "intérêt", "interet"), "income", "#84cc16"),
+    (("remboursement", "retour"), "income", "#38bdf8"),
+    (("revenu",), "income", "#10b981"),
+    (("logement", "crédit", "credit", "loyer", "immo"), "expense", "#6366f1"),
+    (("énergie", "energie", "charge", "eau"), "expense", "#f59e0b"),
+    (("course", "aliment", "supermarch"), "expense", "#f97316"),
+    (("drogerie", "hygiène", "hygiene", "beauté", "beaute"), "expense", "#ec4899"),
+    (("bricolage", "jardin", "maison", "meuble"), "expense", "#a855f7"),
+    (("enfant", "scolar", "crèche", "creche", "école", "ecole"), "expense", "#0ea5e9"),
+    (("santé", "sante", "pharma", "médecin", "medecin"), "expense", "#ef4444"),
+    (("assurance",), "expense", "#8b5cf6"),
+    (("auto", "voiture", "carburant", "transport", "mobilit"), "expense", "#eab308"),
+    (("voyage", "vacance", "tourisme"), "expense", "#14b8a6"),
+    (("restaurant", "sortie", "bar", "café", "cafe"), "expense", "#fb7185"),
+    (("travail", "professionnel", "cantine"), "expense", "#64748b"),
+    (("sport", "loisir", "culture", "fitness"), "expense", "#2dd4bf"),
+    (("vêtement", "vetement", "mode", "chaussure"), "expense", "#d946ef"),
+    (("tech", "télécom", "telecom", "logiciel", "internet", "abonnement"), "expense", "#3b82f6"),
+    (("shopping", "divers", "cadeau"), "expense", "#fb923c"),
+    (("espèce", "espece", "retrait", "cash"), "expense", "#a3a3a3"),
+    (("impôt", "impot", "taxe"), "expense", "#dc2626"),
+    (("bancaire", "banque"), "expense", "#78716c"),
+    (("don", "association"), "expense", "#f43f5e"),
+]
+
+
+def _infer_category_meta(name: str, used_colors: set[str]) -> tuple[str, str]:
+    low = (name or "").strip().lower()
+    inferred_kind = "expense"
+    preferred_color: str | None = None
+    for keywords, kind, color in _CATEGORY_META_HINTS:
+        if any(k in low for k in keywords):
+            inferred_kind = kind
+            preferred_color = color
+            break
+    if preferred_color and preferred_color.lower() not in used_colors:
+        return inferred_kind, preferred_color
+    for col in _CATEGORY_COLOR_PALETTE:
+        if col.lower() not in used_colors:
+            return inferred_kind, col
+    return inferred_kind, preferred_color or _CATEGORY_COLOR_PALETTE[len(used_colors) % len(_CATEGORY_COLOR_PALETTE)]
+
+
 def _process_categories_csv_bytes(raw: bytes) -> dict[str, int]:
     import csv as _csv
     import io as _io
@@ -876,10 +932,9 @@ def _process_categories_csv_bytes(raw: bytes) -> dict[str, int]:
     total_rows = 0
 
     with db.session() as conn:
-        cat_by_lower = {
-            r["name"].strip().lower(): r["id"]
-            for r in conn.execute("SELECT id, name FROM categories").fetchall()
-        }
+        existing_cats = conn.execute("SELECT id, name, kind, color FROM categories").fetchall()
+        cat_by_lower = {r["name"].strip().lower(): r["id"] for r in existing_cats}
+        used_colors = {(r["color"] or "").strip().lower() for r in existing_cats if r["color"]}
         tx_cat_map = {
             r["id"]: r["category_id"]
             for r in conn.execute("SELECT id, category_id FROM transactions").fetchall()
@@ -897,11 +952,19 @@ def _process_categories_csv_bytes(raw: bytes) -> dict[str, int]:
                 continue
             cat_key = raw_cat.strip().lower()
             if cat_key not in cat_by_lower:
+                inferred_kind, inferred_color = _infer_category_meta(raw_cat.strip(), used_colors)
+                csv_kind = (norm.get("type") or norm.get("kind") or "").lower()
+                if csv_kind in ("expense", "income", "transfer", "investment"):
+                    inferred_kind = csv_kind
+                csv_color = norm.get("couleur") or norm.get("color") or ""
+                if csv_color.startswith("#") and len(csv_color) in (4, 7):
+                    inferred_color = csv_color
                 c = conn.execute(
-                    "INSERT INTO categories (name, kind, color, icon) VALUES (?, 'expense', '#3b82f6', 'tag')",
-                    (raw_cat.strip(),),
+                    "INSERT INTO categories (name, kind, color, icon) VALUES (?, ?, ?, 'tag')",
+                    (raw_cat.strip(), inferred_kind, inferred_color),
                 )
                 cat_by_lower[cat_key] = int(c.lastrowid)
+                used_colors.add(inferred_color.lower())
                 created_categories += 1
             new_cat_id = cat_by_lower[cat_key]
             if tx_cat_map[tx_id] == new_cat_id:
@@ -1072,6 +1135,47 @@ def create_categories_bulk(payload: CategoryBulkCreate) -> dict[str, int]:
     return {"created": created}
 
 
+@app.post("/api/categories/cleanup-empty")
+def cleanup_empty_categories() -> dict[str, Any]:
+    """Delete categories with 0 transactions (keeping 'Non catégorisé')."""
+    with db.session() as conn:
+        empty_rows = conn.execute(
+            """
+            SELECT c.id, c.name
+            FROM categories c
+            WHERE c.name != 'Non catégorisé'
+              AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.category_id = c.id)
+            ORDER BY c.name
+            """
+        ).fetchall()
+        deleted_names = [r["name"] for r in empty_rows]
+        for r in empty_rows:
+            conn.execute("DELETE FROM categories WHERE id = ?", (r["id"],))
+    return {"deleted": len(deleted_names), "deleted_names": deleted_names}
+
+
+@app.post("/api/categories/harmonize-colors")
+def harmonize_category_colors() -> dict[str, Any]:
+    """Assign distinct curated colors and inferred kinds to all categories."""
+    updated = 0
+    with db.session() as conn:
+        rows = conn.execute("SELECT id, name, kind, color FROM categories ORDER BY id ASC").fetchall()
+        used_colors: set[str] = set()
+        for r in rows:
+            if r["name"] == "Non catégorisé":
+                used_colors.add("#475569")
+                continue
+            new_kind, new_color = _infer_category_meta(r["name"], used_colors)
+            used_colors.add(new_color.lower())
+            if r["color"] != new_color or r["kind"] != new_kind:
+                conn.execute(
+                    "UPDATE categories SET color = ?, kind = ? WHERE id = ?",
+                    (new_color, new_kind, r["id"]),
+                )
+                updated += 1
+    return {"updated": updated}
+
+
 @app.delete("/api/categories/{category_id}")
 def delete_category(category_id: int) -> dict[str, Any]:
     with db.session() as conn:
@@ -1200,6 +1304,97 @@ def delete_rule(rule_id: int) -> dict[str, Any]:
 def apply_rules(only_uncategorized: bool = False) -> dict[str, Any]:
     updated = CategorizerService(db).recategorize_all(only_uncategorized=only_uncategorized)
     return {"updated": updated}
+
+
+@app.post("/api/rules/learn-from-history")
+def learn_rules_from_history(min_occurrences: int = Query(2, ge=2, le=20)) -> dict[str, Any]:
+    """Generate/update high-priority local counterparty rules from consistent categorized history."""
+    import re as _re
+    from collections import Counter as _Counter, defaultdict as _dd
+
+    generic_skip = {
+        "amazon", "amzn", "paypal", "ebay", "sumup", "payone", "ing", "dkb", "dkb ag",
+        "abrechnung", "abbuchung", "visa", "girocard", "lastschrift", "ueberweisung",
+        "amazon payments europe s.c.a.", "amazon eu s.a r.l., niederlassung deutschland",
+        "paypal europe s.a.r.l. et cie s.c.a", "airbus",
+    }
+
+    with db.session() as conn:
+        rows = conn.execute(
+            """
+            SELECT t.counterparty, t.category_id, c.name AS category_name
+            FROM transactions t
+            JOIN categories c ON t.category_id = c.id
+            WHERE t.counterparty IS NOT NULL
+              AND TRIM(t.counterparty) != ''
+              AND c.name != 'Non catégorisé'
+            """
+        ).fetchall()
+
+        cp_cats: dict[str, _Counter] = _dd(_Counter)
+        cp_display: dict[str, str] = {}
+        cat_names: dict[int, str] = {}
+        for r in rows:
+            cp = (r["counterparty"] or "").strip()
+            cp_low = cp.lower()
+            if len(cp_low) < 3 or cp_low in generic_skip:
+                continue
+            if any(cp_low.startswith(p) for p in ("amazon ", "amzn ", "paypal", "abrechnung ")):
+                continue
+            cp_cats[cp_low][(int(r["category_id"]), r["category_name"])] += 1
+            cp_display.setdefault(cp_low, cp)
+            cat_names[int(r["category_id"])] = r["category_name"]
+
+        merchants_by_cat: dict[int, list[str]] = _dd(list)
+        for cp_low, counter in cp_cats.items():
+            total = sum(counter.values())
+            if total < min_occurrences:
+                continue
+            (best_cat_id, _), best_cnt = counter.most_common(1)[0]
+            if best_cnt / total >= 0.90:
+                merchants_by_cat[best_cat_id].append(cp_display[cp_low])
+
+        created = 0
+        updated = 0
+        total_merchants = 0
+        for cat_id, merchants in merchants_by_cat.items():
+            # Sort longest first so specific names match cleanly; cap regex size safely
+            uniq = sorted(set(merchants), key=lambda s: (-len(s), s.lower()))[:80]
+            if not uniq:
+                continue
+            pattern = "^(?:" + "|".join(_re.escape(m) for m in uniq) + ")$"
+            rule_name = f"Auto : {cat_names[cat_id]}"
+            existing = conn.execute(
+                "SELECT id FROM categorization_rules WHERE name = ?",
+                (rule_name,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE categorization_rules
+                    SET pattern = ?, match_field = 'counterparty', category_id = ?, priority = 5, is_regex = 1, enabled = 1
+                    WHERE id = ?
+                    """,
+                    (pattern, cat_id, existing["id"]),
+                )
+                updated += 1
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO categorization_rules (name, pattern, match_field, category_id, priority, is_regex, enabled)
+                    VALUES (?, ?, 'counterparty', ?, 5, 1, 1)
+                    """,
+                    (rule_name, pattern, cat_id),
+                )
+                created += 1
+            total_merchants += len(uniq)
+
+    return {
+        "created": created,
+        "updated": updated,
+        "categories_covered": len(merchants_by_cat),
+        "merchants_learned": total_merchants,
+    }
 
 
 # ------------------------------------------------------------------

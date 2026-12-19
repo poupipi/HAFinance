@@ -2021,8 +2021,12 @@ async function renderSync() {
       </div>
 
       <div class="card">
-        <div class="section-header">
+        <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h3>Gérer mes catégories (${categories.length}) — Créer, Renommer, Fusionner</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" id="btn-harmonize-colors" title="Attribuer des couleurs distinctes et les bons types (Revenu/Dépense) à toutes les catégories">🎨 Harmoniser couleurs</button>
+            <button class="btn btn-secondary btn-sm" id="btn-cleanup-empty-cats" title="Supprimer toutes les catégories sans aucune transaction">🧹 Nettoyer vides (${categories.filter((c) => c.name !== "Non catégorisé" && (c.tx_count ?? 0) === 0).length})</button>
+          </div>
         </div>
         <form id="form-new-category" style="margin-bottom:12px;">
           <div class="form-grid">
@@ -2076,9 +2080,12 @@ async function renderSync() {
       </div>
 
       <div class="card">
-        <div class="section-header">
+        <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h3>Règles de catégorisation auto (${rules.length})</h3>
-          <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
+            <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
+          </div>
         </div>
         <form id="form-new-rule" style="margin-bottom:12px;">
           <div class="form-grid">
@@ -2708,6 +2715,45 @@ async function renderSync() {
     });
     toast("Règle ajoutée !", "success");
     renderSync();
+  });
+
+  document.getElementById("btn-harmonize-colors")?.addEventListener("click", async () => {
+    try {
+      const res = await api.harmonizeCategoryColors();
+      toast(`${res.updated} catégorie(s) harmonisée(s) (couleurs + types) !`, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-cleanup-empty-cats")?.addEventListener("click", async () => {
+    if (!window.confirm("Supprimer toutes les catégories vides (0 opération) et leurs anciennes règles associées ?")) return;
+    try {
+      const res = await api.cleanupEmptyCategories();
+      toast(
+        res.deleted > 0
+          ? `${res.deleted} catégorie(s) vide(s) supprimée(s) !`
+          : "Aucune catégorie vide à supprimer.",
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-learn-rules")?.addEventListener("click", async () => {
+    try {
+      const res = await api.learnRulesFromHistory();
+      toast(
+        `Règles générées : ${res.created} créée(s), ${res.updated} mise(s) à jour (${res.merchants_learned} marchands appris sur ${res.categories_covered} catégories) !`,
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
 
   document.getElementById("btn-apply-rules")?.addEventListener("click", async () => {
