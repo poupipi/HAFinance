@@ -407,6 +407,8 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         p0 = prev["proposals"][0]
         assert p0["suggested_category_name"] == "Loisirs & Voyages"
         assert p0["rule_pattern"] == "DECATHLON"
+        assert len(p0["transactions"]) == 1
+        assert p0["transactions"][0]["amount"] == -24.50
 
         applied = client.post(
             "/api/ai/categorize/apply",

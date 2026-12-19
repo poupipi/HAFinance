@@ -2026,6 +2026,31 @@ async function renderSync() {
       const totalTxImpacted = currentAiProposals.reduce((acc, p) => acc + (p.tx_count || 0), 0);
       const changedCount = currentAiProposals.filter((p) => p.changed).length;
 
+      const renderAiTxMini = (txs, totalCount) => {
+        if (!txs || !txs.length) return `<div class="muted" style="font-size:0.78rem;">Aucun détail disponible.</div>`;
+        return `
+          <div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px;">
+            <table style="font-size:0.79rem;">
+              <thead><tr><th>Date</th><th>Compte</th><th>Tiers</th><th>Libellé complet</th><th class="num">Montant</th></tr></thead>
+              <tbody>
+                ${txs
+                  .map(
+                    (t) => `
+                  <tr>
+                    <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+                    <td><span class="badge">${esc(t.account_name || "—")}</span></td>
+                    <td>${esc(t.counterparty || "—")}</td>
+                    <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
+                    <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:600;">${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+            ${totalCount > txs.length ? `<div class="muted" style="font-size:0.74rem;margin-top:6px;">Affichage des ${txs.length} plus récentes sur ${totalCount} opérations regroupées.</div>` : ""}
+          </div>`;
+      };
+
       const rows = currentAiProposals
         .map((p, idx) => {
           const opts = categories
@@ -2039,7 +2064,11 @@ async function renderSync() {
               <div style="font-weight:600;">${esc(p.anon_counterparty || "—")}</div>
               <div class="muted" style="font-size:0.76rem;max-width:280px;overflow:hidden;text-overflow:ellipsis;">${esc(p.anon_description)}</div>
             </td>
-            <td class="num"><span class="badge">${p.tx_count} op.</span></td>
+            <td class="num" style="white-space:nowrap;">
+              <button type="button" class="btn btn-ghost btn-sm btn-toggle-ai-tx" data-target="ai-tx-${idx}" style="padding:2px 8px;font-size:0.75rem;">
+                👁 ${p.tx_count} op.
+              </button>
+            </td>
             <td class="muted" style="font-size:0.8rem;">${esc(p.current_category || "—")}</td>
             <td><select class="ai-cat-sel" data-idx="${idx}" style="min-width:155px;padding:4px 6px;">${opts}</select></td>
             <td>
@@ -2052,6 +2081,9 @@ async function renderSync() {
                   : `<span class="muted" style="font-size:0.76rem;">—</span>`
               }
             </td>
+          </tr>
+          <tr id="ai-tx-${idx}" class="hidden">
+            <td colspan="6" style="padding:4px 8px 10px;">${renderAiTxMini(p.transactions, p.tx_count)}</td>
           </tr>`;
         })
         .join("");
@@ -2071,6 +2103,13 @@ async function renderSync() {
             <tbody>${rows}</tbody>
           </table>
         </div>`;
+
+      box.querySelectorAll(".btn-toggle-ai-tx").forEach((b) => {
+        b.addEventListener("click", () => {
+          const row = document.getElementById(b.dataset.target);
+          if (row) row.classList.toggle("hidden");
+        });
+      });
 
       document.getElementById("btn-ai-apply")?.addEventListener("click", async () => {
         const itemsToApply = [];

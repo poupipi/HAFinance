@@ -175,8 +175,10 @@ class GeminiCategorizerService:
             rows = conn.execute(
                 f"""
                 SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                       a.name AS account_name,
                        COALESCE(c.name, 'Non catégorisé') AS current_category
                 FROM transactions t
+                JOIN accounts a ON t.account_id = a.id
                 LEFT JOIN categories c ON t.category_id = c.id
                 WHERE {where_sql}
                 ORDER BY t.booking_date DESC
@@ -205,11 +207,23 @@ class GeminiCategorizerService:
                     "anon_description": anon_desc,
                     "direction": direction,
                     "tx_ids": [],
+                    "transactions": [],
                     "sample_date": r["booking_date"],
                     "current_category": r["current_category"],
                     "is_generic": is_generic,
                 }
             groups[group_key]["tx_ids"].append(r["id"])
+            if len(groups[group_key]["transactions"]) < 15:
+                groups[group_key]["transactions"].append(
+                    {
+                        "id": r["id"],
+                        "booking_date": r["booking_date"],
+                        "amount": r["amount"],
+                        "counterparty": r["counterparty"],
+                        "description": r["description"],
+                        "account_name": r["account_name"],
+                    }
+                )
 
         ordered = sorted(groups.values(), key=lambda g: len(g["tx_ids"]), reverse=True)
         total_groups = len(ordered)
@@ -434,6 +448,7 @@ class GeminiCategorizerService:
                     "direction": g["direction"],
                     "tx_count": len(g["tx_ids"]),
                     "tx_ids": g["tx_ids"],
+                    "transactions": g["transactions"],
                     "sample_date": g["sample_date"],
                     "current_category": g["current_category"],
                     "suggested_category_id": cat_obj["id"] if cat_obj else None,
