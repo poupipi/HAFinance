@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart, renderSecurityPriceChart } from "./charts.js";
+import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart, renderLoanComparisonChart, renderMarketRatesChart, renderSecurityPriceChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
@@ -2018,9 +2018,9 @@ async function renderInvestments() {
 async function renderLoans() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
-  actions.innerHTML = "";
+  actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-refresh-rates-top">📈 Actualiser les taux BCE</button>`;
 
-  const [loans, realEstate] = await Promise.all([api.loans(), api.realEstate()]);
+  const [loans, realEstate, marketRates] = await Promise.all([api.loans(), api.realEstate(), api.marketRates()]);
 
   const totalReValue = realEstate.reduce((acc, r) => acc + Number(r.estimated_value || 0), 0);
   const totalLoanBalance = loans.reduce((acc, l) => acc + Number(l.computed?.current_balance || 0), 0);
@@ -2129,6 +2129,50 @@ async function renderLoans() {
           ${renderAmortizationChart(c.yearly_summary)}
         </div>
 
+        <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
+          <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <div>
+              <h3 style="margin:0;font-size:0.98rem;">🧮 Simulateur Sondertilgung, Mensualité & Fin de taux fixe</h3>
+              <div class="muted" style="font-size:0.78rem;">Teste l'impact d'une Sondertilgung annuelle, d'un versement ponctuel, d'une hausse de mensualité ou des taux futurs à l'échéance.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm btn-sim-preset" data-loan-id="${loan.id}" data-annual="5000">+5 000 €/an</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-sim-preset" data-loan-id="${loan.id}" data-annual="10000">+10 000 €/an</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-sim-preset" data-loan-id="${loan.id}" data-annual="max">⚡ Max contrat</button>
+            </div>
+          </div>
+          <form class="form-loan-sim" data-loan-id="${loan.id}" style="margin-bottom:12px;">
+            <div class="form-grid">
+              <div class="field">
+                <label>Sondertilgung annuelle (€/an)</label>
+                <input type="number" step="500" min="0" name="annual_sondertilgung" value="5000" />
+              </div>
+              <div class="field">
+                <label>Plafond annuel contrat (€/an)</label>
+                <input type="number" step="500" min="0" name="max_annual_sondertilgung" value="${Math.round(loan.initial_principal * 0.05)}" title="ING autorise en général 5 % du capital initial par an (modifiable selon ton contrat)" />
+              </div>
+              <div class="field">
+                <label>Sondertilgung ponctuelle immédiate (€)</label>
+                <input type="number" step="500" min="0" name="one_time_sondertilgung" value="0" />
+              </div>
+              <div class="field">
+                <label>Nouvelle mensualité (€/mois)</label>
+                <input type="number" step="10" min="0" name="new_monthly_payment" value="${c.monthly_payment}" />
+              </div>
+              <div class="field">
+                <label>Taux après fin taux fixe (%)</label>
+                <input type="number" step="0.05" min="0" max="15" name="post_fixed_rate" value="${c.current_rate}" title="Simule le taux de refinancement (Anschlussfinanzierung) après ${loan.fixed_rate_end_date ? fmtDate(loan.fixed_rate_end_date) : "la période fixe"}" />
+              </div>
+              <div class="field" style="display:flex;align-items:flex-end;">
+                <button class="btn btn-sm full-width" type="submit">🧮 Simuler l'impact</button>
+              </div>
+            </div>
+          </form>
+          <div class="loan-sim-result" id="loan-sim-result-${loan.id}">
+            <div class="muted" style="font-size:0.82rem;">Calcul de la simulation en cours…</div>
+          </div>
+        </div>
+
         <div class="grid-2" style="margin-bottom:0;">
           <div>
             <h3 style="margin:0 0 8px;font-size:0.95rem;">Sondertilgungen & événements</h3>
@@ -2175,6 +2219,28 @@ async function renderLoans() {
     </div>
 
     ${loansCards}
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h2>📈 Observatoire des taux immobiliers Allemagne (BCE) & Aide à la décision</h2>
+          <div class="muted" style="font-size:0.8rem;">
+            Source officielle : Banque Centrale Européenne (crédit immo 5–10 ans DE, Bund 10 ans, taux directeur BCE)
+            ${marketRates.updated_at ? ` • Mis à jour le ${esc(fmtDateTime(marketRates.updated_at))}` : ""}
+          </div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-refresh-rates">↻ Actualiser les taux BCE</button>
+      </div>
+      <div id="market-rates-advice" style="margin-bottom:14px;"></div>
+      <div id="market-rates-chart-wrap">
+        ${renderMarketRatesChart(
+          marketRates,
+          loans.length ? loans[0].computed.current_rate : null,
+          loans.length ? loans[0].fixed_rate_end_date : null
+        )}
+      </div>
+    </div>
+
     <div class="card">
       <div class="section-header"><h2>Ajouter un crédit immobilier (ex. ING Baufinanzierung)</h2></div>
       <form id="form-new-loan">
@@ -2280,6 +2346,191 @@ async function renderLoans() {
       await api.deleteLoanEvent(b.dataset.id);
       toast("Événement supprimé.", "success");
       renderLoans();
+    })
+  );
+
+  // Render ECB market rates decision insight banner
+  const renderRatesAdvice = (ratesObj) => {
+    const box = document.getElementById("market-rates-advice");
+    if (!box) return;
+    const primaryLoan = loans.length ? loans[0] : null;
+    const deMort = (ratesObj?.series || []).find((s) => s.key === "de_mortgage_5_10y");
+    const bund10 = (ratesObj?.series || []).find((s) => s.key === "de_bund_10y");
+    if (!primaryLoan) {
+      box.innerHTML = `<div class="muted" style="font-size:0.84rem;">Ajoute ton crédit immobilier pour comparer automatiquement ton taux garanti avec le marché allemand.</div>`;
+      return;
+    }
+    const myRate = Number(primaryLoan.computed.current_rate || primaryLoan.annual_interest_rate);
+    const equivGross = (myRate / (1 - 0.26375)).toFixed(2);
+    const mktRate = deMort?.latest != null ? Number(deMort.latest) : null;
+    const feDate = primaryLoan.fixed_rate_end_date ? fmtDate(primaryLoan.fixed_rate_end_date) : null;
+
+    let marketVerdict = "";
+    if (mktRate !== null) {
+      const spread = mktRate - myRate;
+      if (spread >= 0.15) {
+        marketVerdict = `
+          <div style="margin-bottom:6px;">
+            <span class="badge badge-savings">✅ Ton taux (${myRate.toFixed(2)} %) est ${spread.toFixed(2)} pt sous le marché (${mktRate.toFixed(2)} %)</span>
+            ${bund10?.latest != null ? `<span class="badge" style="margin-left:6px;">Bund 10 ans : ${Number(bund10.latest).toFixed(2)} % (${bund10.delta_6m >= 0 ? "+" : ""}${bund10.delta_6m} pt / 6m)</span>` : ""}
+          </div>
+          <div style="font-size:0.84rem;line-height:1.45;">
+            <strong>Arbitrage actuel :</strong> Ton crédit à <strong>${myRate.toFixed(2)} %</strong>${feDate ? ` (garanti jusqu'au <strong>${feDate}</strong>)` : ""} est plus avantageux que les prêts neufs actuels (${mktRate.toFixed(2)} %).
+            <ul style="margin:6px 0 0 18px;padding:0;">
+              <li><strong>vs Livret / Tagesgeld / Festgeld :</strong> chaque € en Sondertilgung rapporte <strong>${myRate.toFixed(2)} % net garanti</strong>, soit l'équivalent d'un placement à <strong>${equivGross} % brut</strong> avant <em>Abgeltungssteuer</em> (26,375 %). Donc la Sondertilgung bat tout livret sous ${equivGross} % !</li>
+              <li><strong>vs ETF World long terme :</strong> un ETF actions (historiquement ~6–7 % brut, ~5–5,7 % net après impôt) peut rapporter plus sur 9–10 ans mais avec volatilité ; la Sondertilgung sécurise ton <em>Restschuld</em> face au risque de taux élevé en ${primaryLoan.fixed_rate_end_date ? primaryLoan.fixed_rate_end_date.slice(0, 4) : "fin de taux fixe"}.</li>
+              <li><strong>Stratégie équilibrée :</strong> utilise le simulateur ci-dessus avec un <em>Taux après fin taux fixe</em> à <strong>${mktRate.toFixed(2)} %</strong> (ou <strong>${(mktRate + 0.5).toFixed(2)} %</strong>) pour mesurer l'économie réelle d'une Sondertilgung annuelle.</li>
+            </ul>
+          </div>`;
+      } else if (spread <= -0.15) {
+        marketVerdict = `
+          <div style="margin-bottom:6px;">
+            <span class="badge badge-loan">⚠️ Marché (${mktRate.toFixed(2)} %) inférieur à ton taux (${myRate.toFixed(2)} %)</span>
+          </div>
+          <div style="font-size:0.84rem;line-height:1.45;">
+            Les taux actuels sont passés <strong>${Math.abs(spread).toFixed(2)} pt sous ton taux</strong> : maximiser la Sondertilgung (rendement garanti <strong>${myRate.toFixed(2)} % net = ${equivGross} % brut</strong>) est très attractif, et pense au droit légal allemand <strong>§ 489 BGB</strong> (résiliation sans pénalité 10 ans après déblocage complet).
+          </div>`;
+      } else {
+        marketVerdict = `
+          <div style="font-size:0.84rem;line-height:1.45;">
+            <span class="badge">⚖️ Ton taux (${myRate.toFixed(2)} %) est aligné avec le marché (${mktRate.toFixed(2)} %)</span> — Chaque € en Sondertilgung rapporte <strong>${myRate.toFixed(2)} % net garanti</strong> (équivalent <strong>${equivGross} % brut</strong> avant <em>Abgeltungssteuer</em>).
+          </div>`;
+      }
+    } else {
+      marketVerdict = `<div class="muted" style="font-size:0.84rem;">Rendement garanti d'une Sondertilgung sur ton prêt : <strong>${myRate.toFixed(2)} % net</strong> (équivalent <strong>${equivGross} % brut</strong> avant <em>Abgeltungssteuer</em>). Clique sur <strong>Actualiser les taux BCE</strong> pour comparer au marché allemand.</div>`;
+    }
+    box.innerHTML = `<div class="step-box" style="margin-bottom:0;">${marketVerdict}</div>`;
+  };
+  renderRatesAdvice(marketRates);
+
+  const doRefreshRates = async (btn) => {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ Chargement BCE…";
+    }
+    try {
+      const fresh = await api.refreshMarketRates();
+      const wrap = document.getElementById("market-rates-chart-wrap");
+      if (wrap) {
+        wrap.innerHTML = renderMarketRatesChart(
+          fresh,
+          loans.length ? loans[0].computed.current_rate : null,
+          loans.length ? loans[0].fixed_rate_end_date : null
+        );
+      }
+      renderRatesAdvice(fresh);
+      toast(`Taux BCE mis à jour (${fresh.updated_series_count || 0}/3 séries).`, "success");
+    } catch (err) {
+      toast(`Erreur BCE : ${err.message}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "↻ Actualiser les taux BCE";
+      }
+    }
+  };
+  document.getElementById("btn-refresh-rates")?.addEventListener("click", (e) => doRefreshRates(e.target));
+  document.getElementById("btn-refresh-rates-top")?.addEventListener("click", (e) => doRefreshRates(e.target));
+
+  // Auto-fetch ECB rates once if cache is completely empty (non-blocking)
+  if (!marketRates?.series?.length) {
+    doRefreshRates(document.getElementById("btn-refresh-rates"));
+  }
+
+  // Interactive per-loan Sondertilgung simulator runner
+  const runLoanSim = async (form) => {
+    const loanId = form.dataset.loanId;
+    const out = document.getElementById(`loan-sim-result-${loanId}`);
+    if (!out) return;
+    const fd = new FormData(form);
+    const maxCap = Number(fd.get("max_annual_sondertilgung") || 0);
+    const payload = {
+      annual_sondertilgung: Number(fd.get("annual_sondertilgung") || 0),
+      annual_sondertilgung_month: 6,
+      max_annual_sondertilgung: maxCap > 0 ? maxCap : null,
+      one_time_sondertilgung: Number(fd.get("one_time_sondertilgung") || 0),
+      new_monthly_payment: Number(fd.get("new_monthly_payment") || 0) || null,
+      post_fixed_rate: fd.get("post_fixed_rate") !== "" ? Number(fd.get("post_fixed_rate")) : null,
+    };
+    try {
+      const sim = await api.simulateLoan(loanId, payload);
+      const cmp = sim.comparison;
+      const base = sim.baseline;
+      const res = sim.simulated;
+      const yrsSaved = Math.floor(cmp.months_saved / 12);
+      const mosSaved = cmp.months_saved % 12;
+      const savedTimeTxt = cmp.months_saved > 0 ? `-${yrsSaved > 0 ? `${yrsSaved} an${yrsSaved > 1 ? "s" : ""} ` : ""}${mosSaved} mois` : "Identique";
+
+      const fixedBox =
+        base.balance_at_fixed_end !== null && res.balance_at_fixed_end !== null
+          ? `<div class="step-box">
+              <div class="kpi-label">Restschuld fin taux fixe (${esc(fmtDate(sim.fixed_rate_end_date))})</div>
+              <div style="font-size:1.15rem;font-weight:700;" class="positive">${fmtEur(res.balance_at_fixed_end)}</div>
+              <div class="muted" style="font-size:0.75rem;">vs ${fmtEur(base.balance_at_fixed_end)} (${cmp.fixed_end_balance_diff > 0 ? `-${fmtEur(cmp.fixed_end_balance_diff)}` : "0 €"})</div>
+            </div>`
+          : "";
+
+      const refiNote =
+        Math.abs(cmp.refinance_rate_impact_eur || 0) >= 1
+          ? `<div class="muted" style="font-size:0.8rem;margin-bottom:8px;">
+              📌 <strong>Impact taux après fin taux fixe (${sim.params.post_fixed_rate}%) :</strong> sans Sondertilgung, un taux à ${sim.params.post_fixed_rate}% changerait ton coût total de
+              <strong class="${cmp.refinance_rate_impact_eur > 0 ? "negative" : "positive"}">${cmp.refinance_rate_impact_eur > 0 ? "+" : ""}${fmtEur(cmp.refinance_rate_impact_eur)}</strong>.
+            </div>`
+          : "";
+
+      const capWarn = sim.params.was_capped
+        ? `<div class="badge badge-loan" style="margin-bottom:8px;">Plafonné au max contrat (${fmtEur(sim.params.max_annual_sondertilgung)}/an)</div>`
+        : "";
+
+      out.innerHTML = `
+        ${capWarn}
+        ${refiNote}
+        <div class="kpi-grid" style="margin-bottom:12px;">
+          <div class="step-box">
+            <div class="kpi-label">Intérêts économisés</div>
+            <div style="font-size:1.25rem;font-weight:700;" class="positive">${cmp.interest_saved > 0 ? "+" : ""}${fmtEur(cmp.interest_saved)}</div>
+            <div class="muted" style="font-size:0.75rem;">Coût total : ${fmtEur(res.total_interest)} vs ${fmtEur(base.total_interest)}</div>
+          </div>
+          <div class="step-box">
+            <div class="kpi-label">Durée gagnée</div>
+            <div style="font-size:1.25rem;font-weight:700;" class="positive">${savedTimeTxt}</div>
+            <div class="muted" style="font-size:0.75rem;">Fin simulée : <strong>${esc(fmtDate(res.payoff_date))}</strong> (vs ${esc(fmtDate(base.payoff_date))})</div>
+          </div>
+          ${fixedBox}
+          <div class="step-box">
+            <div class="kpi-label">Sondertilgungen simulées</div>
+            <div style="font-size:1.15rem;font-weight:700;">${fmtEur(cmp.extra_sondertilgung_total)}</div>
+            <div class="muted" style="font-size:0.75rem;">1 € versé économise <strong>${cmp.interest_saved_per_euro.toFixed(2)} €</strong> d'intérêts • ≈ ${cmp.equivalent_gross_savings_pct}% brut garanti</div>
+          </div>
+        </div>
+        ${renderLoanComparisonChart(sim)}
+      `;
+    } catch (err) {
+      out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+    }
+  };
+
+  document.querySelectorAll(".form-loan-sim").forEach((form) => {
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      runLoanSim(form);
+    });
+    // Run initial preview automatically (+5 000 €/an) so user sees instant value
+    runLoanSim(form);
+  });
+
+  document.querySelectorAll(".btn-sim-preset").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const form = document.querySelector(`.form-loan-sim[data-loan-id="${btn.dataset.loanId}"]`);
+      if (!form) return;
+      const annualInput = form.querySelector('input[name="annual_sondertilgung"]');
+      const maxInput = form.querySelector('input[name="max_annual_sondertilgung"]');
+      if (btn.dataset.annual === "max") {
+        annualInput.value = maxInput?.value || "21000";
+      } else {
+        annualInput.value = btn.dataset.annual;
+      }
+      runLoanSim(form);
     })
   );
 }

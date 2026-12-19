@@ -29,6 +29,7 @@ from app.services.categorizer import CategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
 from app.services.duplicates import DuplicateService, detect_tx_source
 from app.services.ha_notifier import HomeAssistantNotifier
+from app.services.interest_rates import InterestRateService
 from app.services.loan_engine import LoanService
 from app.services.market_prices import MarketPriceService
 from app.services.recurring import RecurringService
@@ -122,6 +123,7 @@ def scheduled_bank_sync() -> None:
 def scheduled_market_sync() -> None:
     try:
         MarketPriceService(db).refresh_all_prices()
+        InterestRateService(db).refresh_rates()
         summary = _compute_summary_numbers()
         _record_net_worth_snapshot(summary)
         HomeAssistantNotifier().publish_sensors(summary)
@@ -286,6 +288,15 @@ class LoanEventCreate(BaseModel):
     amount: float = 0.0
     new_value: float | None = None
     notes: str = ""
+
+
+class LoanSimulationPayload(BaseModel):
+    annual_sondertilgung: float = Field(0.0, ge=0)
+    annual_sondertilgung_month: int = Field(6, ge=1, le=12)
+    max_annual_sondertilgung: float | None = Field(None, ge=0)
+    one_time_sondertilgung: float = Field(0.0, ge=0)
+    new_monthly_payment: float | None = Field(None, ge=0)
+    post_fixed_rate: float | None = Field(None, ge=0, le=20)
 
 
 class RealEstateCreate(BaseModel):
@@ -2291,6 +2302,32 @@ def delete_loan_event(event_id: int) -> dict[str, Any]:
         conn.execute("DELETE FROM loan_events WHERE id = ?", (event_id,))
     LoanService(db).get_all_loans_with_schedule()
     return {"deleted": True}
+
+
+@app.post("/api/loans/{loan_id}/simulate")
+def simulate_loan(loan_id: int, payload: LoanSimulationPayload) -> dict[str, Any]:
+    res = LoanService(db).simulate_loan(
+        loan_id,
+        annual_sondertilgung=payload.annual_sondertilgung,
+        annual_sondertilgung_month=payload.annual_sondertilgung_month,
+        max_annual_sondertilgung=payload.max_annual_sondertilgung,
+        one_time_sondertilgung=payload.one_time_sondertilgung,
+        new_monthly_payment=payload.new_monthly_payment,
+        post_fixed_rate=payload.post_fixed_rate,
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Crédit introuvable")
+    return res
+
+
+@app.get("/api/market-rates")
+def get_market_rates() -> dict[str, Any]:
+    return InterestRateService(db).get_rates(auto_refresh_if_stale=False)
+
+
+@app.post("/api/market-rates/refresh")
+def refresh_market_rates() -> dict[str, Any]:
+    return InterestRateService(db).refresh_rates()
 
 
 # ------------------------------------------------------------------

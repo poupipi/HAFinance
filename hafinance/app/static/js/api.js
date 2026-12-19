@@ -229,6 +229,10 @@ export const api = {
   deleteLoan: (id) => apiRequest(`api/loans/${id}`, { method: "DELETE" }),
   addLoanEvent: (loanId, payload) => apiRequest(`api/loans/${loanId}/events`, { method: "POST", body: payload }),
   deleteLoanEvent: (eventId) => apiRequest(`api/loans/events/${eventId}`, { method: "DELETE" }),
+  simulateLoan: (loanId, payload) => apiRequest(`api/loans/${loanId}/simulate`, { method: "POST", body: payload }),
+
+  marketRates: () => apiRequest("api/market-rates"),
+  refreshMarketRates: () => apiRequest("api/market-rates/refresh", { method: "POST" }),
 
   realEstate: () => apiRequest("api/real-estate"),
   createRealEstate: (payload) => apiRequest("api/real-estate", { method: "POST", body: payload }),

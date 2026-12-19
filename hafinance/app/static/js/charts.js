@@ -792,3 +792,206 @@ export function renderSecurityPriceChart(histData, opts = {}) {
     </div>
   `;
 }
+
+export function renderLoanComparisonChart(simData) {
+  const baseYearly = simData?.baseline?.yearly_summary || [];
+  const simYearly = simData?.simulated?.yearly_summary || [];
+  if (!baseYearly.length) return "";
+
+  const allYears = Array.from(
+    new Set([...baseYearly.map((r) => r.year), ...simYearly.map((r) => r.year)])
+  ).sort();
+  const baseMap = new Map(baseYearly.map((r) => [r.year, Number(r.remaining_balance || 0)]));
+  const simMap = new Map(simYearly.map((r) => [r.year, Number(r.remaining_balance || 0)]));
+
+  const initBal = Number(simData.baseline?.initial_principal || baseYearly[0]?.remaining_balance || 1);
+  const maxVal = Math.max(initBal, ...baseYearly.map((r) => r.remaining_balance), 1);
+
+  const w = 780;
+  const h = 235;
+  const padL = 70;
+  const padR = 18;
+  const padT = 22;
+  const padB = 30;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+
+  const xOf = (idx) => padL + (allYears.length > 1 ? (idx / (allYears.length - 1)) * cw : cw / 2);
+  const yOf = (v) => padT + ch - (Math.max(0, v) / maxVal) * ch;
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (ch / 4) * i;
+    const val = maxVal * (1 - i / 4);
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${fmtAxisEur(val)}</text>`;
+  }
+
+  const basePts = allYears.map((yr, i) => {
+    const v = baseMap.has(yr) ? baseMap.get(yr) : 0;
+    return { yr, v, x: xOf(i), y: yOf(v) };
+  });
+  const simPts = allYears.map((yr, i) => {
+    const v = simMap.has(yr) ? simMap.get(yr) : 0;
+    return { yr, v, x: xOf(i), y: yOf(v) };
+  });
+
+  const baseLine = basePts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const simLine = simPts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const simArea = `${simLine} L${simPts[simPts.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${simPts[0].x.toFixed(1)},${(padT + ch).toFixed(1)} Z`;
+
+  let fixedMarker = "";
+  const feYear = simData.fixed_rate_end_date ? String(simData.fixed_rate_end_date).slice(0, 4) : "";
+  const feIdx = feYear ? allYears.indexOf(feYear) : -1;
+  if (feIdx >= 0) {
+    const fx = xOf(feIdx);
+    fixedMarker = `
+      <line x1="${fx.toFixed(1)}" y1="${padT}" x2="${fx.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="5 4" />
+      <text x="${Math.min(w - padR - 4, fx + 5).toFixed(1)}" y="${(padT + 12).toFixed(1)}" font-size="10" font-weight="600" fill="#f59e0b">Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</text>`;
+  }
+
+  let dots = "";
+  let xLabels = "";
+  const step = Math.max(1, Math.ceil(allYears.length / 8));
+  allYears.forEach((yr, i) => {
+    const bp = basePts[i];
+    const sp = simPts[i];
+    const diff = Math.max(0, bp.v - sp.v);
+    const tip = `Fin ${yr} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)} (écart : -${fmtEur(diff)})`;
+    dots += `
+      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="3.2" fill="#10b981" stroke="var(--card)" stroke-width="1">
+        <title>${escSvg(tip)}</title>
+      </circle>`;
+    if (i % step === 0 || i === allYears.length - 1) {
+      xLabels += `<text x="${sp.x.toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${yr}</text>`;
+    }
+  });
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      <defs>
+        <linearGradient id="loanSimGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#10b981" stop-opacity="0.30" />
+          <stop offset="100%" stop-color="#10b981" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      ${grid}
+      ${fixedMarker}
+      <path d="${simArea}" fill="url(#loanSimGrad)" />
+      <path d="${baseLine}" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="6 4" />
+      <path d="${simLine}" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round" />
+      ${dots}
+      ${xLabels}
+    </svg>
+    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;">
+      <span><span class="dot" style="background:#64748b"></span> Scénario actuel (pointillés)</span>
+      <span><span class="dot" style="background:#10b981"></span> Scénario simulé (Sondertilgung / mensualité)</span>
+      ${feIdx >= 0 ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}
+    </div>
+  `;
+}
+
+export function renderMarketRatesChart(ratesData, userLoanRate = null, fixedEndDate = null) {
+  const series = (ratesData?.series || []).filter((s) => (s.points || []).length >= 2);
+  if (!series.length) {
+    return `
+      <div class="muted" style="padding:24px;text-align:center;">
+        <div>Aucune donnée de taux BCE encore téléchargée. Clique sur <strong>↻ Actualiser les taux BCE</strong> pour charger 5 ans d'historique officiel (crédit immo Allemagne 5–10 ans, Bund 10 ans, taux BCE).</div>
+      </div>`;
+  }
+
+  const allMonths = Array.from(new Set(series.flatMap((s) => s.points.map((p) => p.month)))).sort();
+  const monthIdx = new Map(allMonths.map((m, i) => [m, i]));
+
+  const allVals = series.flatMap((s) => s.points.map((p) => Number(p.value)));
+  if (userLoanRate !== null && userLoanRate > 0) allVals.push(Number(userLoanRate));
+  const rawMin = Math.min(...allVals, 0);
+  const rawMax = Math.max(...allVals, 4);
+  const pad = Math.max(0.25, (rawMax - rawMin) * 0.1);
+  const yMin = Math.min(0, rawMin - pad);
+  const yMax = rawMax + pad;
+
+  const w = 820;
+  const h = 250;
+  const padL = 52;
+  const padR = 18;
+  const padT = 20;
+  const padB = 30;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+
+  const xOf = (m) => padL + (allMonths.length > 1 ? (monthIdx.get(m) / (allMonths.length - 1)) * cw : cw / 2);
+  const yOf = (v) => padT + ch - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * ch;
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (ch / 4) * i;
+    const val = yMax - ((yMax - yMin) / 4) * i;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${val.toFixed(1)} %</text>`;
+  }
+
+  let refLine = "";
+  if (userLoanRate !== null && userLoanRate > 0) {
+    const ry = yOf(userLoanRate);
+    const feTxt = fixedEndDate ? ` (garanti jusqu'au ${fmtDate(fixedEndDate)})` : "";
+    refLine = `
+      <line x1="${padL}" y1="${ry.toFixed(1)}" x2="${w - padR}" y2="${ry.toFixed(1)}" stroke="#10b981" stroke-width="1.8" stroke-dasharray="6 4" />
+      <text x="${w - padR - 4}" y="${Math.max(padT + 11, ry - 5).toFixed(1)}" text-anchor="end" font-size="10.5" font-weight="700" fill="#10b981">Ton taux : ${Number(userLoanRate).toFixed(2)} %${escSvg(feTxt)}</text>`;
+  }
+
+  let paths = "";
+  series.forEach((s) => {
+    const col = s.color || "#3b82f6";
+    const dPath = s.points
+      .map((p, i) => `${i === 0 ? "M" : "L"}${xOf(p.month).toFixed(1)},${yOf(p.value).toFixed(1)}`)
+      .join(" ");
+    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="2.2" stroke-linejoin="round" />`;
+
+    const dotStep = Math.max(1, Math.floor(s.points.length / 28));
+    s.points.forEach((p, i) => {
+      if (i % dotStep === 0 || i === s.points.length - 1) {
+        paths += `
+          <circle cx="${xOf(p.month).toFixed(1)}" cy="${yOf(p.value).toFixed(1)}" r="${i === s.points.length - 1 ? "3.8" : "2.5"}"
+            fill="${col}" stroke="var(--card)" stroke-width="1">
+            <title>${escSvg(`${s.label} • ${fmtMonth(p.month)} : ${Number(p.value).toFixed(2)} %`)}</title>
+          </circle>`;
+      }
+    });
+  });
+
+  const tickCount = Math.min(7, allMonths.length);
+  let xLabels = "";
+  for (let i = 0; i < tickCount; i++) {
+    const idx = tickCount === 1 ? 0 : Math.round((i / (tickCount - 1)) * (allMonths.length - 1));
+    const m = allMonths[idx];
+    xLabels += `<text x="${xOf(m).toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${fmtMonth(m)}</text>`;
+  }
+
+  const legend = series
+    .map((s) => {
+      const arrow = s.direction === "rising" ? "↗" : s.direction === "falling" ? "↘" : "→";
+      const dSign = s.delta_6m >= 0 ? "+" : "";
+      const dCls = s.direction === "falling" ? "positive" : s.direction === "rising" ? "negative" : "muted";
+      return `
+        <span style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--bg);border:1px solid var(--border);font-size:0.78rem;">
+          <span class="dot" style="background:${s.color}"></span>
+          <strong>${escSvg(s.label)}</strong>
+          <span>${s.latest !== null ? `${Number(s.latest).toFixed(2)} %` : "—"}</span>
+          <span class="${dCls}" title="Variation sur 6 mois">(${arrow} ${dSign}${s.delta_6m} pt / 6m)</span>
+        </span>`;
+    })
+    .join("");
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      ${grid}
+      ${refLine}
+      ${paths}
+      ${xLabels}
+    </svg>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;">
+      ${legend}
+    </div>
+  `;
+}

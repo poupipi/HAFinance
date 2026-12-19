@@ -1335,6 +1335,74 @@ def test_real_estate_assets_and_net_worth(tmp_path: Path, monkeypatch: pytest.Mo
         assert client.get("/api/real-estate").json() == []
 
 
+def test_loan_simulation_and_ecb_interest_rates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+    from app.services.interest_rates import InterestRateService, _parse_ecb_csv
+
+    test_db = Database(tmp_path / "sim_rates.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    # 1. Verify ECB CSV parsing (monthly & daily aggregated to monthly)
+    sample_ecb = (
+        "KEY,TIME_PERIOD,OBS_VALUE\n"
+        "MIR.M.DE,2026-05,3.70\n"
+        "MIR.M.DE,2026-06,3.85\n"
+        "MIR.M.DE,2026-10,4.03\n"
+    )
+    parsed = _parse_ecb_csv(sample_ecb)
+    assert parsed == [
+        {"month": "2026-05", "value": 3.7},
+        {"month": "2026-06", "value": 3.85},
+        {"month": "2026-10", "value": 4.03},
+    ]
+
+    with TestClient(main_mod.app) as client:
+        loan = client.post(
+            "/api/loans",
+            json={
+                "name": "Test Baufinanzierung",
+                "institution": "ING",
+                "initial_principal": 475000,
+                "annual_interest_rate": 3.38,
+                "monthly_payment": 2525.42,
+                "start_date": "2026-02-28",
+                "fixed_rate_end_date": "2035-12-30",
+            },
+        ).json()
+
+        # 2. Annual Sondertilgung with cap enforcement (request 30k, capped at 21k)
+        sim = client.post(
+            f"/api/loans/{loan['id']}/simulate",
+            json={
+                "annual_sondertilgung": 30000,
+                "max_annual_sondertilgung": 21000,
+                "one_time_sondertilgung": 5000,
+                "post_fixed_rate": 4.5,
+            },
+        ).json()
+        assert sim["params"]["was_capped"] is True
+        assert sim["params"]["annual_sondertilgung"] == 21000.0
+        assert sim["comparison"]["interest_saved"] > 50000
+        assert sim["comparison"]["months_saved"] > 60
+        assert sim["comparison"]["equivalent_gross_savings_pct"] == 4.59
+        assert sim["comparison"]["refinance_rate_impact_eur"] > 0
+        assert sim["baseline"]["balance_at_fixed_end"] > sim["simulated"]["balance_at_fixed_end"]
+
+        # 3. Mock ECB fetch and verify caching via /api/market-rates/refresh and /api/market-rates
+        monkeypatch.setattr(
+            InterestRateService,
+            "_fetch_one",
+            lambda self, key, url, agg=False: (key, [{"month": "2026-04", "value": 3.7}, {"month": "2026-10", "value": 4.03}]),
+        )
+        ref = client.post("/api/market-rates/refresh").json()
+        assert ref["updated_series_count"] == 3
+        assert len(ref["series"]) == 3
+        cached = client.get("/api/market-rates").json()
+        assert cached["series"][0]["latest"] == 4.03
+        assert cached["series"][0]["direction"] == "rising"
+
+
 
 
 
