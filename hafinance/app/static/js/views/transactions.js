@@ -135,6 +135,9 @@ export async function renderTransactions() {
           const rowCat = catById.get(String(t.category_id)) || { color: t.category_color || "#64748b" };
           return `
         <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
+          <td style="width:32px;padding-right:4px;">
+            <input type="checkbox" class="tx-bulk-chk" data-tx-id="${t.id}" style="width:auto;cursor:pointer;" aria-label="Sélectionner l'opération ${t.id}" />
+          </td>
           <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
           <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
@@ -143,6 +146,7 @@ export async function renderTransactions() {
               ${t.is_fixed ? `<span class="badge badge-savings" title="${esc(t.recurring_name || "Coût fixe / Abonnement")}">🔁 Fixe</span>` : ""}
             </div>
             <div class="muted" style="font-size:0.78rem;max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description)}</div>
+            ${t.notes ? `<div style="font-size:0.76rem;color:var(--primary, #60a5fa);margin-top:2px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(t.notes)}">📝 ${esc(t.notes)}</div>` : ""}
           </td>
           <td>
             <select class="tx-cat-select" data-tx-id="${t.id}" style="min-width:165px;padding:5px 8px;${categorySelectStyle(rowCat)}">
@@ -155,7 +159,7 @@ export async function renderTransactions() {
         </tr>`;
         })
         .join("")
-    : `<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">Aucune transaction trouvée.</td></tr>`;
+    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:28px;">Aucune transaction trouvée.</td></tr>`;
 
   const donutData = byCat.map((c) => ({ name: c.name, total: c.total_abs, color: c.color }));
   const catViewHtml = byCat.length
@@ -284,7 +288,21 @@ export async function renderTransactions() {
         ${dupSum.ignored_groups ? `<div style="margin-top:10px;"><button class="btn btn-ghost btn-sm" id="btn-dup-restore">↺ Réafficher les ${dupSum.ignored_groups} groupe(s) marqués « Pas un doublon »</button></div>` : ""}
       </div>`;
 
+  const bulkCatOpts = renderGroupedCategoryOptions(categories, null);
   const listViewHtml = `
+    <div id="tx-bulk-bar" class="step-box bulk-action-bar hidden">
+      <div style="font-size:0.86rem;font-weight:600;">
+        ☑ <span id="tx-bulk-count">0</span> opération(s) sélectionnée(s)
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <select id="tx-bulk-cat" style="min-width:200px;padding:5px 8px;font-size:0.84rem;">
+          <option value="">— Choisir la catégorie à appliquer —</option>
+          ${bulkCatOpts}
+        </select>
+        <button type="button" class="btn btn-sm" id="btn-tx-bulk-apply">✓ Appliquer en masse</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-tx-bulk-clear">Annuler</button>
+      </div>
+    </div>
     <div class="section-header" style="margin-bottom:10px;">
       <div class="muted" style="font-size:0.82rem;">
         Affichage <strong>${startIdx}–${endIdx}</strong> sur <strong>${txResp.total}</strong> opération(s)
@@ -298,7 +316,12 @@ export async function renderTransactions() {
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th></tr>
+          <tr>
+            <th style="width:32px;padding-right:4px;">
+              <input type="checkbox" id="tx-bulk-all" title="Tout sélectionner sur cette page" style="width:auto;cursor:pointer;" />
+            </th>
+            <th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th>
+          </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>
       </table>
@@ -330,7 +353,7 @@ export async function renderTransactions() {
 
     <div class="card">
       <div class="filters-bar">
-        <input type="text" id="tx-search" placeholder="Rechercher un tiers ou un libellé..." value="${esc(state.txFilters.search)}" />
+        <input type="text" id="tx-search" placeholder="Rechercher un tiers, un libellé ou une note..." value="${esc(state.txFilters.search)}" />
         <select id="tx-period-filter">
           <option value="">Période rapide (toutes)</option>
           ${txYearOpts ? `<optgroup label="Par année">${txYearOpts}</optgroup>` : ""}
@@ -739,6 +762,72 @@ export async function renderTransactions() {
       applyCategoryTintToRowAndSelect(txId, newCatId);
       toast("Catégorie mise à jour.", "success");
     });
+  });
+
+  // Bulk category editing controls (with Shift+Click range selection)
+  const bulkBar = document.getElementById("tx-bulk-bar");
+  const bulkCountEl = document.getElementById("tx-bulk-count");
+  const bulkAllChk = document.getElementById("tx-bulk-all");
+  const bulkChks = Array.from(document.querySelectorAll(".tx-bulk-chk"));
+  let lastBulkIdx = -1;
+
+  const syncBulkBar = () => {
+    const checked = bulkChks.filter((c) => c.checked);
+    if (bulkCountEl) bulkCountEl.textContent = String(checked.length);
+    if (bulkBar) bulkBar.classList.toggle("hidden", checked.length === 0);
+    if (bulkAllChk) {
+      bulkAllChk.checked = bulkChks.length > 0 && checked.length === bulkChks.length;
+      bulkAllChk.indeterminate = checked.length > 0 && checked.length < bulkChks.length;
+    }
+  };
+
+  bulkAllChk?.addEventListener("change", () => {
+    bulkChks.forEach((c) => {
+      c.checked = bulkAllChk.checked;
+    });
+    syncBulkBar();
+  });
+
+  bulkChks.forEach((chk, idx) => {
+    chk.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (e.shiftKey && lastBulkIdx >= 0 && lastBulkIdx !== idx) {
+        const [a, b] = lastBulkIdx < idx ? [lastBulkIdx, idx] : [idx, lastBulkIdx];
+        for (let i = a; i <= b; i++) {
+          bulkChks[i].checked = chk.checked;
+        }
+      }
+      lastBulkIdx = idx;
+      syncBulkBar();
+    });
+  });
+
+  document.getElementById("btn-tx-bulk-clear")?.addEventListener("click", () => {
+    bulkChks.forEach((c) => {
+      c.checked = false;
+    });
+    lastBulkIdx = -1;
+    syncBulkBar();
+  });
+
+  document.getElementById("btn-tx-bulk-apply")?.addEventListener("click", async () => {
+    const ids = bulkChks.filter((c) => c.checked).map((c) => Number(c.dataset.txId));
+    const catId = document.getElementById("tx-bulk-cat")?.value;
+    if (!ids.length) {
+      toast("Aucune opération sélectionnée.", "info");
+      return;
+    }
+    if (!catId) {
+      toast("Choisis d'abord une catégorie à appliquer.", "error");
+      return;
+    }
+    try {
+      const res = await api.bulkUpdateTxCategory(ids, catId);
+      toast(`${res.updated} opération(s) classée(s) dans « ${res.category_name} » !`, "success");
+      renderTransactions();
+    } catch (err) {
+      toast(err.message || "Erreur lors de la mise à jour en masse.", "error");
+    }
   });
 
   document.querySelectorAll(".tx-clickable-row").forEach((row) => {

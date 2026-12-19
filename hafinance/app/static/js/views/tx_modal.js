@@ -173,6 +173,14 @@ export async function openTransactionModal(txId) {
           <div class="detail-value" style="white-space:pre-wrap;">${esc(tx.description || "—")}</div>
         </div>
 
+        <div class="detail-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+            <div class="detail-label" style="margin:0;">📝 Note personnelle (recherchable)</div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-modal-save-note" style="padding:3px 10px;font-size:0.78rem;">💾 Enregistrer</button>
+          </div>
+          <textarea id="modal-tx-notes" rows="2" placeholder="Ex : remboursé par note de frais, cadeau anniversaire, garantie 2 ans..." style="width:100%;resize:vertical;font-size:0.84rem;">${esc(tx.notes || "")}</textarea>
+        </div>
+
         <div class="detail-grid">
           <div class="detail-item">
             <div class="detail-label">Date comptable / Date valeur</div>
@@ -180,8 +188,11 @@ export async function openTransactionModal(txId) {
           </div>
           <div class="detail-item">
             <div class="detail-label">Catégorie</div>
-            <div class="detail-value">
+            <div class="detail-value" style="display:flex;flex-direction:column;gap:6px;">
               <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;${categorySelectStyle(modalCat)}">${catOpts}</select>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-create-rule" style="align-self:flex-start;padding:3px 8px;font-size:0.76rem;" title="Créer une règle automatique pour classer ce tiers et les futurs achats similaires">
+                ⚡ Toujours classer ce tiers dans cette catégorie
+              </button>
             </div>
           </div>
           <div class="detail-item">
@@ -208,6 +219,7 @@ export async function openTransactionModal(txId) {
     backdrop.querySelector("#modal-tx-cat-select")?.addEventListener("change", async (e) => {
       const newCatId = e.target.value;
       await api.updateTxCategory(tx.id, newCatId);
+      tx.category_id = Number(newCatId);
       applyCategoryTintToRowAndSelect(tx.id, newCatId);
       const chosen = categories.find((c) => String(c.id) === String(newCatId));
       if (chosen) {
@@ -216,6 +228,71 @@ export async function openTransactionModal(txId) {
         e.target.style.borderLeft = `4px solid ${chosen.color}`;
       }
       toast("Catégorie mise à jour.", "success");
+    });
+
+    const saveNote = async () => {
+      const btn = backdrop.querySelector("#btn-modal-save-note");
+      const val = backdrop.querySelector("#modal-tx-notes")?.value ?? "";
+      try {
+        if (btn) btn.disabled = true;
+        await api.patchTransaction(tx.id, { notes: val });
+        tx.notes = val.trim();
+        toast(tx.notes ? "Note enregistrée." : "Note effacée.", "success");
+        if (state.tab === "transactions") {
+          renderCurrentTab();
+        }
+      } catch (err) {
+        toast(err.message || "Erreur lors de l'enregistrement de la note.", "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+    backdrop.querySelector("#btn-modal-save-note")?.addEventListener("click", saveNote);
+    backdrop.querySelector("#modal-tx-notes")?.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        saveNote();
+      }
+    });
+
+    backdrop.querySelector("#btn-modal-create-rule")?.addEventListener("click", async () => {
+      const selEl = backdrop.querySelector("#modal-tx-cat-select");
+      const selectedCatId = Number(selEl?.value || tx.category_id || 0);
+      const chosenCat = categories.find((c) => Number(c.id) === selectedCatId);
+      if (!chosenCat) {
+        toast("Sélectionne d'abord une catégorie.", "error");
+        return;
+      }
+      const hasCp = Boolean((tx.counterparty || "").trim());
+      const defaultPattern = hasCp
+        ? tx.counterparty.trim()
+        : (tx.description || "").trim().slice(0, 40);
+      const pattern = window.prompt(
+        `Motif à reconnaître pour classer automatiquement dans « ${chosenCat.name} » :\n(insensible à la casse, tu peux raccourcir pour couvrir plus de variantes)`,
+        defaultPattern
+      );
+      if (!pattern || !pattern.trim()) return;
+      const cleanPattern = pattern.trim();
+      try {
+        await api.createRule({
+          name: `Auto: ${cleanPattern.slice(0, 36)}`,
+          pattern: cleanPattern,
+          match_field: hasCp ? "counterparty" : "any",
+          category_id: selectedCatId,
+          priority: 15,
+          is_regex: false,
+        });
+        await api.updateTxCategory(tx.id, selectedCatId);
+        const res = await api.applyRules();
+        toast(
+          `Règle « ${cleanPattern} » → ${chosenCat.name} créée et appliquée (${res.updated || 0} opération(s) mise(s) à jour) !`,
+          "success"
+        );
+        closeModal();
+        renderCurrentTab();
+      } catch (err) {
+        toast(err.message || "Impossible de créer la règle.", "error");
+      }
     });
   } catch (err) {
     toast(err.message || "Impossible de charger les détails.", "error");

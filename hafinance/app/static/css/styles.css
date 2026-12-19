@@ -713,6 +713,19 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   white-space: pre-wrap;
   word-break: break-word;
 }
+.bulk-action-bar {
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border-color: rgba(59, 130, 246, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bulk-action-bar.hidden {
+  display: none;
+}
 
 @media (max-width: 920px) {
   .sidebar { display: none; }

@@ -199,6 +199,12 @@ class AccountCreate(BaseModel):
 
 
 class TransactionCategoryPatch(BaseModel):
+    category_id: int | None = None
+    notes: str | None = None
+
+
+class TransactionBulkCategoryPayload(BaseModel):
+    tx_ids: list[int] = Field(..., min_length=1)
     category_id: int
 
 
@@ -575,9 +581,9 @@ def list_transactions(
             clauses.append("substr(t.booking_date, 1, 7) = ?")
             params.append(eff_period)
     if search:
-        clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ?)")
+        clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ? OR LOWER(COALESCE(t.notes, '')) LIKE ?)")
         like = f"%{search.lower().strip()}%"
-        params.extend([like, like])
+        params.extend([like, like, like])
     if direction == "expense":
         clauses.append("t.amount < 0")
     elif direction == "income":
@@ -605,7 +611,7 @@ def list_transactions(
                 SELECT
                     t.id, t.account_id, a.name AS account_name, a.institution,
                     t.booking_date, t.value_date, t.amount, t.currency,
-                    t.counterparty, t.description, t.status,
+                    t.counterparty, t.description, COALESCE(t.notes, '') AS notes, t.status,
                     t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
                     COALESCE(c.color, '#64748b') AS category_color,
                     COALESCE(c.kind, 'expense') AS category_kind
@@ -748,6 +754,7 @@ def export_transactions_csv(
         "categorie",
         "cout_fixe",
         "abonnement",
+        "note",
         "source",
     ])
     for t in items:
@@ -766,6 +773,7 @@ def export_transactions_csv(
             t["category_name"],
             "Oui" if t.get("is_fixed") else "Non",
             t.get("recurring_name") or "",
+            t.get("notes") or "",
             src_map.get(t["id"], "csv"),
         ])
 
@@ -1027,6 +1035,23 @@ def restore_duplicate_groups() -> dict[str, int]:
     return {"restored": DuplicateService(db).restore_dismissed()}
 
 
+@app.post("/api/transactions/bulk-category")
+def bulk_update_transaction_category(payload: TransactionBulkCategoryPayload) -> dict[str, Any]:
+    tx_ids = sorted({int(i) for i in payload.tx_ids if int(i) > 0})
+    if not tx_ids:
+        raise HTTPException(status_code=400, detail="Aucune opération sélectionnée.")
+    with db.session() as conn:
+        cat = conn.execute("SELECT id, name FROM categories WHERE id = ?", (payload.category_id,)).fetchone()
+        if not cat:
+            raise HTTPException(status_code=404, detail="Catégorie introuvable.")
+        placeholders = ",".join("?" for _ in tx_ids)
+        cur = conn.execute(
+            f"UPDATE transactions SET category_id = ? WHERE id IN ({placeholders})",
+            [payload.category_id, *tx_ids],
+        )
+    return {"updated": cur.rowcount, "category_id": payload.category_id, "category_name": cat["name"]}
+
+
 @app.get("/api/transactions/{tx_id}")
 def get_transaction_detail(tx_id: int) -> dict[str, Any]:
     with db.session() as conn:
@@ -1037,6 +1062,7 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
                 a.iban AS account_iban, a.account_type,
                 t.external_id, t.dedup_hash, t.booking_date, t.value_date,
                 t.amount, t.currency, t.counterparty, t.description,
+                COALESCE(t.notes, '') AS notes,
                 t.status, t.is_demo, t.raw_json, t.created_at,
                 t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
                 COALESCE(c.color, '#64748b') AS category_color,
@@ -1186,14 +1212,26 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
 
 @app.patch("/api/transactions/{tx_id}")
 def update_transaction_category(tx_id: int, payload: TransactionCategoryPatch) -> dict[str, Any]:
+    updates: list[str] = []
+    params: list[Any] = []
+    if payload.category_id is not None:
+        updates.append("category_id = ?")
+        params.append(payload.category_id)
+    if payload.notes is not None:
+        updates.append("notes = ?")
+        params.append(payload.notes.strip())
+    if not updates:
+        raise HTTPException(status_code=400, detail="Aucun champ à mettre à jour.")
+    params.append(tx_id)
     with db.session() as conn:
         cur = conn.execute(
-            "UPDATE transactions SET category_id = ? WHERE id = ?",
-            (payload.category_id, tx_id),
+            f"UPDATE transactions SET {', '.join(updates)} WHERE id = ?",
+            params,
         )
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Transaction introuvable")
-    return {"updated": True}
+        row = conn.execute("SELECT id, category_id, COALESCE(notes, '') AS notes FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    return {"updated": True, "id": row["id"], "category_id": row["category_id"], "notes": row["notes"]}
 
 
 @app.get("/api/categories")

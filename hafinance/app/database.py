@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     description TEXT DEFAULT '',
     category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
     status TEXT NOT NULL DEFAULT 'BOOK',
+    notes TEXT DEFAULT '',
     is_demo INTEGER NOT NULL DEFAULT 0,
     raw_json TEXT,
     created_at TEXT NOT NULL
@@ -308,6 +309,9 @@ class Database:
             snap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(net_worth_snapshots)").fetchall()}
             if "real_estate_total" not in snap_cols:
                 conn.execute("ALTER TABLE net_worth_snapshots ADD COLUMN real_estate_total REAL NOT NULL DEFAULT 0.0")
+            tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+            if "notes" not in tx_cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN notes TEXT DEFAULT ''")
             for name, kind, color, icon in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, ?)",

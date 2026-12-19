@@ -1637,6 +1637,64 @@ def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monke
             conn_bk.close()
 
 
+def test_transaction_notes_search_and_bulk_category(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Personal notes persist, are searchable, exported in CSV, and bulk category edit updates multiple rows."""
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "bulk_notes.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 2000, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        tx_ids = []
+        for idx, cp in enumerate(["Boulangerie A", "Boulangerie B", "Librairie C"], start=1):
+            c = conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, 'Achat', ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc_id, f"bn{idx}", f"2026-10-0{idx}", -15.0 * idx, cp, cats["Non catégorisé"]),
+            )
+            tx_ids.append(c.lastrowid)
+
+    with TestClient(main_mod.app) as client:
+        # 1. Save a personal note on tx 1 without touching category
+        r_note = client.patch(f"/api/transactions/{tx_ids[0]}", json={"notes": "Remboursé note de frais client"})
+        assert r_note.status_code == 200
+        assert r_note.json()["notes"] == "Remboursé note de frais client"
+
+        # 2. Detail endpoint returns the note
+        det = client.get(f"/api/transactions/{tx_ids[0]}").json()
+        assert det["notes"] == "Remboursé note de frais client"
+
+        # 3. Search finds the transaction by note text
+        r_search = client.get("/api/transactions?search=note+de+frais").json()
+        assert r_search["total"] == 1
+        assert r_search["items"][0]["id"] == tx_ids[0]
+        assert r_search["items"][0]["notes"] == "Remboursé note de frais client"
+
+        # 4. CSV export includes the note
+        csv_resp = client.get("/api/transactions/export.csv")
+        assert csv_resp.status_code == 200
+        assert "Remboursé note de frais client" in csv_resp.text
+
+        # 5. Bulk category update moves tx 1 & tx 2 into Courses & Alimentation
+        target_cat = cats["Courses & Alimentation"]
+        r_bulk = client.post(
+            "/api/transactions/bulk-category",
+            json={"tx_ids": [tx_ids[0], tx_ids[1]], "category_id": target_cat},
+        )
+        assert r_bulk.status_code == 200
+        assert r_bulk.json()["updated"] == 2
+
+        r_check = client.get(f"/api/transactions?category_ids={target_cat}").json()
+        assert r_check["total"] == 2
+        assert {it["id"] for it in r_check["items"]} == {tx_ids[0], tx_ids[1]}
+
+
 
 
 
