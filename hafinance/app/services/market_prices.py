@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -90,12 +90,76 @@ class MarketPriceService:
             return None
         return round(float(price), 4), price_date, currency
 
-    def refresh_all_prices(self) -> dict[str, Any]:
+    def fetch_price_history(
+        self, ticker: str, range_str: str = "5y", interval: str = "1d"
+    ) -> tuple[list[tuple[str, float]], str] | None:
+        """Fetch historical daily/weekly close prices from Yahoo Finance chart API.
+
+        Returns ([(price_date_iso, close_price), ...], currency) or None.
+        """
+        try:
+            with httpx.Client(timeout=20.0, headers=HEADERS) as client:
+                resp = client.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+                    params={"range": range_str, "interval": interval},
+                )
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+        except Exception as exc:
+            logger.warning("Yahoo history échoué pour %s (%s): %s", ticker, range_str, exc)
+            return None
+
+        results = (data.get("chart") or {}).get("result") or []
+        if not results:
+            return None
+        r0 = results[0]
+        meta = r0.get("meta") or {}
+        currency = str(meta.get("currency") or "EUR").upper()
+        timestamps = r0.get("timestamp") or []
+        closes = ((r0.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+
+        by_date: dict[str, float] = {}
+        for ts, cl in zip(timestamps, closes):
+            if cl is None:
+                continue
+            try:
+                val = round(float(cl), 4)
+                if val <= 0:
+                    continue
+                d_iso = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+                by_date[d_iso] = val
+            except Exception:
+                continue
+
+        # Ensure regularMarketPrice is included for latest trading day if present
+        reg_price = meta.get("regularMarketPrice")
+        if reg_price is not None and timestamps:
+            try:
+                val = round(float(reg_price), 4)
+                if val > 0:
+                    last_d = datetime.fromtimestamp(timestamps[-1], tz=timezone.utc).date().isoformat()
+                    by_date[last_d] = val
+            except Exception:
+                pass
+
+        if not by_date:
+            return None
+        return sorted(by_date.items()), currency
+
+    def refresh_all_prices(self, full_history: bool = False) -> dict[str, Any]:
         started_at = utc_now_iso()
         with self.db.session() as conn:
             securities = conn.execute("SELECT id, isin, ticker, name FROM securities").fetchall()
+            hist_counts = {
+                int(r["security_id"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT security_id, COUNT(*) AS cnt FROM price_history GROUP BY security_id"
+                ).fetchall()
+            }
 
         updated = 0
+        history_points_saved = 0
         failed: list[str] = []
 
         for sec in securities:
@@ -107,6 +171,30 @@ class MarketPriceService:
                         conn.execute("UPDATE securities SET ticker = ? WHERE id = ?", (ticker, sec["id"]))
             if not ticker:
                 failed.append(f"{sec['isin']} (ticker introuvable)")
+                continue
+
+            # Automatically fetch 5 years of daily history on first sync (or when full_history=True)
+            need_full = full_history or hist_counts.get(int(sec["id"]), 0) < 30
+            hist_res = self.fetch_price_history(ticker, range_str="5y" if need_full else "1mo", interval="1d")
+            if hist_res:
+                points, currency = hist_res
+                price_date, price = points[-1]
+                with self.db.session() as conn:
+                    conn.execute(
+                        "UPDATE securities SET last_price = ?, last_price_date = ?, currency = ? WHERE id = ?",
+                        (price, price_date, currency, sec["id"]),
+                    )
+                    conn.executemany(
+                        """
+                        INSERT INTO price_history (security_id, price_date, close_price, currency)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(security_id, price_date)
+                        DO UPDATE SET close_price = excluded.close_price
+                        """,
+                        [(sec["id"], d_iso, p_val, currency) for d_iso, p_val in points],
+                    )
+                history_points_saved += len(points)
+                updated += 1
                 continue
 
             quote = self.fetch_latest_price(ticker)
@@ -129,13 +217,17 @@ class MarketPriceService:
                     """,
                     (sec["id"], price_date, price, currency),
                 )
+            history_points_saved += 1
             updated += 1
 
         # Also update investment account balances based on latest positions
         self.recalculate_investment_account_balances()
 
         status = "success" if not failed else ("partial" if updated > 0 else "error")
-        msg = f"{updated}/{len(securities)} cours mis à jour." + (f" Échecs: {', '.join(failed)}" if failed else "")
+        msg = (
+            f"{updated}/{len(securities)} cours mis à jour ({history_points_saved} points d'historique)."
+            + (f" Échecs: {', '.join(failed)}" if failed else "")
+        )
         self.db.log_sync_run(
             source="market_prices",
             status=status,
@@ -144,7 +236,107 @@ class MarketPriceService:
             message=msg,
             started_at=started_at,
         )
-        return {"status": status, "updated": updated, "total": len(securities), "failed": failed, "message": msg}
+        return {
+            "status": status,
+            "updated": updated,
+            "total": len(securities),
+            "history_points": history_points_saved,
+            "failed": failed,
+            "message": msg,
+        }
+
+    def get_securities_history(
+        self,
+        period: str = "1y",
+        security_id: int | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Return historical price series for active held securities over the requested period."""
+        period_days = {
+            "1m": 31,
+            "3m": 92,
+            "6m": 183,
+            "1y": 366,
+            "3y": 365 * 3 + 1,
+            "5y": 365 * 5 + 2,
+            "max": None,
+        }
+        days = period_days.get(period, 366)
+        cutoff = (date.today() - timedelta(days=days)).isoformat() if days else None
+
+        holdings = self.get_portfolio_holdings(account_id=account_id)
+        # Aggregate holdings by security_id (in case same ETF is held across parent + child accounts)
+        sec_meta: dict[int, dict[str, Any]] = {}
+        for h in holdings:
+            sid = int(h["security_id"])
+            if security_id is not None and sid != security_id:
+                continue
+            if sid not in sec_meta:
+                sec_meta[sid] = {
+                    "security_id": sid,
+                    "isin": h["isin"],
+                    "ticker": h["ticker"],
+                    "name": h["name"],
+                    "currency": h["currency"],
+                    "quantity": 0.0,
+                    "cost_basis": 0.0,
+                    "current_price": h["current_price"],
+                }
+            sec_meta[sid]["quantity"] += float(h["quantity"])
+            sec_meta[sid]["cost_basis"] += float(h["cost_basis"])
+
+        palette = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#ef4444", "#84cc16"]
+        series_list: list[dict[str, Any]] = []
+
+        with self.db.session() as conn:
+            for idx, (sid, meta) in enumerate(sec_meta.items()):
+                if cutoff:
+                    rows = conn.execute(
+                        "SELECT price_date, close_price FROM price_history WHERE security_id = ? AND price_date >= ? ORDER BY price_date ASC",
+                        (sid, cutoff),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT price_date, close_price FROM price_history WHERE security_id = ? ORDER BY price_date ASC",
+                        (sid,),
+                    ).fetchall()
+
+                pts = [{"date": r["price_date"], "price": round(float(r["close_price"]), 4)} for r in rows]
+                # Downsample gently to <= 180 points while preserving first & last exact points
+                if len(pts) > 180:
+                    step = (len(pts) - 1) / 179.0
+                    sampled = [pts[int(round(i * step))] for i in range(180)]
+                    sampled[-1] = pts[-1]
+                    pts = sampled
+
+                start_p = pts[0]["price"] if pts else 0.0
+                end_p = pts[-1]["price"] if pts else meta["current_price"]
+                ret_pct = round(((end_p - start_p) / start_p) * 100.0, 2) if start_p > 0 else 0.0
+                qty = meta["quantity"]
+                avg_cost = round(meta["cost_basis"] / qty, 4) if qty > 0 else 0.0
+
+                series_list.append(
+                    {
+                        "security_id": sid,
+                        "isin": meta["isin"],
+                        "ticker": meta["ticker"],
+                        "name": meta["name"],
+                        "currency": meta["currency"],
+                        "avg_cost": avg_cost,
+                        "quantity": round(qty, 6),
+                        "color": palette[idx % len(palette)],
+                        "start_price": start_p,
+                        "end_price": end_p,
+                        "period_return_pct": ret_pct,
+                        "points_count": len(pts),
+                        "points": pts,
+                    }
+                )
+
+        return {
+            "period": period,
+            "series": series_list,
+        }
 
     def get_portfolio_holdings(self, account_id: int | None = None) -> list[dict[str, Any]]:
         """Compute current holdings, average cost basis (PRU), valuation, unrealized P&L, and dividends."""

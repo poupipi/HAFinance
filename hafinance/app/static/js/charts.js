@@ -452,3 +452,178 @@ export function renderGroupedStackedBarChart(months, incomeSeries, expensesSerie
     </div>
   `;
 }
+
+export function renderSecurityPriceChart(seriesList, opts = {}) {
+  const { mode = "auto" } = opts || {};
+  const valid = (seriesList || []).filter((s) => (s.points || []).length >= 2);
+  if (!valid.length) {
+    return `
+      <div class="muted" style="padding:32px;text-align:center;">
+        <div>Aucun historique de cours enregistré pour le moment (clique sur <strong>↻ Actualiser les cours</strong> pour télécharger 5 ans d'historique via Yahoo Finance).</div>
+        <button class="btn btn-sm" id="btn-fetch-full-history" style="margin-top:12px;">📥 Télécharger 5 ans d'historique</button>
+      </div>`;
+  }
+
+  const isSingle = valid.length === 1 && mode !== "compare";
+  const w = 840;
+  const h = 285;
+  const padL = 62;
+  const padR = 18;
+  const padT = 22;
+  const padB = 34;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+
+  // Build unified chronological X axis across all valid series
+  const allDates = Array.from(new Set(valid.flatMap((s) => s.points.map((p) => p.date)))).sort();
+  const dateIndex = new Map(allDates.map((d, i) => [d, i]));
+  const xOf = (d) => padL + (allDates.length > 1 ? (dateIndex.get(d) / (allDates.length - 1)) * cw : cw / 2);
+
+  let yMin;
+  let yMax;
+  let seriesPts;
+  let pruY = null;
+
+  if (isSingle) {
+    const s = valid[0];
+    const prices = s.points.map((p) => p.price);
+    const pru = Number(s.avg_cost || 0);
+    const allVals = pru > 0 ? [...prices, pru] : prices;
+    const rawMin = Math.min(...allVals);
+    const rawMax = Math.max(...allVals);
+    const pad = Math.max(0.5, (rawMax - rawMin) * 0.08);
+    yMin = Math.max(0, rawMin - pad);
+    yMax = rawMax + pad;
+    const yOf = (v) => padT + ch - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * ch;
+    seriesPts = [
+      {
+        ...s,
+        coords: s.points.map((p) => ({
+          x: xOf(p.date),
+          y: yOf(p.price),
+          date: p.date,
+          val: p.price,
+          label: `${fmtDate(p.date)} : ${fmtEur(p.price)}`,
+        })),
+      },
+    ];
+    if (pru > 0) pruY = yOf(pru);
+  } else {
+    // Normalized % change from each security's first price in the period
+    const allPcts = [0];
+    const normalized = valid.map((s) => {
+      const base = s.points[0].price || 1;
+      const pts = s.points.map((p) => {
+        const pct = ((p.price - base) / base) * 100;
+        allPcts.push(pct);
+        return { date: p.date, price: p.price, pct };
+      });
+      return { ...s, normPts: pts };
+    });
+    const rawMin = Math.min(...allPcts);
+    const rawMax = Math.max(...allPcts);
+    const pad = Math.max(1, (rawMax - rawMin) * 0.1);
+    yMin = rawMin - pad;
+    yMax = rawMax + pad;
+    const yOf = (v) => padT + ch - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * ch;
+    seriesPts = normalized.map((s) => ({
+      ...s,
+      coords: s.normPts.map((p) => ({
+        x: xOf(p.date),
+        y: yOf(p.pct),
+        date: p.date,
+        val: p.pct,
+        label: `${s.name} • ${fmtDate(p.date)} : ${p.pct >= 0 ? "+" : ""}${p.pct.toFixed(2)} % (${fmtEur(p.price)})`,
+      })),
+    }));
+  }
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (ch / 4) * i;
+    const val = yMax - ((yMax - yMin) / 4) * i;
+    const lbl = isSingle ? `${val.toFixed(val >= 100 ? 0 : 1)} €` : `${val >= 0 ? "+" : ""}${val.toFixed(1)} %`;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${lbl}</text>`;
+  }
+
+  // 0% baseline in comparison mode
+  let refLine = "";
+  if (!isSingle && yMin < 0 && yMax > 0) {
+    const y0 = padT + ch - ((0 - yMin) / (yMax - yMin)) * ch;
+    refLine += `<line x1="${padL}" y1="${y0.toFixed(1)}" x2="${w - padR}" y2="${y0.toFixed(1)}" stroke="var(--text-muted)" stroke-width="1.1" opacity="0.65" />`;
+  }
+  // PRU reference line in single-security mode
+  if (isSingle && pruY !== null) {
+    const pruVal = valid[0].avg_cost;
+    refLine += `
+      <line x1="${padL}" y1="${pruY.toFixed(1)}" x2="${w - padR}" y2="${pruY.toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.9" />
+      <text x="${w - padR - 4}" y="${Math.max(padT + 11, pruY - 5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="600" fill="#f59e0b">PRU : ${fmtEur(pruVal)}</text>`;
+  }
+
+  let defs = "";
+  let paths = "";
+  seriesPts.forEach((s, idx) => {
+    const col = s.color || "#3b82f6";
+    const dPath = s.coords.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    if (isSingle) {
+      defs += `
+        <linearGradient id="secAreaGrad${idx}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${col}" stop-opacity="0.32" />
+          <stop offset="100%" stop-color="${col}" stop-opacity="0.02" />
+        </linearGradient>`;
+      const areaD = `${dPath} L${s.coords[s.coords.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${s.coords[0].x.toFixed(1)},${(padT + ch).toFixed(1)} Z`;
+      paths += `<path d="${areaD}" fill="url(#secAreaGrad${idx})" />`;
+    }
+    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="${isSingle ? "2.4" : "2.1"}" stroke-linejoin="round" />`;
+
+    // Interactive hover dots (sample <= 36 points for smooth SVG tooltip hover)
+    const dotStep = Math.max(1, Math.floor(s.coords.length / 36));
+    s.coords.forEach((p, i) => {
+      if (i % dotStep === 0 || i === s.coords.length - 1) {
+        paths += `
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${i === s.coords.length - 1 ? "3.8" : "2.6"}"
+            fill="${col}" stroke="var(--card)" stroke-width="1" opacity="${i === s.coords.length - 1 ? "1" : "0.75"}">
+            <title>${p.label}</title>
+          </circle>`;
+      }
+    });
+  });
+
+  // X-axis date ticks (dd-mm-yyyy)
+  const tickCount = Math.min(6, allDates.length);
+  let xLabels = "";
+  for (let i = 0; i < tickCount; i++) {
+    const idx = tickCount === 1 ? 0 : Math.round((i / (tickCount - 1)) * (allDates.length - 1));
+    const dt = allDates[idx];
+    const tx = xOf(dt);
+    xLabels += `<text x="${tx.toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${fmtDate(dt)}</text>`;
+  }
+
+  const legend = seriesPts
+    .map((s) => {
+      const sign = s.period_return_pct >= 0 ? "+" : "";
+      const cls = s.period_return_pct >= 0 ? "positive" : "negative";
+      return `
+        <span class="inv-legend-pill" data-sec-id="${s.security_id}" style="cursor:pointer;display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;background:var(--bg);border:1px solid var(--border);font-size:0.78rem;">
+          <span class="dot" style="background:${s.color}"></span>
+          <strong>${s.name.slice(0, 32)}</strong>
+          <span class="muted">${fmtEur(s.end_price)}</span>
+          <strong class="${cls}">${sign}${s.period_return_pct}%</strong>
+        </span>`;
+    })
+    .join("");
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      ${defs ? `<defs>${defs}</defs>` : ""}
+      ${grid}
+      ${refLine}
+      ${paths}
+      ${xLabels}
+    </svg>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;">
+      ${legend}
+    </div>
+  `;
+}

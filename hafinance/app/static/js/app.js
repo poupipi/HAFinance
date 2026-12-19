@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart } from "./charts.js";
+import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart, renderSecurityPriceChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
@@ -14,6 +14,11 @@ const state = {
     mode: "category", // "category" | "fixed_vs_variable" | "fixed_only" | "variable_only"
   },
   analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, fixedFilter, amount }
+  invFilters: {
+    account_id: "",
+    security_id: "",
+    period: "1y",
+  },
   txViewMode: "list", // "list" | "categories" | "duplicates"
   txFilters: {
     account_id: "",
@@ -1689,10 +1694,32 @@ async function renderAnalytics() {
 async function renderInvestments() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
-  actions.innerHTML = `<button class="btn btn-sm" id="btn-refresh-prices">📈 Actualiser les cours (ISIN)</button>`;
+  actions.innerHTML = `
+    <button class="btn btn-secondary btn-sm" id="btn-refresh-full-history" title="Télécharger jusqu'à 5 ans d'historique quotidien Yahoo Finance">📥 Historique 5 ans</button>
+    <button class="btn btn-sm" id="btn-refresh-prices">📈 Actualiser les cours (ISIN)</button>`;
 
-  const [portfolio, trades, accounts] = await Promise.all([api.portfolio(), api.trades(), api.accounts()]);
+  const invF = state.invFilters;
+  const [portfolio, trades, accounts, histResp] = await Promise.all([
+    api.portfolio(invF.account_id),
+    api.trades(invF.account_id),
+    api.accounts(),
+    api.investmentsHistory({
+      period: invF.period,
+      securityId: invF.security_id,
+      accountId: invF.account_id,
+    }),
+  ]);
   const invAccounts = accounts.filter((a) => a.account_type === "investment");
+
+  // Unique held securities for dropdown
+  const uniqueSecsMap = new Map();
+  for (const h of portfolio.holdings) {
+    if (!uniqueSecsMap.has(h.security_id)) uniqueSecsMap.set(h.security_id, h);
+  }
+  const uniqueSecs = Array.from(uniqueSecsMap.values());
+  if (invF.security_id && !uniqueSecsMap.has(Number(invF.security_id))) {
+    invF.security_id = "";
+  }
 
   const colors = ["#3b82f6", "#10b981", "#8b5cf6", "#f59e0b", "#ec4899", "#06b6d4", "#14b8a6"];
   const donutItems = portfolio.holdings.map((h, i) => ({
@@ -1705,7 +1732,7 @@ async function renderInvestments() {
     ? portfolio.holdings
         .map(
           (h) => `
-      <tr>
+      <tr class="tx-clickable-row inv-holding-row" data-sec-id="${h.security_id}" title="Cliquer pour afficher la courbe d'évolution de ce titre">
         <td>
           <div style="font-weight:600;">${esc(h.name)}</div>
           <div class="muted" style="font-size:0.76rem;">${esc(h.isin)} ${h.ticker ? `• ${esc(h.ticker)}` : ""} • ${esc(h.account_name)}</div>
@@ -1720,11 +1747,41 @@ async function renderInvestments() {
       </tr>`
         )
         .join("")
-    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">Aucune position. Importe tes PDF ING ou CSV SG dans Synchro & Imports, ou saisis un ordre ci-dessous.</td></tr>`;
+    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">Aucune position. Importe tes CSV/PDF ING ou CSV SG dans Synchro & Imports, ou saisis un ordre ci-dessous.</td></tr>`;
 
   const invAccOpts = invAccounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  const invFilterAccOpts = invAccounts
+    .map((a) => `<option value="${a.id}" ${String(a.id) === String(invF.account_id) ? "selected" : ""}>${esc(a.name)}</option>`)
+    .join("");
+  const secFilterOpts = uniqueSecs
+    .map((s) => `<option value="${s.security_id}" ${String(s.security_id) === String(invF.security_id) ? "selected" : ""}>${esc(s.name)} (${esc(s.isin)})</option>`)
+    .join("");
+  const periodBtns = [
+    ["1m", "1M"], ["3m", "3M"], ["6m", "6M"], ["1y", "1A"], ["3y", "3A"], ["5y", "5A"], ["max", "Max"],
+  ]
+    .map(
+      ([val, lbl]) =>
+        `<button class="btn btn-sm ${invF.period === val ? "" : "btn-secondary"} btn-inv-period" data-period="${val}" style="padding:4px 9px;">${lbl}</button>`
+    )
+    .join("");
 
   root.innerHTML = `
+    <div class="card" style="margin-bottom:18px;">
+      <div class="filters-bar" style="margin-bottom:0;align-items:center;">
+        <select id="inv-acc-filter">
+          <option value="">Tous les comptes Bourse (${invAccounts.length})</option>
+          ${invFilterAccOpts}
+        </select>
+        <select id="inv-sec-filter">
+          <option value="">📊 Tous les titres (comparaison %)</option>
+          ${secFilterOpts}
+        </select>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;flex:0 0 auto;">
+          ${periodBtns}
+        </div>
+      </div>
+    </div>
+
     <div class="kpi-grid">
       <div class="card kpi-card">
         <div class="kpi-label">Valeur du portefeuille</div>
@@ -1748,6 +1805,14 @@ async function renderInvestments() {
         <div class="kpi-value positive">${fmtEur(portfolio.total_dividends)}</div>
         <div class="kpi-sub">Cumul enregistré</div>
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+        <h2>📈 Évolution des cours ${invF.security_id ? "(€ + ligne PRU)" : "(comparaison % sur la période)"}</h2>
+        ${invF.security_id ? `<button class="btn btn-ghost btn-sm" id="btn-inv-show-all">← Comparer tous les titres</button>` : `<span class="muted" style="font-size:0.8rem;">Clique sur un titre pour voir sa courbe en € + PRU</span>`}
+      </div>
+      ${renderSecurityPriceChart(histResp.series, { mode: invF.security_id ? "single" : "auto" })}
     </div>
 
     <div class="grid-2">
@@ -1823,18 +1888,47 @@ async function renderInvestments() {
     </div>
   `;
 
-  document.getElementById("btn-refresh-prices")?.addEventListener("click", async (e) => {
-    e.target.disabled = true;
+  const runPriceRefresh = async (btn, fullHistory = false) => {
+    if (btn) btn.disabled = true;
     try {
-      const res = await api.refreshPrices();
+      const res = await api.refreshPrices(fullHistory);
       toast(res.message, res.status === "error" ? "error" : "success");
       renderInvestments();
     } catch (err) {
       toast(err.message, "error");
     } finally {
-      e.target.disabled = false;
+      if (btn) btn.disabled = false;
     }
+  };
+  document.getElementById("btn-refresh-prices")?.addEventListener("click", (e) => runPriceRefresh(e.target, false));
+  document.getElementById("btn-refresh-full-history")?.addEventListener("click", (e) => runPriceRefresh(e.target, true));
+  document.getElementById("btn-fetch-full-history")?.addEventListener("click", (e) => runPriceRefresh(e.target, true));
+
+  document.getElementById("inv-acc-filter")?.addEventListener("change", (e) => {
+    state.invFilters.account_id = e.target.value;
+    renderInvestments();
   });
+  document.getElementById("inv-sec-filter")?.addEventListener("change", (e) => {
+    state.invFilters.security_id = e.target.value;
+    renderInvestments();
+  });
+  document.getElementById("btn-inv-show-all")?.addEventListener("click", () => {
+    state.invFilters.security_id = "";
+    renderInvestments();
+  });
+  document.querySelectorAll(".btn-inv-period").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.invFilters.period = b.dataset.period;
+      renderInvestments();
+    })
+  );
+  document.querySelectorAll(".inv-holding-row, .inv-legend-pill").forEach((el) =>
+    el.addEventListener("click", () => {
+      const sid = el.dataset.secId;
+      state.invFilters.security_id = String(state.invFilters.security_id) === String(sid) ? "" : sid;
+      renderInvestments();
+    })
+  );
 
   document.getElementById("form-manual-trade")?.addEventListener("submit", async (e) => {
     e.preventDefault();

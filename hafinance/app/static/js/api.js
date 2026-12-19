@@ -177,11 +177,20 @@ export const api = {
   ebConnections: () => apiRequest("api/enablebanking/connections"),
   ebSync: () => apiRequest("api/enablebanking/sync", { method: "POST" }),
 
-  portfolio: () => apiRequest("api/investments/portfolio"),
-  trades: () => apiRequest("api/investments/trades"),
+  portfolio: (accountId = "") =>
+    apiRequest(accountId ? `api/investments/portfolio?account_id=${encodeURIComponent(accountId)}` : "api/investments/portfolio"),
+  trades: (accountId = "") =>
+    apiRequest(accountId ? `api/investments/trades?account_id=${encodeURIComponent(accountId)}` : "api/investments/trades"),
+  investmentsHistory: ({ period = "1y", securityId = "", accountId = "" } = {}) => {
+    const qs = new URLSearchParams({ period });
+    if (securityId) qs.set("security_id", String(securityId));
+    if (accountId) qs.set("account_id", String(accountId));
+    return apiRequest(`api/investments/history?${qs.toString()}`);
+  },
   createTrade: (payload) => apiRequest("api/investments/trades", { method: "POST", body: payload }),
   deleteTrade: (id) => apiRequest(`api/investments/trades/${id}`, { method: "DELETE" }),
-  refreshPrices: () => apiRequest("api/investments/prices/refresh", { method: "POST" }),
+  refreshPrices: (fullHistory = false) =>
+    apiRequest(`api/investments/prices/refresh?full_history=${fullHistory ? "true" : "false"}`, { method: "POST" }),
 
   importIngDepotCsv: (accountId, file) =>
     uploadFileChunked(file, "ing_depot_csv", { account_id: accountId ? Number(accountId) : null }),

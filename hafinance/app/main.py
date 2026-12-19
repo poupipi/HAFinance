@@ -1710,9 +1710,20 @@ def delete_trade(trade_id: int) -> dict[str, Any]:
     return {"deleted": True}
 
 
+@app.get("/api/investments/history")
+def get_investments_history(
+    period: str = Query("1y", pattern="^(1m|3m|6m|1y|3y|5y|max)$"),
+    security_id: int | None = None,
+    account_id: int | None = None,
+) -> dict[str, Any]:
+    return MarketPriceService(db).get_securities_history(
+        period=period, security_id=security_id, account_id=account_id
+    )
+
+
 @app.post("/api/investments/prices/refresh")
-def refresh_market_prices() -> dict[str, Any]:
-    res = MarketPriceService(db).refresh_all_prices()
+def refresh_market_prices(full_history: bool = Query(False)) -> dict[str, Any]:
+    res = MarketPriceService(db).refresh_all_prices(full_history=full_history)
     summary = _compute_summary_numbers()
     _record_net_worth_snapshot(summary)
     HomeAssistantNotifier().publish_sensors(summary)

@@ -1125,6 +1125,31 @@ def test_ing_depot_csv_importer_and_reimport(tmp_path: Path, monkeypatch: pytest
         child_port = client.get(f"/api/investments/portfolio?account_id={child_acc['id']}").json()
         assert child_port["total_value"] == 1800.0
 
+        # Test price history backfill & /api/investments/history endpoint
+        from app.services.market_prices import MarketPriceService
+        from datetime import date, timedelta
+
+        today = date.today()
+        fake_hist = [
+            ((today - timedelta(days=90)).isoformat(), 90.0),
+            ((today - timedelta(days=45)).isoformat(), 105.0),
+            (today.isoformat(), 120.0),
+        ]
+        monkeypatch.setattr(MarketPriceService, "resolve_ticker_from_isin", lambda self, isin: f"{isin}.DE")
+        monkeypatch.setattr(MarketPriceService, "fetch_price_history", lambda self, ticker, range_str="5y", interval="1d": (fake_hist, "EUR"))
+
+        ref = client.post("/api/investments/prices/refresh?full_history=true").json()
+        assert ref["status"] == "success"
+        assert ref["history_points"] >= 6
+
+        hist_child = client.get(f"/api/investments/history?period=1y&account_id={child_acc['id']}").json()
+        assert len(hist_child["series"]) == 1
+        s0 = hist_child["series"][0]
+        assert s0["isin"] == "IE00BK5BQT80"
+        assert s0["avg_cost"] == 100.0
+        assert len(s0["points"]) >= 3
+        assert s0["period_return_pct"] == 33.33
+
 
 def test_enable_banking_incremental_sync_and_rate_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from app.connectors.enable_banking import EnableBankingConnector, EnableBankingRateLimitError
