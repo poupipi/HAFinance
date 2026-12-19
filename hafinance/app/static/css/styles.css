@@ -464,10 +464,14 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
 .tx-clickable-row {
   cursor: pointer;
-  transition: background 0.12s ease;
+  background-color: var(--row-cat-bg, transparent);
+  transition: background-color 0.12s ease;
+}
+.tx-clickable-row > td:first-child {
+  box-shadow: inset 3px 0 0 var(--row-cat-accent, transparent);
 }
 .tx-clickable-row:hover {
-  background: rgba(59, 130, 246, 0.08);
+  background-color: var(--row-cat-hover, rgba(59, 130, 246, 0.1));
 }
 
 .modal-backdrop {

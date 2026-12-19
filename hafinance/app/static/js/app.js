@@ -76,6 +76,96 @@ function accountTypeLabel(t) {
   return { checking: "Courant", savings: "Épargne", investment: "Bourse", loan: "Crédit" }[t] || t;
 }
 
+function parseHexColor(hex) {
+  const m = /^#?([a-f\d]{3}|[a-f\d]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return [100, 116, 139];
+  let h = m[1];
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+function hexToRgba(hex, alpha) {
+  const [r, g, b] = parseHexColor(hex);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function blendWithThemeSurface(hex, ratio = 0.24) {
+  const isLight = document.body.classList.contains("light");
+  const [sr, sg, sb] = isLight ? [255, 255, 255] : [22, 32, 51];
+  const [cr, cg, cb] = parseHexColor(hex);
+  const r = Math.round(sr * (1 - ratio) + cr * ratio);
+  const g = Math.round(sg * (1 - ratio) + cg * ratio);
+  const b = Math.round(sb * (1 - ratio) + cb * ratio);
+  return `#${[r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function categoryRowStyle(color) {
+  const isLight = document.body.classList.contains("light");
+  const safeColor = color || "#64748b";
+  return `--row-cat-bg:${hexToRgba(safeColor, isLight ? 0.09 : 0.11)};--row-cat-hover:${hexToRgba(safeColor, isLight ? 0.16 : 0.19)};--row-cat-accent:${safeColor};`;
+}
+
+function categorySelectStyle(cat) {
+  if (!cat || !cat.color) return "";
+  const isLight = document.body.classList.contains("light");
+  const bg = blendWithThemeSurface(cat.color, isLight ? 0.16 : 0.24);
+  return `background-color:${bg};border-left:4px solid ${esc(cat.color)};`;
+}
+
+function renderGroupedCategoryOptions(categories, selectedId) {
+  const isLight = document.body.classList.contains("light");
+  const textCol = isLight ? "#0f172a" : "#f1f5f9";
+  const groups = [
+    { kind: "expense", label: "💸 Dépenses" },
+    { kind: "income", label: "💰 Revenus" },
+    { kind: "investment", label: "📈 Épargne & Investissement" },
+    { kind: "transfer", label: "⇄ Virements internes" },
+  ];
+  const byKind = { expense: [], income: [], investment: [], transfer: [] };
+  for (const c of categories || []) {
+    const k = byKind[c.kind] ? c.kind : "expense";
+    byKind[k].push(c);
+  }
+  const sortCats = (arr) =>
+    arr.slice().sort((a, b) => {
+      if (a.name === "Non catégorisé") return 1;
+      if (b.name === "Non catégorisé") return -1;
+      return a.name.localeCompare(b.name, "fr");
+    });
+
+  return groups
+    .filter((g) => byKind[g.kind].length > 0)
+    .map((g) => {
+      const opts = sortCats(byKind[g.kind])
+        .map((c) => {
+          const optBg = blendWithThemeSurface(c.color || "#64748b", isLight ? 0.22 : 0.30);
+          const isSel = String(c.id) === String(selectedId) ? "selected" : "";
+          return `<option value="${c.id}" style="background-color:${optBg};color:${textCol};" ${isSel}>${esc(c.name)}</option>`;
+        })
+        .join("");
+      return `<optgroup label="${g.label}">${opts}</optgroup>`;
+    })
+    .join("");
+}
+
+function applyCategoryTintToRowAndSelect(txId, categoryId) {
+  const cat = (state.categories || []).find((c) => String(c.id) === String(categoryId));
+  const color = cat?.color || "#64748b";
+  const isLight = document.body.classList.contains("light");
+  const row = document.querySelector(`.tx-clickable-row[data-tx-id="${txId}"]`);
+  if (row) {
+    row.style.setProperty("--row-cat-bg", hexToRgba(color, isLight ? 0.09 : 0.11));
+    row.style.setProperty("--row-cat-hover", hexToRgba(color, isLight ? 0.16 : 0.19));
+    row.style.setProperty("--row-cat-accent", color);
+  }
+  const sel = document.querySelector(`.tx-cat-select[data-tx-id="${txId}"]`);
+  if (sel && cat) {
+    sel.value = String(categoryId);
+    sel.style.backgroundColor = blendWithThemeSurface(color, isLight ? 0.16 : 0.24);
+    sel.style.borderLeft = `4px solid ${color}`;
+  }
+}
+
 // ------------------------------------------------------------------
 // TAB 1: DASHBOARD
 // ------------------------------------------------------------------
@@ -638,9 +728,9 @@ async function renderTransactions() {
     .map((a) => `<option value="${a.id}" ${String(a.id) === String(state.txFilters.account_id) ? "selected" : ""}>${esc(a.name)}</option>`)
     .join("");
 
-  const catOpts = categories
-    .map((c) => `<option value="${c.id}" ${String(c.id) === String(state.txFilters.category_id) ? "selected" : ""}>${esc(c.name)}</option>`)
-    .join("");
+  const catById = new Map(categories.map((c) => [String(c.id), c]));
+  const selectedFilterCat = catById.get(String(state.txFilters.category_id));
+  const catOpts = renderGroupedCategoryOptions(categories, state.txFilters.category_id);
 
   const txYearOpts = (aiStatus.available_years || [])
     .map((y) => `<option value="${esc(y.period)}" ${state.txFilters.period === y.period ? "selected" : ""}>Année ${esc(y.period)} (${y.count})</option>`)
@@ -659,11 +749,10 @@ async function renderTransactions() {
   const rowsHtml = txResp.items.length
     ? txResp.items
         .map((t) => {
-          const selectOpts = categories
-            .map((c) => `<option value="${c.id}" ${c.id === t.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
-            .join("");
+          const selectOpts = renderGroupedCategoryOptions(categories, t.category_id);
+          const rowCat = catById.get(String(t.category_id)) || { color: t.category_color || "#64748b" };
           return `
-        <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
+        <tr class="tx-clickable-row" data-tx-id="${t.id}" style="${categoryRowStyle(rowCat.color)}" title="Cliquer pour voir tous les détails">
           <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
           <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
@@ -674,7 +763,7 @@ async function renderTransactions() {
             <div class="muted" style="font-size:0.78rem;max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description)}</div>
           </td>
           <td>
-            <select class="tx-cat-select" data-tx-id="${t.id}" style="min-width:155px;padding:5px 8px;">
+            <select class="tx-cat-select" data-tx-id="${t.id}" style="min-width:165px;padding:5px 8px;${categorySelectStyle(rowCat)}">
               ${selectOpts}
             </select>
           </td>
@@ -866,7 +955,7 @@ async function renderTransactions() {
           ${txMonthOpts ? `<optgroup label="Par mois">${txMonthOpts}</optgroup>` : ""}
         </select>
         <select id="tx-acc-filter"><option value="">Tous les comptes</option>${accOpts}</select>
-        <select id="tx-cat-filter"><option value="">Toutes les catégories</option>${catOpts}</select>
+        <select id="tx-cat-filter" style="${categorySelectStyle(selectedFilterCat)}"><option value="">Toutes les catégories</option>${catOpts}</select>
       </div>
       <div class="filters-bar" style="margin-bottom:14px;">
         <select id="tx-dir-filter">
@@ -1026,7 +1115,9 @@ async function renderTransactions() {
     sel.addEventListener("click", (e) => e.stopPropagation());
     sel.addEventListener("change", async (e) => {
       const txId = e.target.dataset.txId;
-      await api.updateTxCategory(txId, e.target.value);
+      const newCatId = e.target.value;
+      await api.updateTxCategory(txId, newCatId);
+      applyCategoryTintToRowAndSelect(txId, newCatId);
       toast("Catégorie mise à jour.", "success");
     });
   });
@@ -1100,9 +1191,8 @@ async function openTransactionModal(txId) {
         ? `<span class="badge badge-loan">Finanzguru</span>`
         : `<span class="badge">CSV / Manuel</span>`;
 
-    const catOpts = categories
-      .map((c) => `<option value="${c.id}" ${c.id === tx.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
-      .join("");
+    const modalCat = categories.find((c) => c.id === tx.category_id);
+    const catOpts = renderGroupedCategoryOptions(categories, tx.category_id);
 
     const amz = tx.amazon_match;
     const amzHtml = amz
@@ -1191,7 +1281,7 @@ async function openTransactionModal(txId) {
           <div class="detail-item">
             <div class="detail-label">Catégorie</div>
             <div class="detail-value">
-              <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;">${catOpts}</select>
+              <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;${categorySelectStyle(modalCat)}">${catOpts}</select>
             </div>
           </div>
           <div class="detail-item">
@@ -1222,8 +1312,13 @@ async function openTransactionModal(txId) {
     backdrop.querySelector("#modal-tx-cat-select")?.addEventListener("change", async (e) => {
       const newCatId = e.target.value;
       await api.updateTxCategory(tx.id, newCatId);
-      const inlineSel = document.querySelector(`.tx-cat-select[data-tx-id="${tx.id}"]`);
-      if (inlineSel) inlineSel.value = newCatId;
+      applyCategoryTintToRowAndSelect(tx.id, newCatId);
+      const chosen = categories.find((c) => String(c.id) === String(newCatId));
+      if (chosen) {
+        const isLight = document.body.classList.contains("light");
+        e.target.style.backgroundColor = blendWithThemeSurface(chosen.color, isLight ? 0.16 : 0.24);
+        e.target.style.borderLeft = `4px solid ${chosen.color}`;
+      }
       toast("Catégorie mise à jour.", "success");
     });
   } catch (err) {
@@ -3035,6 +3130,7 @@ function init() {
   document.getElementById("btn-theme-toggle")?.addEventListener("click", () => {
     document.body.classList.toggle("light");
     localStorage.setItem("hf_theme", document.body.classList.contains("light") ? "light" : "dark");
+    renderCurrentTab();
   });
 
   document.getElementById("btn-quick-sync")?.addEventListener("click", async () => {
