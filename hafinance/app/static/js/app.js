@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { fmtEur, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderStackedBarChart } from "./charts.js";
+import { fmtEur, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderGroupedStackedBarChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
@@ -1088,18 +1088,14 @@ async function renderAnalytics() {
 
     <div class="card" style="margin-bottom:20px;">
       <div class="section-header">
-        <h2>📉 Dépenses mensuelles par catégorie (Stacked Bar)</h2>
-        <strong class="negative">-${fmtEur(data.expenses.total)}</strong>
+        <h2>📊 Revenus vs Dépenses par catégorie (barres empilées côte à côte)</h2>
+        <div style="display:flex;gap:12px;font-size:0.9rem;">
+          <strong class="positive">+${fmtEur(data.income.total)}</strong>
+          <span class="muted">vs</span>
+          <strong class="negative">-${fmtEur(data.expenses.total)}</strong>
+        </div>
       </div>
-      ${renderStackedBarChart(data.expenses, "Aucune dépense sur cette période.")}
-    </div>
-
-    <div class="card" style="margin-bottom:20px;">
-      <div class="section-header">
-        <h2>📈 Revenus mensuels par catégorie (Stacked Bar)</h2>
-        <strong class="positive">+${fmtEur(data.income.total)}</strong>
-      </div>
-      ${renderStackedBarChart(data.income, "Aucun revenu sur cette période.")}
+      ${renderGroupedStackedBarChart(data.months, data.income, data.expenses)}
     </div>
 
     <div class="grid-2">

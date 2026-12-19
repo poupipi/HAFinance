@@ -254,3 +254,117 @@ export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur c
     </div>
   `;
 }
+
+export function renderGroupedStackedBarChart(months, incomeSeries, expensesSeries) {
+  if (!months || !months.length) {
+    return `<div class="muted" style="padding:36px;text-align:center;">Aucune donnée sur cette période.</div>`;
+  }
+  const incByMonth = Object.fromEntries((incomeSeries?.bars || []).map((b) => [b.month, b]));
+  const expByMonth = Object.fromEntries((expensesSeries?.bars || []).map((b) => [b.month, b]));
+
+  const maxTotal = Math.max(
+    100,
+    ...months.map((m) => Math.max(incByMonth[m]?.total || 0, expByMonth[m]?.total || 0))
+  );
+
+  const w = 860;
+  const h = 310;
+  const padL = 62;
+  const padR = 16;
+  const padT = 26;
+  const padB = 38;
+  const chartW = w - padL - padR;
+  const chartH = h - padT - padB;
+
+  const step = chartW / months.length;
+  const gap = Math.max(2, Math.min(5, step * 0.06));
+  const barW = Math.max(6, Math.min(28, (step * 0.74 - gap) / 2));
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (chartH / 4) * i;
+    const val = Math.round(maxTotal * (1 - i / 4));
+    const lbl = val >= 1000 ? `${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)} k€` : `${val} €`;
+    grid += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--text-muted)">${lbl}</text>`;
+  }
+
+  const showTopLabels = months.length <= 14;
+  const xStep = Math.max(1, Math.ceil(months.length / 12));
+
+  const drawStack = (barData, x, dirLabel, topColor) => {
+    if (!barData || !barData.total) return "";
+    let out = "";
+    let currentY = padT + chartH;
+    (barData.segments || []).forEach((seg) => {
+      const segH = (seg.amount / maxTotal) * chartH;
+      if (segH <= 0.3) return;
+      currentY -= segH;
+      const pct = barData.total > 0 ? ((seg.amount / barData.total) * 100).toFixed(1) : "0";
+      out += `
+        <rect x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, segH).toFixed(1)}"
+          fill="${seg.color || "#3b82f6"}" stroke="var(--card)" stroke-width="0.7" rx="1.5">
+          <title>${barData.month} • ${dirLabel} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%)</title>
+        </rect>`;
+    });
+    if (showTopLabels && barData.total > 0) {
+      const shortVal = barData.total >= 1000 ? `${(barData.total / 1000).toFixed(1)}k` : `${Math.round(barData.total)}`;
+      out += `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, currentY - 4).toFixed(1)}" text-anchor="middle" font-size="9" font-weight="600" fill="${topColor}">${shortVal}</text>`;
+    }
+    return out;
+  };
+
+  let barsSvg = "";
+  months.forEach((m, idx) => {
+    const cx = padL + idx * step + step / 2;
+    const xInc = cx - gap / 2 - barW;
+    const xExp = cx + gap / 2;
+
+    barsSvg += drawStack(incByMonth[m], xInc, "Revenus", "#10b981");
+    barsSvg += drawStack(expByMonth[m], xExp, "Dépenses", "#f87171");
+
+    // Subtle colored baseline markers (green under income bar, red under expense bar)
+    barsSvg += `<rect x="${xInc.toFixed(1)}" y="${(padT + chartH + 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1" fill="#10b981" opacity="0.85" />`;
+    barsSvg += `<rect x="${xExp.toFixed(1)}" y="${(padT + chartH + 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1" fill="#ef4444" opacity="0.85" />`;
+
+    if (idx % xStep === 0 || idx === months.length - 1) {
+      const shortMonth = months.length > 12 ? m.slice(2) : m;
+      barsSvg += `<text x="${cx.toFixed(1)}" y="${h - 10}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${shortMonth}</text>`;
+    }
+  });
+
+  const renderBadges = (cats) =>
+    (cats || [])
+      .slice(0, 14)
+      .map(
+        (c) => `
+      <span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);font-size:0.76rem;">
+        <span class="dot" style="background:${c.color || "#3b82f6"}"></span>
+        <span>${c.name}</span>
+        <strong class="num">${fmtEur(c.total)}</strong>
+        <span class="muted">(${c.pct}%)</span>
+      </span>`
+      )
+      .join("");
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      ${grid}
+      ${barsSvg}
+    </svg>
+    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin:6px 0 12px;">
+      <span><span class="dot" style="background:#10b981"></span> Barre gauche : <strong>Revenus</strong></span>
+      <span><span class="dot" style="background:#ef4444"></span> Barre droite : <strong>Dépenses</strong></span>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div>
+        <div class="muted" style="font-size:0.74rem;margin-bottom:4px;font-weight:600;">REVENUS PAR CATÉGORIE</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${renderBadges(incomeSeries?.categories)}</div>
+      </div>
+      <div>
+        <div class="muted" style="font-size:0.74rem;margin-bottom:4px;font-weight:600;">DÉPENSES PAR CATÉGORIE</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${renderBadges(expensesSeries?.categories)}</div>
+      </div>
+    </div>
+  `;
+}
