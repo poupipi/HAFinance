@@ -2859,7 +2859,12 @@ async function renderLoans() {
 
         <div style="margin:18px 0;">
           <h3 style="margin:0 0 8px;font-size:0.95rem;">Courbe d'amortissement du capital restant dû</h3>
-          ${renderAmortizationChart(c.yearly_summary)}
+          ${renderAmortizationChart(c.yearly_summary, {
+            startDate: loan.start_date,
+            initialPrincipal: loan.initial_principal,
+            payoffDate: c.payoff_date,
+            fixedRateEndDate: loan.fixed_rate_end_date,
+          })}
         </div>
 
         <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">

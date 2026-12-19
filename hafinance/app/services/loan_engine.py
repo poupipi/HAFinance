@@ -340,6 +340,7 @@ class LoanService:
         return {
             "loan_id": loan_id,
             "loan_name": loan["name"],
+            "start_date": loan["start_date"],
             "fixed_rate_end_date": fixed_end_str,
             "params": {
                 "annual_sondertilgung": round(effective_annual, 2),

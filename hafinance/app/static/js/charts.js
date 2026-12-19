@@ -144,24 +144,32 @@ export function renderDonutChart(items, centerLabel = "Total") {
   `;
 }
 
-function buildTodayYearMarker(yearsList, xOf, padT, ch, w, padR) {
-  if (!yearsList || yearsList.length < 2) return { svg: "", label: "" };
+function isoToFracYear(dateStr) {
+  if (!dateStr) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dateStr).trim());
+  if (!m) {
+    const yr = Number(String(dateStr).slice(0, 4));
+    return Number.isNaN(yr) ? null : yr;
+  }
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo, d));
+  const jan1 = new Date(Date.UTC(y, 0, 1));
+  const nextJan1 = new Date(Date.UTC(y + 1, 0, 1));
+  return y + (dt - jan1) / (nextJan1 - jan1);
+}
+
+function buildTodayDateMarker(minYr, maxYr, xOfYr, padT, ch, w, padR) {
   const now = new Date();
   const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   const todayLbl = fmtDate(todayIso);
-  const firstYr = Number(yearsList[0]);
-  const lastYr = Number(yearsList[yearsList.length - 1]);
-  if (Number.isNaN(firstYr) || Number.isNaN(lastYr)) return { svg: "", label: "" };
+  const todayYr = isoToFracYear(todayIso);
+  if (todayYr === null || todayYr < minYr - 0.1 || todayYr > maxYr + 0.1) return { svg: "", label: "" };
 
-  const curYr = now.getFullYear();
-  if (curYr < firstYr - 1 || curYr > lastYr) return { svg: "", label: "" };
-
-  // Each yearly_summary tick represents end-of-year YYYY; interpolate current day accurately
-  const monthFrac = (now.getMonth() + (now.getDate() - 1) / 31) / 12; // 0.0 (Jan 1) -> ~1.0 (Dec 31)
-  const yrPos = curYr - firstYr - (1 - monthFrac);
-  const clampedIdx = Math.max(0, Math.min(yearsList.length - 1, yrPos));
-  const tx = xOf(clampedIdx);
-  const nearRight = tx > w - padR - 140;
+  const clamped = Math.max(minYr, Math.min(maxYr, todayYr));
+  const tx = xOfYr(clamped);
+  const nearRight = tx > w - padR - 145;
   const anchor = nearRight ? "end" : "start";
   const labelX = nearRight ? tx - 5 : tx + 5;
 
@@ -181,57 +189,95 @@ function buildTodayYearMarker(yearsList, xOf, padT, ch, w, padR) {
   };
 }
 
-export function renderAmortizationChart(yearly) {
+function buildAllYearGridAndLabels(minYr, maxYr, xOfYr, padT, ch, h) {
+  const startInt = Math.floor(minYr);
+  const endInt = Math.ceil(maxYr);
+  const yearCount = Math.max(1, endInt - startInt + 1);
+  // Display every year on the X axis; tilt slightly only if > 24 years so every single year stays 100% legible
+  const rotate = yearCount > 24;
+  const fontSize = yearCount > 18 ? 8.5 : 9.5;
+  let vGrid = "";
+  let xLabels = "";
+
+  for (let yr = startInt; yr <= endInt; yr++) {
+    if (yr < minYr - 0.01 || yr > maxYr + 0.01) continue;
+    const vx = xOfYr(yr);
+    vGrid += `<line x1="${vx.toFixed(1)}" y1="${padT}" x2="${vx.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="var(--border)" stroke-dasharray="2 3" opacity="0.6" />`;
+    if (rotate) {
+      xLabels += `<text x="${vx.toFixed(1)}" y="${h - 4}" text-anchor="end" font-size="${fontSize}" fill="var(--text-muted)" transform="rotate(-40 ${vx.toFixed(1)} ${h - 4})">${yr}</text>`;
+    } else {
+      xLabels += `<text x="${vx.toFixed(1)}" y="${h - 7}" text-anchor="middle" font-size="${fontSize}" fill="var(--text-muted)">${yr}</text>`;
+    }
+  }
+  return { vGrid, xLabels };
+}
+
+export function renderAmortizationChart(yearly, opts = {}) {
   if (!yearly || yearly.length < 2) {
     return `<div class="muted" style="padding:24px;text-align:center;">Échéancier trop court pour tracer la courbe.</div>`;
   }
-  const w = 640;
-  const h = 218;
-  const padL = 64;
-  const padR = 16;
-  const padB = 26;
-  const padT = 18;
+  const { startDate = null, initialPrincipal = null, payoffDate = null, fixedRateEndDate = null } = opts || {};
+
+  const firstYr = Number(yearly[0].year);
+  const lastYr = Number(yearly[yearly.length - 1].year);
+  const startFrac = startDate ? isoToFracYear(startDate) : firstYr;
+  const endFrac = payoffDate ? Math.max(isoToFracYear(payoffDate), lastYr + 0.05) : lastYr + 1;
+  const minYr = Math.min(startFrac ?? firstYr, firstYr);
+  const maxYr = Math.max(endFrac, minYr + 1);
+
+  const rawPts = [];
+  if (initialPrincipal && startFrac !== null) {
+    rawPts.push({ frac: startFrac, bal: Number(initialPrincipal), label: `Début (${fmtDate(startDate)})` });
+  }
+  yearly.forEach((y, idx) => {
+    const isLast = idx === yearly.length - 1;
+    const frac = isLast && payoffDate ? isoToFracYear(payoffDate) : Number(y.year) + 1;
+    rawPts.push({ frac: Math.min(maxYr, frac), bal: Number(y.remaining_balance || 0), label: isLast && payoffDate ? fmtDate(payoffDate) : `Fin ${y.year}` });
+  });
+
+  const yearCount = Math.ceil(maxYr) - Math.floor(minYr) + 1;
+  const w = 780;
+  const h = yearCount > 24 ? 238 : 224;
+  const padL = 66;
+  const padR = 18;
+  const padB = yearCount > 24 ? 38 : 28;
+  const padT = 20;
   const cw = w - padL - padR;
   const ch = h - padT - padB;
 
-  const maxBal = Math.max(1000, ...yearly.map((y) => y.remaining_balance));
-  const xOf = (idx) => padL + (idx / (yearly.length - 1)) * cw;
-  const pts = yearly.map((y, idx) => {
-    const x = xOf(idx);
-    const py = padT + ch - (y.remaining_balance / maxBal) * ch;
-    return { x, y: py, year: y.year, bal: y.remaining_balance };
-  });
+  const maxBal = Math.max(1000, ...rawPts.map((p) => p.bal));
+  const xOfYr = (yrFrac) => padL + ((yrFrac - minYr) / Math.max(1e-6, maxYr - minYr)) * cw;
+  const yOf = (bal) => padT + ch - (Math.max(0, bal) / maxBal) * ch;
 
+  const pts = rawPts.map((p) => ({ ...p, x: xOfYr(p.frac), y: yOf(p.bal) }));
   const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-  const areaPath = `${linePath} L${pts[pts.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${padL},${(padT + ch).toFixed(1)} Z`;
+  const areaPath = `${linePath} L${pts[pts.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${pts[0].x.toFixed(1)},${(padT + ch).toFixed(1)} Z`;
 
   let grid = "";
   for (let i = 0; i <= 3; i++) {
     const gy = padT + (ch / 3) * i;
     const val = Math.round((maxBal * (1 - i / 3)) / 1000);
-    grid += `<line x1="${padL}" y1="${gy}" x2="${w - 10}" y2="${gy}" stroke="var(--border)" stroke-dasharray="3 3"/>`;
-    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" font-size="10" fill="var(--text-muted)">${val} k€</text>`;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3"/>`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${val} k€</text>`;
   }
 
-  const todayMark = buildTodayYearMarker(
-    yearly.map((y) => y.year),
-    xOf,
-    padT,
-    ch,
-    w,
-    padR
-  );
+  const { vGrid, xLabels } = buildAllYearGridAndLabels(minYr, maxYr, xOfYr, padT, ch, h);
+  const todayMark = buildTodayDateMarker(minYr, maxYr, xOfYr, padT, ch, w, padR);
 
-  const labelStep = Math.max(1, Math.ceil(yearly.length / 7));
-  const vGrid = pts
-    .map((p, i) => {
-      const major = i % labelStep === 0 || i === pts.length - 1;
-      return `<line x1="${p.x.toFixed(1)}" y1="${padT}" x2="${p.x.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="var(--border)" stroke-dasharray="2 3" opacity="${major ? "0.75" : "0.35"}" />`;
-    })
-    .join("");
-  const xLabels = pts
-    .filter((_, i) => i % labelStep === 0 || i === pts.length - 1)
-    .map((p) => `<text x="${p.x}" y="${h - 6}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${p.year}</text>`)
+  let fixedMarker = "";
+  const feFrac = fixedRateEndDate ? isoToFracYear(fixedRateEndDate) : null;
+  if (feFrac !== null && feFrac >= minYr && feFrac <= maxYr) {
+    const fx = xOfYr(feFrac);
+    fixedMarker = `
+      <line x1="${fx.toFixed(1)}" y1="${padT}" x2="${fx.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.85" />
+      <text x="${Math.min(w - padR - 4, fx + 5).toFixed(1)}" y="${(padT + 25).toFixed(1)}" font-size="9.5" font-weight="600" fill="#f59e0b">Fin taux fixe (${fmtDate(fixedRateEndDate)})</text>`;
+  }
+
+  const dots = pts
+    .map(
+      (p) =>
+        `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.7" fill="#3b82f6" stroke="var(--card)" stroke-width="1"><title>${escSvg(`${p.label} : ${fmtEur(p.bal)}`)}</title></circle>`
+    )
     .join("");
 
   return `
@@ -244,9 +290,11 @@ export function renderAmortizationChart(yearly) {
       </defs>
       ${vGrid}
       ${grid}
+      ${fixedMarker}
       <path d="${areaPath}" fill="url(#loanGrad)" />
       <path d="${linePath}" fill="none" stroke="#3b82f6" stroke-width="2.5" />
       ${todayMark.svg}
+      ${dots}
       ${xLabels}
     </svg>
   `;
@@ -863,16 +911,25 @@ export function renderLoanComparisonChart(simData) {
   const initBal = Number(simData.baseline?.initial_principal || baseYearly[0]?.remaining_balance || 1);
   const maxVal = Math.max(initBal, ...baseYearly.map((r) => r.remaining_balance), 1);
 
+  const firstYr = Number(allYears[0]);
+  const lastYr = Number(allYears[allYears.length - 1]);
+  const startFrac = simData.start_date ? isoToFracYear(simData.start_date) : firstYr;
+  const basePayoffFrac = simData.baseline?.payoff_date ? isoToFracYear(simData.baseline.payoff_date) : lastYr + 1;
+  const simPayoffFrac = simData.simulated?.payoff_date ? isoToFracYear(simData.simulated.payoff_date) : lastYr + 1;
+  const minYr = Math.min(startFrac ?? firstYr, firstYr);
+  const maxYr = Math.max(basePayoffFrac ?? lastYr + 1, simPayoffFrac ?? lastYr + 1, minYr + 1);
+
+  const yearCount = Math.ceil(maxYr) - Math.floor(minYr) + 1;
   const w = 780;
-  const h = 235;
+  const h = yearCount > 24 ? 250 : 238;
   const padL = 70;
   const padR = 18;
   const padT = 22;
-  const padB = 30;
+  const padB = yearCount > 24 ? 38 : 30;
   const cw = w - padL - padR;
   const ch = h - padT - padB;
 
-  const xOf = (idx) => padL + (allYears.length > 1 ? (idx / (allYears.length - 1)) * cw : cw / 2);
+  const xOfYr = (yrFrac) => padL + ((yrFrac - minYr) / Math.max(1e-6, maxYr - minYr)) * cw;
   const yOf = (v) => padT + ch - (Math.max(0, v) / maxVal) * ch;
 
   let grid = "";
@@ -883,13 +940,22 @@ export function renderLoanComparisonChart(simData) {
     grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${fmtAxisEur(val)}</text>`;
   }
 
-  const basePts = allYears.map((yr, i) => {
-    const v = baseMap.has(yr) ? baseMap.get(yr) : 0;
-    return { yr, v, x: xOf(i), y: yOf(v) };
-  });
-  const simPts = allYears.map((yr, i) => {
-    const v = simMap.has(yr) ? simMap.get(yr) : 0;
-    return { yr, v, x: xOf(i), y: yOf(v) };
+  const basePts = [];
+  const simPts = [];
+  if (startFrac !== null) {
+    basePts.push({ label: simData.start_date ? fmtDate(simData.start_date) : String(firstYr), v: initBal, x: xOfYr(startFrac), y: yOf(initBal) });
+    simPts.push({ label: simData.start_date ? fmtDate(simData.start_date) : String(firstYr), v: initBal, x: xOfYr(startFrac), y: yOf(initBal) });
+  }
+  allYears.forEach((yr) => {
+    const yrNum = Number(yr);
+    const bv = baseMap.has(yr) ? baseMap.get(yr) : 0;
+    const sv = simMap.has(yr) ? simMap.get(yr) : 0;
+    const isLastBase = yr === baseYearly[baseYearly.length - 1]?.year;
+    const isLastSim = yr === simYearly[simYearly.length - 1]?.year;
+    const bFrac = Math.min(maxYr, isLastBase && basePayoffFrac ? basePayoffFrac : yrNum + 1);
+    const sFrac = Math.min(maxYr, isLastSim && simPayoffFrac ? simPayoffFrac : yrNum + 1);
+    basePts.push({ label: `Fin ${yr}`, yr, v: bv, x: xOfYr(bFrac), y: yOf(bv) });
+    simPts.push({ label: `Fin ${yr}`, yr, v: sv, x: xOfYr(sFrac), y: yOf(sv) });
   });
 
   const baseLine = basePts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
@@ -897,35 +963,26 @@ export function renderLoanComparisonChart(simData) {
   const simArea = `${simLine} L${simPts[simPts.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${simPts[0].x.toFixed(1)},${(padT + ch).toFixed(1)} Z`;
 
   let fixedMarker = "";
-  const feYear = simData.fixed_rate_end_date ? String(simData.fixed_rate_end_date).slice(0, 4) : "";
-  const feIdx = feYear ? allYears.indexOf(feYear) : -1;
-  if (feIdx >= 0) {
-    const fx = xOf(feIdx);
+  const feFrac = simData.fixed_rate_end_date ? isoToFracYear(simData.fixed_rate_end_date) : null;
+  if (feFrac !== null && feFrac >= minYr && feFrac <= maxYr) {
+    const fx = xOfYr(feFrac);
     fixedMarker = `
       <line x1="${fx.toFixed(1)}" y1="${padT}" x2="${fx.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="5 4" />
-      <text x="${Math.min(w - padR - 4, fx + 5).toFixed(1)}" y="${(padT + 12).toFixed(1)}" font-size="10" font-weight="600" fill="#f59e0b">Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</text>`;
+      <text x="${Math.min(w - padR - 4, fx + 5).toFixed(1)}" y="${(padT + 25).toFixed(1)}" font-size="10" font-weight="600" fill="#f59e0b">Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</text>`;
   }
 
-  const todayMark = buildTodayYearMarker(allYears, xOf, padT, ch, w, padR);
+  const { vGrid, xLabels } = buildAllYearGridAndLabels(minYr, maxYr, xOfYr, padT, ch, h);
+  const todayMark = buildTodayDateMarker(minYr, maxYr, xOfYr, padT, ch, w, padR);
 
   let dots = "";
-  let xLabels = "";
-  let vGrid = "";
-  const step = Math.max(1, Math.ceil(allYears.length / 8));
-  allYears.forEach((yr, i) => {
-    const bp = basePts[i];
-    const sp = simPts[i];
-    const major = i % step === 0 || i === allYears.length - 1;
-    vGrid += `<line x1="${sp.x.toFixed(1)}" y1="${padT}" x2="${sp.x.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="var(--border)" stroke-dasharray="2 3" opacity="${major ? "0.75" : "0.35"}" />`;
+  simPts.forEach((sp, i) => {
+    const bp = basePts[i] || sp;
     const diff = Math.max(0, bp.v - sp.v);
-    const tip = `Fin ${yr} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)} (écart : -${fmtEur(diff)})`;
+    const tip = `${sp.label} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)}${diff > 0 ? ` (écart : -${fmtEur(diff)})` : ""}`;
     dots += `
-      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="3.2" fill="#10b981" stroke="var(--card)" stroke-width="1">
+      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="3.0" fill="#10b981" stroke="var(--card)" stroke-width="1">
         <title>${escSvg(tip)}</title>
       </circle>`;
-    if (major) {
-      xLabels += `<text x="${sp.x.toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${yr}</text>`;
-    }
   });
 
   return `
@@ -950,7 +1007,7 @@ export function renderLoanComparisonChart(simData) {
       <span><span class="dot" style="background:#64748b"></span> Scénario actuel (pointillés)</span>
       <span><span class="dot" style="background:#10b981"></span> Scénario simulé (Sondertilgung / mensualité)</span>
       ${todayMark.label ? `<span><span class="dot" style="background:#ec4899"></span> Aujourd'hui (${todayMark.label})</span>` : ""}
-      ${feIdx >= 0 ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}
+      ${feFrac !== null ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}
     </div>
   `;
 }
