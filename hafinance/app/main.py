@@ -392,8 +392,13 @@ def get_dashboard() -> dict[str, Any]:
 # Recurring Expenses (Weekly / Monthly / Quarterly / Yearly + Confirm)
 # ------------------------------------------------------------------
 @app.get("/api/recurring")
-def get_recurring() -> dict[str, Any]:
-    return RecurringService(db).get_overview()
+def get_recurring(months: int = Query(12, ge=0, le=120)) -> dict[str, Any]:
+    return RecurringService(db).get_overview(lookback_months=months)
+
+
+@app.post("/api/recurring/reset")
+def reset_recurring() -> dict[str, int]:
+    return {"deleted": RecurringService(db).reset_all()}
 
 
 @app.post("/api/recurring/confirm")
@@ -541,8 +546,9 @@ def list_transactions(
     account_id: int | None = None,
     category_id: int | None = None,
     month: str | None = None,
+    period: str | None = None,
     search: str | None = None,
-    limit: int = Query(150, ge=1, le=1000),
+    limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
     clauses = ["1=1"]
@@ -553,9 +559,13 @@ def list_transactions(
     if category_id is not None:
         clauses.append("t.category_id = ?")
         params.append(category_id)
-    if month:
+    eff_period = (period or month or "").strip()
+    if len(eff_period) == 4 and eff_period.isdigit():
+        clauses.append("substr(t.booking_date, 1, 4) = ?")
+        params.append(eff_period)
+    elif len(eff_period) == 7 and eff_period[4] == "-":
         clauses.append("substr(t.booking_date, 1, 7) = ?")
-        params.append(month)
+        params.append(eff_period)
     if search:
         clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ?)")
         like = f"%{search.lower().strip()}%"
@@ -563,7 +573,12 @@ def list_transactions(
 
     where_sql = " AND ".join(clauses)
     with db.session() as conn:
-        total = conn.execute(f"SELECT COUNT(*) FROM transactions t WHERE {where_sql}", params).fetchone()[0]
+        stats = conn.execute(
+            f"SELECT COUNT(*) AS cnt, MIN(t.booking_date) AS min_d, MAX(t.booking_date) AS max_d "
+            f"FROM transactions t WHERE {where_sql}",
+            params,
+        ).fetchone()
+        total = int(stats["cnt"])
         rows = conn.execute(
             f"""
             SELECT
@@ -581,7 +596,14 @@ def list_transactions(
             """,
             [*params, limit, offset],
         ).fetchall()
-    return {"total": total, "items": [dict(r) for r in rows]}
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "min_date": stats["min_d"],
+        "max_date": stats["max_d"],
+        "items": [dict(r) for r in rows],
+    }
 
 
 @app.patch("/api/transactions/{tx_id}")

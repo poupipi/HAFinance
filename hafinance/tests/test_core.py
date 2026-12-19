@@ -573,6 +573,51 @@ def test_recurring_splits_same_merchant_multi_contracts(tmp_path: Path, monkeypa
         assert all(p["suggested_category_name"] == "Énergie & Charges" for p in ov["proposals"])
 
 
+def test_recurring_12_month_window_ignores_old_cancelled_but_keeps_active_yearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "window_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 3000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+        rows = [
+            # Old cancelled gym from 2024 (must NOT appear in 12-month active window!)
+            ("old1", "2024-01-05", -39.90, "McFit Old Gym", "Beitrag"),
+            ("old2", "2024-02-05", -39.90, "McFit Old Gym", "Beitrag"),
+            ("old3", "2024-03-05", -39.90, "McFit Old Gym", "Beitrag"),
+            # Active yearly insurance (paid in 2025 & 2026 -> MUST appear!)
+            ("yr1", "2025-04-10", -180.00, "Allianz Hausrat", "Jahresbeitrag"),
+            ("yr2", "2026-04-10", -180.00, "Allianz Hausrat", "Jahresbeitrag"),
+        ]
+        for h, dt, amt, cp, desc in rows:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, 'BOOK', '2026-12-01T00:00:00Z')",
+                (acc_id, h, dt, amt, cp, desc, uncat_id),
+            )
+
+    with TestClient(main_mod.app) as client:
+        ov12 = client.get("/api/recurring?months=12").json()
+        names12 = [p["name"] for p in ov12["proposals"]]
+        assert any("Allianz" in n for n in names12)
+        assert not any("McFit" in n for n in names12)
+
+        # Full history (months=0) includes both
+        ov_all = client.get("/api/recurring?months=0").json()
+        names_all = [p["name"] for p in ov_all["proposals"]]
+        assert any("McFit" in n for n in names_all)
+
+
+
 
 
 

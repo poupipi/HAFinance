@@ -209,19 +209,22 @@ class RecurringService:
     def __init__(self, database: Database | None = None):
         self.db = database or default_db
 
-    def _load_debit_transactions(self) -> list[dict[str, Any]]:
+    def _load_debit_transactions(self, since_date: str | None = None) -> list[dict[str, Any]]:
+        query = """
+            SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                   t.category_id, COALESCE(c.kind, 'expense') AS cat_kind
+            FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE t.amount < 0
+              AND COALESCE(c.kind, 'expense') != 'transfer'
+        """
+        params: list[Any] = []
+        if since_date:
+            query += " AND t.booking_date >= ?"
+            params.append(since_date)
+        query += " ORDER BY t.booking_date ASC"
         with self.db.session() as conn:
-            rows = conn.execute(
-                """
-                SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
-                       t.category_id, COALESCE(c.kind, 'expense') AS cat_kind
-                FROM transactions t
-                LEFT JOIN categories c ON t.category_id = c.id
-                WHERE t.amount < 0
-                  AND COALESCE(c.kind, 'expense') != 'transfer'
-                ORDER BY t.booking_date ASC
-                """
-            ).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
     @staticmethod
@@ -249,9 +252,25 @@ class RecurringService:
                     return True
         return False
 
-    def get_overview(self) -> dict[str, Any]:
-        """Return confirmed recurring items, newly detected proposals, ignored items, and totals."""
-        txs = self._load_debit_transactions()
+    def get_overview(self, lookback_months: int = 12) -> dict[str, Any]:
+        """Return confirmed recurring items, newly detected proposals, ignored items, and totals.
+
+        When lookback_months > 0 (default 12):
+        - Only contracts active within the last `lookback_months` months are proposed
+          (last_date >= active_cutoff).
+        - Weekly/monthly/quarterly cadence is evaluated strictly on the active window so
+          old prices/cancelled contracts don't pollute current amounts.
+        - Yearly cadence can look back an extra 14 months solely to confirm the ~365-day
+          interval, while still requiring the latest payment to be within `lookback_months`.
+        """
+        today = date.today()
+        active_cutoff: date | None = None
+        yearly_cutoff_str: str | None = None
+        if lookback_months > 0:
+            active_cutoff = today - timedelta(days=int(lookback_months * 30.5))
+            yearly_cutoff_str = (today - timedelta(days=int((lookback_months + 14) * 30.5))).isoformat()
+
+        txs = self._load_debit_transactions(since_date=yearly_cutoff_str)
         categorizer = CategorizerService(self.db)
 
         with self.db.session() as conn:
@@ -310,26 +329,52 @@ class RecurringService:
         # Detect proposals per (merchant, amount-cluster) so separate contracts never get averaged together!
         proposals: list[dict[str, Any]] = []
         for key, merchant_items in grouped.items():
+            # Evaluate recent items for weekly/monthly/quarterly, and extended window for yearly
+            recent_items = (
+                [it for it in merchant_items if date.fromisoformat(it["booking_date"][:10]) >= active_cutoff]
+                if active_cutoff
+                else merchant_items
+            )
+            if not recent_items:
+                # Merchant had no payments in the active window (cancelled / old) -> skip completely!
+                continue
+
             raw_clusters = cluster_by_amount(merchant_items, tolerance_pct=0.15)
-            # Keep only clusters with >= 2 transactions that actually form a periodic cadence
             valid_clusters: list[tuple[list[dict[str, Any]], str, float, float]] = []
-            for cl in raw_clusters:
-                if len(cl) < 2:
+            for cl_full in raw_clusters:
+                cl_recent = (
+                    [it for it in cl_full if date.fromisoformat(it["booking_date"][:10]) >= active_cutoff]
+                    if active_cutoff
+                    else cl_full
+                )
+                if not cl_recent:
                     continue
-                dates = []
-                for it in cl:
-                    try:
-                        dates.append(date.fromisoformat(it["booking_date"][:10]))
-                    except ValueError:
-                        continue
-                cadence = classify_cadence(dates)
+
+                # 1. Try weekly/monthly/quarterly strictly on the active window (e.g. last 12 months)
+                cadence = None
+                chosen_cl = cl_recent
+                if len(cl_recent) >= 2:
+                    recent_dates = [date.fromisoformat(it["booking_date"][:10]) for it in cl_recent]
+                    c_recent = classify_cadence(recent_dates)
+                    if c_recent and c_recent[0] in ("weekly", "monthly", "quarterly"):
+                        cadence = c_recent
+                        chosen_cl = cl_recent
+
+                # 2. Try yearly on extended window (requires at least 1 payment inside active window!)
+                if cadence is None and len(cl_full) >= 2:
+                    full_dates = [date.fromisoformat(it["booking_date"][:10]) for it in cl_full]
+                    c_full = classify_cadence(full_dates)
+                    if c_full and c_full[0] == "yearly":
+                        cadence = c_full
+                        chosen_cl = cl_full
+
                 if not cadence:
                     continue
                 freq, interval_score = cadence
-                med_amt = round(statistics.median(abs(float(it["amount"])) for it in cl), 2)
+                med_amt = round(statistics.median(abs(float(it["amount"])) for it in chosen_cl), 2)
                 if med_amt <= 0:
                     continue
-                valid_clusters.append((cl, freq, interval_score, med_amt))
+                valid_clusters.append((chosen_cl, freq, interval_score, med_amt))
 
             is_multi_contract = len(valid_clusters) > 1
             for cl_idx, (cl, freq, interval_score, med_amt) in enumerate(valid_clusters):
@@ -395,8 +440,14 @@ class RecurringService:
                 "proposals_count": len(proposals),
                 "monthly_total": monthly_total,
                 "yearly_total": yearly_total,
+                "lookback_months": lookback_months,
             },
         }
+
+    def reset_all(self) -> int:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM recurring_items")
+            return int(cur.rowcount)
 
     def confirm_item(
         self,

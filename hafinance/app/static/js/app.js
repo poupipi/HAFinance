@@ -5,7 +5,8 @@ const state = {
   tab: "dashboard",
   categories: [],
   accounts: [],
-  txFilters: { account_id: "", category_id: "", search: "" },
+  recurringMonths: 12,
+  txFilters: { account_id: "", category_id: "", period: "", search: "", limit: 100, offset: 0 },
 };
 
 const TAB_META = {
@@ -209,10 +210,27 @@ async function renderDashboard() {
 async function renderRecurring() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
-  actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-rec-refresh">↻ Re-détecter</button>`;
+  actions.innerHTML = `
+    <select id="rec-months-select" style="width:auto;min-width:190px;padding:6px 10px;">
+      <option value="12" ${state.recurringMonths === 12 ? "selected" : ""}>12 derniers mois (actifs)</option>
+      <option value="24" ${state.recurringMonths === 24 ? "selected" : ""}>24 derniers mois</option>
+      <option value="0" ${state.recurringMonths === 0 ? "selected" : ""}>Tout l'historique</option>
+    </select>
+    <button class="btn btn-secondary btn-sm" id="btn-rec-refresh">↻ Re-détecter</button>
+    <button class="btn btn-danger btn-sm" id="btn-rec-reset" title="Remettre à zéro pour re-détecter proprement">↺ Réinitialiser</button>`;
+  document.getElementById("rec-months-select")?.addEventListener("change", (e) => {
+    state.recurringMonths = Number(e.target.value);
+    renderRecurring();
+  });
   document.getElementById("btn-rec-refresh")?.addEventListener("click", () => renderRecurring());
+  document.getElementById("btn-rec-reset")?.addEventListener("click", async () => {
+    if (!window.confirm("Effacer les abonnements confirmés/ignorés pour tout re-détecter proprement sur la fenêtre choisie ?")) return;
+    await api.recurringReset();
+    toast("Abonnements réinitialisés — détection relancée.", "success");
+    renderRecurring();
+  });
 
-  const [data, categories] = await Promise.all([api.recurring(), api.categories()]);
+  const [data, categories] = await Promise.all([api.recurring(state.recurringMonths), api.categories()]);
   state.categories = categories;
   const s = data.summary;
 
@@ -418,10 +436,11 @@ async function renderTransactions() {
   document.getElementById("btn-tx-import")?.addEventListener("click", () => switchTab("sync"));
   document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => switchTab("sync"));
 
-  const [accounts, categories, txResp] = await Promise.all([
+  const [accounts, categories, txResp, aiStatus] = await Promise.all([
     api.accounts(),
     api.categories(),
     api.transactions(state.txFilters),
+    api.aiStatus(),
   ]);
   state.accounts = accounts;
   state.categories = categories;
@@ -434,6 +453,18 @@ async function renderTransactions() {
   const catOpts = categories
     .map((c) => `<option value="${c.id}" ${String(c.id) === String(state.txFilters.category_id) ? "selected" : ""}>${esc(c.name)}</option>`)
     .join("");
+
+  const txYearOpts = (aiStatus.available_years || [])
+    .map((y) => `<option value="${esc(y.period)}" ${state.txFilters.period === y.period ? "selected" : ""}>Année ${esc(y.period)} (${y.count})</option>`)
+    .join("");
+  const txMonthOpts = (aiStatus.available_months || [])
+    .map((m) => `<option value="${esc(m.period)}" ${state.txFilters.period === m.period ? "selected" : ""}>${esc(m.period)} (${m.count})</option>`)
+    .join("");
+
+  const startIdx = txResp.total > 0 ? txResp.offset + 1 : 0;
+  const endIdx = Math.min(txResp.total, txResp.offset + txResp.items.length);
+  const hasPrev = txResp.offset > 0;
+  const hasNext = txResp.offset + txResp.items.length < txResp.total;
 
   const rowsHtml = txResp.items.length
     ? txResp.items
@@ -466,11 +497,25 @@ async function renderTransactions() {
     <div class="card">
       <div class="filters-bar">
         <input type="text" id="tx-search" placeholder="Rechercher un tiers ou un libellé..." value="${esc(state.txFilters.search)}" />
+        <select id="tx-period-filter">
+          <option value="">Toute la période</option>
+          ${txYearOpts ? `<optgroup label="Par année">${txYearOpts}</optgroup>` : ""}
+          ${txMonthOpts ? `<optgroup label="Par mois">${txMonthOpts}</optgroup>` : ""}
+        </select>
         <select id="tx-acc-filter"><option value="">Tous les comptes</option>${accOpts}</select>
         <select id="tx-cat-filter"><option value="">Toutes les catégories</option>${catOpts}</select>
         <button class="btn btn-sm" id="btn-tx-filter">Filtrer</button>
       </div>
-      <div class="muted" style="font-size:0.82rem;margin-bottom:10px;">${txResp.total} opération(s) trouvée(s)</div>
+      <div class="section-header" style="margin-bottom:10px;">
+        <div class="muted" style="font-size:0.82rem;">
+          Affichage <strong>${startIdx}–${endIdx}</strong> sur <strong>${txResp.total}</strong> opération(s)
+          ${txResp.min_date && txResp.max_date ? ` (${esc(txResp.min_date)} → ${esc(txResp.max_date)})` : ""}
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-secondary btn-sm" id="btn-tx-prev" ${hasPrev ? "" : "disabled"}>← Précédent</button>
+          <button class="btn btn-secondary btn-sm" id="btn-tx-next" ${hasNext ? "" : "disabled"}>Suivant →</button>
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -484,13 +529,24 @@ async function renderTransactions() {
 
   const applyFilter = () => {
     state.txFilters.search = document.getElementById("tx-search").value;
+    state.txFilters.period = document.getElementById("tx-period-filter").value;
     state.txFilters.account_id = document.getElementById("tx-acc-filter").value;
     state.txFilters.category_id = document.getElementById("tx-cat-filter").value;
+    state.txFilters.offset = 0;
     renderTransactions();
   };
   document.getElementById("btn-tx-filter")?.addEventListener("click", applyFilter);
+  document.getElementById("tx-period-filter")?.addEventListener("change", applyFilter);
   document.getElementById("tx-acc-filter")?.addEventListener("change", applyFilter);
   document.getElementById("tx-cat-filter")?.addEventListener("change", applyFilter);
+  document.getElementById("btn-tx-prev")?.addEventListener("click", () => {
+    state.txFilters.offset = Math.max(0, state.txFilters.offset - state.txFilters.limit);
+    renderTransactions();
+  });
+  document.getElementById("btn-tx-next")?.addEventListener("click", () => {
+    state.txFilters.offset += state.txFilters.limit;
+    renderTransactions();
+  });
   document.getElementById("tx-search")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") applyFilter();
   });
@@ -1074,9 +1130,14 @@ async function renderSync() {
       <div class="step-box" style="margin-bottom:0;">
         <div class="step-title">Étape 2 — Classer les transactions de la période choisie (par lots automatiques)</div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-          <select id="ai-scope-select" style="width:auto;min-width:260px;">
+          <select id="ai-scope-select" style="width:auto;min-width:240px;">
             <option value="all">TOUTES les transactions de la période</option>
             <option value="uncategorized" ${aiStatus.uncategorized_count > 0 ? "selected" : ""}>Non catégorisées uniquement</option>
+          </select>
+          <select id="ai-cap-select" style="width:auto;min-width:195px;">
+            <option value="135">Top 135 marchands (~80% des op.)</option>
+            <option value="315">Top 315 marchands (~95% des op.)</option>
+            <option value="1800">Tous les marchands (complet)</option>
           </select>
           <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
             🤖 Lancer l'analyse par lots
@@ -1455,33 +1516,52 @@ async function renderSync() {
     const box = document.getElementById("ai-preview-box");
     const scope = document.getElementById("ai-scope-select")?.value || "uncategorized";
     const period = document.getElementById("ai-period-select")?.value || "";
+    const maxCap = Number(document.getElementById("ai-cap-select")?.value || 135);
     btn.disabled = true;
     box.classList.remove("hidden");
     currentAiProposals = [];
+    let stopRequested = false;
+    let partialWarning = "";
 
     try {
-      const batchSize = 35;
+      const batchSize = 45;
       let offset = 0;
       let totalGroups = 0;
       let batchNum = 0;
 
-      // Loop through batches sequentially (stays well below HA Ingress 60s timeout!)
-      while (batchNum < 20) {
+      while (offset < maxCap && batchNum < 40 && !stopRequested) {
         batchNum += 1;
-        const pct = totalGroups > 0 ? Math.min(99, Math.round((offset / totalGroups) * 100)) : 10;
+        const targetCap = totalGroups > 0 ? Math.min(totalGroups, maxCap) : maxCap;
+        const pct = targetCap > 0 ? Math.min(99, Math.round((offset / targetCap) * 100)) : 10;
         box.innerHTML = `
-          <div class="muted" style="font-size:0.85rem;margin-bottom:6px;">
-            🤖 Analyse Gemini (${esc(period || "toute la période")}) — lot #${batchNum} (${offset}${totalGroups ? ` / ${totalGroups}` : ""} groupes anonymisés)...
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap;">
+            <span class="muted" style="font-size:0.85rem;">
+              🤖 Analyse Gemini (${esc(period || "toute la période")}) — lot #${batchNum} (${offset}${totalGroups ? ` / ${targetCap}` : ""} groupes)...
+            </span>
+            <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-stop">⏹ Arrêter & afficher (${currentAiProposals.length} prêts)</button>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
+        document.getElementById("btn-ai-stop")?.addEventListener("click", () => {
+          stopRequested = true;
+          toast("Arrêt demandé après ce lot...", "info");
+        });
 
-        const res = await api.aiPreview({ maxGroups: batchSize, scope, offset, period });
-        totalGroups = res.total_groups || 0;
-        if (res.proposals && res.proposals.length) {
-          currentAiProposals.push(...res.proposals);
+        try {
+          const res = await api.aiPreview({ maxGroups: batchSize, scope, offset, period });
+          totalGroups = res.total_groups || 0;
+          if (res.proposals && res.proposals.length) {
+            currentAiProposals.push(...res.proposals);
+          }
+          if (!res.has_more || !res.proposals || !res.proposals.length) break;
+          offset = res.next_offset;
+        } catch (batchErr) {
+          if (currentAiProposals.length > 0) {
+            partialWarning = `Analyse interrompue au lot #${batchNum} (${batchErr.message}), mais les ${currentAiProposals.length} groupes déjà analysés sont conservés ci-dessous !`;
+            toast(partialWarning, "error");
+            break;
+          }
+          throw batchErr;
         }
-        if (!res.has_more || !res.proposals || !res.proposals.length) break;
-        offset = res.next_offset;
       }
 
       if (!currentAiProposals.length) {
@@ -1523,6 +1603,7 @@ async function renderSync() {
         .join("");
 
       box.innerHTML = `
+        ${partialWarning ? `<div class="warning-text" style="font-size:0.82rem;margin-bottom:8px;">⚠️ ${esc(partialWarning)}</div>` : ""}
         <div class="section-header" style="margin-bottom:8px;">
           <span class="muted" style="font-size:0.84rem;">
             <strong>${currentAiProposals.length} groupe(s)</strong> (${totalTxImpacted} opérations) analysés —
