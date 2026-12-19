@@ -6,7 +6,9 @@ rate changes, payment changes, and updates the linked loan account balance autom
 
 from __future__ import annotations
 
-from datetime import date, datetime
+import json
+import re
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.database import Database, db as default_db, utc_now_iso
@@ -361,5 +363,281 @@ class LoanService:
                 "guaranteed_net_return_pct": round(cur_rate, 3),
                 "equivalent_gross_savings_pct": equiv_gross_pct,
                 "refinance_rate_impact_eur": refinance_rate_impact,
+            },
+        }
+
+    @staticmethod
+    def _parse_de_amount(raw: str) -> float | None:
+        s = (raw or "").strip().replace(" ", "")
+        if not s:
+            return None
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            s = s.replace(",", ".")
+        try:
+            return round(float(s), 2)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _extract_tx_ibans(raw_json_str: str | None, description: str) -> set[str]:
+        ibans: set[str] = set()
+        if raw_json_str:
+            try:
+                raw = json.loads(raw_json_str)
+            except Exception:
+                raw = None
+            if isinstance(raw, dict):
+                for side in ("creditor_account", "debtor_account"):
+                    obj = raw.get(side)
+                    if isinstance(obj, dict):
+                        v = "".join(str(obj.get("iban") or obj.get("bban") or "").split()).upper()
+                        if v:
+                            ibans.add(v)
+                for k in ("counterparty_iban", "iban_gegenkonto", "gegenkonto_iban", "iban_beguenstigter", "iban_auftraggeber"):
+                    v = "".join(str(raw.get(k) or "").split()).upper()
+                    if v:
+                        ibans.add(v)
+        if description:
+            for m in re.finditer(r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b", description.upper().replace(" ", "")):
+                ibans.add(m.group(1))
+        return ibans
+
+    def detect_transactions_for_loan(self, loan_id: int) -> dict[str, Any] | None:
+        """Scan bank transactions linked by loan IBAN and/or contract keyword to detect
+        installments (Zinsen/Tilgung), payment changes, intercalary interest, and Sondertilgungen.
+        """
+        with self.db.session() as conn:
+            loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+            if not loan:
+                return None
+            existing_events = [
+                dict(e)
+                for e in conn.execute(
+                    "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
+                    (loan_id,),
+                ).fetchall()
+            ]
+
+            start_dt = datetime.strptime(str(loan["start_date"])[:10], "%Y-%m-%d").date()
+            lookback_start = (start_dt - timedelta(days=35)).isoformat()
+
+            params: list[Any] = [lookback_start]
+            acc_filter_sql = ""
+            if loan["linked_checking_account_id"]:
+                acc_filter_sql = " AND t.account_id = ?"
+                params.append(int(loan["linked_checking_account_id"]))
+            else:
+                acc_filter_sql = " AND a.account_type IN ('checking', 'savings')"
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    t.id, t.account_id, a.name AS account_name, t.booking_date,
+                    t.amount, t.counterparty, t.description, t.raw_json
+                FROM transactions t
+                JOIN accounts a ON t.account_id = a.id
+                WHERE t.amount < 0
+                  AND t.booking_date >= ?
+                  {acc_filter_sql}
+                ORDER BY t.booking_date ASC, t.id ASC
+                """,
+                params,
+            ).fetchall()
+
+        loan_iban_clean = "".join(str(loan["loan_iban"] or "").split()).upper()
+        keyword = str(loan["match_keyword"] or "").strip()
+        keyword_low = keyword.lower()
+        generic_kw = keyword_low in ("", "ing", "ing-diba", "ing diba", "kredit", "darlehen")
+
+        # Pass 1: find direct matches (by IBAN or explicit contract keyword) and auto-discover ING contract numbers
+        tx_ibans_map: dict[int, set[str]] = {}
+        discovered_contracts: set[str] = set()
+        direct_matched_ids: set[int] = set()
+
+        for r in rows:
+            desc = str(r["description"] or "")
+            cp = str(r["counterparty"] or "")
+            blob_low = f"{cp} {desc}".lower()
+            ibans = self._extract_tx_ibans(r["raw_json"], desc)
+            tx_ibans_map[int(r["id"])] = ibans
+
+            is_etf_noise = any(tok in blob_low for tok in ("sparplan", "isin ", "direkt-depot", "wertpapier", "etf "))
+            iban_hit = bool(loan_iban_clean and loan_iban_clean in ibans)
+
+            kw_hit = False
+            if not is_etf_noise:
+                if keyword_low and not generic_kw and keyword_low in blob_low:
+                    kw_hit = True
+                elif generic_kw:
+                    # Generic keyword ('ING') -> require explicit mortgage markers to avoid false positives
+                    has_bank = (not keyword_low) or (keyword_low in blob_low) or ("ing-diba" in blob_low) or ("ing diba" in blob_low)
+                    has_loan_marker = any(m in blob_low for m in ("zinsen", "tilgung", "sondertilgung", "darlehen", "baufinanz"))
+                    if has_bank and has_loan_marker:
+                        kw_hit = True
+
+            if iban_hit or kw_hit:
+                direct_matched_ids.add(int(r["id"]))
+                # Auto-discover 8-12 digit ING loan contract number from matched description
+                m_ct = re.search(r"(?:ing-?diba(?:\s+ag)?|darlehen)\s+(\d{8,12})\b", desc, re.IGNORECASE)
+                if m_ct:
+                    discovered_contracts.add(m_ct.group(1))
+
+        # Pass 2: if a contract number was discovered via IBAN on recent EB txs, also match older Finanzguru txs carrying it!
+        matched_rows = []
+        for r in rows:
+            tid = int(r["id"])
+            desc = str(r["description"] or "")
+            cp = str(r["counterparty"] or "")
+            blob_low = f"{cp} {desc}".lower()
+            is_etf_noise = any(tok in blob_low for tok in ("sparplan", "isin ", "direkt-depot", "wertpapier", "etf "))
+            contract_hit = (not is_etf_noise) and any(ct in desc for ct in discovered_contracts)
+            if tid in direct_matched_ids or contract_hit:
+                matched_rows.append(r)
+
+        # Classify each matched transaction and extract Zinsen / Tilgung
+        detected_items: list[dict[str, Any]] = []
+        base_monthly = float(loan["monthly_payment"])
+
+        for r in matched_rows:
+            desc = str(r["description"] or "")
+            cp = str(r["counterparty"] or "")
+            blob_low = f"{cp} {desc}".lower()
+            amt = round(abs(float(r["amount"])), 2)
+
+            m_z = re.search(r"zinsen\s*[:=]?\s*([\d.,]+)", desc, re.IGNORECASE)
+            m_t = re.search(r"tilgung\s*[:=]?\s*([\d.,]+)", desc, re.IGNORECASE)
+            zinsen = self._parse_de_amount(m_z.group(1)) if m_z else None
+            tilgung = self._parse_de_amount(m_t.group(1)) if m_t else None
+
+            if zinsen is not None and tilgung is not None:
+                kind = "installment"
+                interest = zinsen
+                principal = tilgung
+            elif zinsen is not None and tilgung is None and abs(zinsen - amt) <= 1.0:
+                kind = "interest_only"
+                interest = amt
+                principal = 0.0
+            elif "sondertilgung" in blob_low:
+                kind = "sondertilgung"
+                interest = 0.0
+                principal = amt
+            elif abs(amt - base_monthly) <= max(2.0, base_monthly * 0.02):
+                kind = "installment"
+                interest = None
+                principal = None
+            else:
+                kind = "sondertilgung"
+                interest = 0.0
+                principal = amt
+
+            detected_items.append(
+                {
+                    "tx_id": int(r["id"]),
+                    "booking_date": r["booking_date"],
+                    "account_name": r["account_name"],
+                    "counterparty": cp,
+                    "description": desc,
+                    "amount": amt,
+                    "kind": kind,
+                    "interest": interest,
+                    "principal": principal,
+                    "matched_by_iban": bool(loan_iban_clean and loan_iban_clean in tx_ibans_map.get(int(r["id"]), set())),
+                }
+            )
+
+        # Detect missing loan_events (payment changes & Sondertilgungen)
+        def _has_similar_event(etype: str, dt_str: str, val: float, tol_val: float = 1.0, tol_days: int = 40) -> bool:
+            target_dt = datetime.strptime(dt_str[:10], "%Y-%m-%d").date()
+            for ev in existing_events:
+                if ev["event_type"] != etype:
+                    continue
+                ev_dt = datetime.strptime(str(ev["event_date"])[:10], "%Y-%m-%d").date()
+                ev_val = float(ev["amount"] if etype == "sondertilgung" else (ev["new_value"] or 0.0))
+                if abs((ev_dt - target_dt).days) <= tol_days and abs(ev_val - val) <= tol_val:
+                    return True
+            return False
+
+        proposed_events: list[dict[str, Any]] = []
+        running_payment = base_monthly
+        for item in detected_items:
+            if item["kind"] == "installment":
+                if abs(item["amount"] - running_payment) >= 0.50:
+                    if not _has_similar_event("payment_change", item["booking_date"], item["amount"], tol_val=0.50):
+                        proposed_events.append(
+                            {
+                                "event_date": item["booking_date"],
+                                "event_type": "payment_change",
+                                "amount": 0.0,
+                                "new_value": item["amount"],
+                                "notes": f"Mensualité détectée ({running_payment:.2f} € → {item['amount']:.2f} €)",
+                                "tx_id": item["tx_id"],
+                            }
+                        )
+                    running_payment = item["amount"]
+            elif item["kind"] == "sondertilgung":
+                if not _has_similar_event("sondertilgung", item["booking_date"], item["amount"], tol_val=1.0):
+                    proposed_events.append(
+                        {
+                            "event_date": item["booking_date"],
+                            "event_type": "sondertilgung",
+                            "amount": item["amount"],
+                            "new_value": None,
+                            "notes": f"Sondertilgung détectée ({item['booking_date']})",
+                            "tx_id": item["tx_id"],
+                        }
+                    )
+
+        # Compute exact real reconciliation from parsed Zinsen/Tilgung + Sondertilgungen
+        computed = compute_amortization_schedule(
+            initial_principal=loan["initial_principal"],
+            annual_interest_rate=loan["annual_interest_rate"],
+            monthly_payment=loan["monthly_payment"],
+            start_date_str=loan["start_date"],
+            events=existing_events,
+            fixed_rate_end_date=loan["fixed_rate_end_date"],
+        )
+
+        installments = [it for it in detected_items if it["kind"] == "installment"]
+        sondertilgungen = [it for it in detected_items if it["kind"] == "sondertilgung"]
+        interest_only = [it for it in detected_items if it["kind"] == "interest_only"]
+
+        all_have_tilgung = bool(installments) and all(it["principal"] is not None for it in installments)
+        real_tilgung = round(sum(float(it["principal"] or 0.0) for it in installments), 2) if all_have_tilgung else None
+        real_st = round(sum(float(it["amount"]) for it in sondertilgungen), 2)
+        real_interest = round(sum(float(it["interest"] or 0.0) for it in detected_items if it["interest"] is not None), 2)
+        real_principal_paid = round((real_tilgung or 0.0) + real_st, 2) if all_have_tilgung else None
+        real_remaining = (
+            round(float(loan["initial_principal"]) - real_principal_paid, 2)
+            if real_principal_paid is not None
+            else None
+        )
+        diff_eur = (
+            round(real_remaining - float(computed["current_balance"]), 2)
+            if real_remaining is not None
+            else None
+        )
+
+        return {
+            "loan_id": loan_id,
+            "loan_iban": loan_iban_clean,
+            "match_keyword": keyword,
+            "discovered_contracts": sorted(discovered_contracts),
+            "matched_transactions": detected_items,
+            "proposed_events": proposed_events,
+            "reconciliation": {
+                "matched_count": len(detected_items),
+                "installments_count": len(installments),
+                "sondertilgungen_count": len(sondertilgungen),
+                "interest_only_count": len(interest_only),
+                "all_have_tilgung_split": all_have_tilgung,
+                "real_tilgung_paid": real_tilgung,
+                "real_sondertilgung_paid": real_st,
+                "real_principal_paid": real_principal_paid,
+                "real_interest_paid": real_interest,
+                "real_remaining_balance": real_remaining,
+                "computed_remaining_balance": computed["current_balance"],
+                "diff_eur": diff_eur,
             },
         }

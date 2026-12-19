@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS loans (
     fixed_rate_end_date TEXT,
     payment_day INTEGER NOT NULL DEFAULT 1,
     linked_checking_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    loan_iban TEXT DEFAULT '',
     match_keyword TEXT DEFAULT 'ING',
     notes TEXT DEFAULT '',
     is_demo INTEGER NOT NULL DEFAULT 0
@@ -299,6 +300,10 @@ class Database:
     def init_db(self) -> None:
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Safe idempotent migrations for existing databases
+            loan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loans)").fetchall()}
+            if "loan_iban" not in loan_cols:
+                conn.execute("ALTER TABLE loans ADD COLUMN loan_iban TEXT DEFAULT ''")
             for name, kind, color, icon in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, ?)",

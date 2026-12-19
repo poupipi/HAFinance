@@ -279,8 +279,22 @@ class LoanCreate(BaseModel):
     fixed_rate_end_date: str | None = None
     payment_day: int = Field(1, ge=1, le=28)
     linked_checking_account_id: int | None = None
+    loan_iban: str = ""
     match_keyword: str = "ING"
     notes: str = ""
+
+
+class LoanPatch(BaseModel):
+    name: str | None = None
+    fixed_rate_end_date: str | None = None
+    linked_checking_account_id: int | None = None
+    loan_iban: str | None = None
+    match_keyword: str | None = None
+    notes: str | None = None
+
+
+class LoanApplyEventsPayload(BaseModel):
+    events: list[LoanEventCreate]
 
 
 class LoanEventCreate(BaseModel):
@@ -2358,8 +2372,8 @@ def create_loan(payload: LoanCreate) -> dict[str, Any]:
             INSERT INTO loans
                 (account_id, name, institution, initial_principal, annual_interest_rate,
                  monthly_payment, start_date, fixed_rate_end_date, payment_day,
-                 linked_checking_account_id, match_keyword, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 linked_checking_account_id, loan_iban, match_keyword, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account_id,
@@ -2372,6 +2386,7 @@ def create_loan(payload: LoanCreate) -> dict[str, Any]:
                 payload.fixed_rate_end_date,
                 payload.payment_day,
                 payload.linked_checking_account_id,
+                "".join(payload.loan_iban.split()).upper(),
                 payload.match_keyword,
                 payload.notes,
             ),
@@ -2431,6 +2446,59 @@ def simulate_loan(loan_id: int, payload: LoanSimulationPayload) -> dict[str, Any
     if not res:
         raise HTTPException(status_code=404, detail="Crédit introuvable")
     return res
+
+
+@app.patch("/api/loans/{loan_id}")
+def patch_loan(loan_id: int, payload: LoanPatch) -> dict[str, Any]:
+    data = payload.model_dump(exclude_unset=True)
+    with db.session() as conn:
+        existing = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Crédit introuvable")
+        name = data["name"].strip() if "name" in data and data["name"] else existing["name"]
+        fixed_end = data["fixed_rate_end_date"] if "fixed_rate_end_date" in data else existing["fixed_rate_end_date"]
+        linked_acc = data["linked_checking_account_id"] if "linked_checking_account_id" in data else existing["linked_checking_account_id"]
+        loan_iban = "".join(str(data["loan_iban"] or "").split()).upper() if "loan_iban" in data else existing["loan_iban"]
+        match_kw = str(data["match_keyword"] or "").strip() if "match_keyword" in data else existing["match_keyword"]
+        notes = str(data["notes"] or "") if "notes" in data else existing["notes"]
+        conn.execute(
+            """
+            UPDATE loans
+            SET name = ?, fixed_rate_end_date = ?, linked_checking_account_id = ?,
+                loan_iban = ?, match_keyword = ?, notes = ?
+            WHERE id = ?
+            """,
+            (name, fixed_end or None, linked_acc, loan_iban, match_kw, notes, loan_id),
+        )
+    all_loans = LoanService(db).get_all_loans_with_schedule()
+    return next((l for l in all_loans if l["id"] == loan_id), {"updated": True})
+
+
+@app.get("/api/loans/{loan_id}/detect-transactions")
+def detect_loan_transactions(loan_id: int) -> dict[str, Any]:
+    res = LoanService(db).detect_transactions_for_loan(loan_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Crédit introuvable")
+    return res
+
+
+@app.post("/api/loans/{loan_id}/apply-detected-events")
+def apply_loan_detected_events(loan_id: int, payload: LoanApplyEventsPayload) -> dict[str, Any]:
+    added = 0
+    with db.session() as conn:
+        if not conn.execute("SELECT id FROM loans WHERE id = ?", (loan_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Crédit introuvable")
+        for ev in payload.events:
+            conn.execute(
+                """
+                INSERT INTO loan_events (loan_id, event_date, event_type, amount, new_value, notes)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (loan_id, ev.event_date, ev.event_type, ev.amount, ev.new_value, ev.notes),
+            )
+            added += 1
+    LoanService(db).get_all_loans_with_schedule()
+    return {"added": added}
 
 
 @app.get("/api/market-rates")

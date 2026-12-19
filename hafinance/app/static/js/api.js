@@ -226,10 +226,14 @@ export const api = {
 
   loans: () => apiRequest("api/loans"),
   createLoan: (payload) => apiRequest("api/loans", { method: "POST", body: payload }),
+  patchLoan: (id, payload) => apiRequest(`api/loans/${id}`, { method: "PATCH", body: payload }),
   deleteLoan: (id) => apiRequest(`api/loans/${id}`, { method: "DELETE" }),
   addLoanEvent: (loanId, payload) => apiRequest(`api/loans/${loanId}/events`, { method: "POST", body: payload }),
   deleteLoanEvent: (eventId) => apiRequest(`api/loans/events/${eventId}`, { method: "DELETE" }),
   simulateLoan: (loanId, payload) => apiRequest(`api/loans/${loanId}/simulate`, { method: "POST", body: payload }),
+  detectLoanTransactions: (loanId) => apiRequest(`api/loans/${loanId}/detect-transactions`),
+  applyLoanDetectedEvents: (loanId, events) =>
+    apiRequest(`api/loans/${loanId}/apply-detected-events`, { method: "POST", body: { events } }),
 
   marketRates: () => apiRequest("api/market-rates"),
   refreshMarketRates: () => apiRequest("api/market-rates/refresh", { method: "POST" }),

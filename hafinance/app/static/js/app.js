@@ -2044,7 +2044,13 @@ async function renderLoans() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-refresh-rates-top">📈 Actualiser les taux BCE</button>`;
 
-  const [loans, realEstate, marketRates] = await Promise.all([api.loans(), api.realEstate(), api.marketRates()]);
+  const [loans, realEstate, marketRates, accounts] = await Promise.all([
+    api.loans(),
+    api.realEstate(),
+    api.marketRates(),
+    api.accounts(),
+  ]);
+  const checkingAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
 
   const totalReValue = realEstate.reduce((acc, r) => acc + Number(r.estimated_value || 0), 0);
   const totalLoanBalance = loans.reduce((acc, l) => acc + Number(l.computed?.current_balance || 0), 0);
@@ -2219,6 +2225,45 @@ async function renderLoans() {
             <button class="btn btn-sm" type="submit">Enregistrer</button>
           </form>
         </div>
+
+        <div class="step-box" style="margin:18px 0 0;border:1px solid var(--border);">
+          <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <div>
+              <h3 style="margin:0;font-size:0.98rem;">🔗 Liaison bancaire & Détection automatique des paiements</h3>
+              <div class="muted" style="font-size:0.78rem;">Retrouve automatiquement mensualités (Zinsen/Tilgung), hausses de mensualité et Sondertilgungen depuis tes comptes bancaires.</div>
+            </div>
+          </div>
+          <form class="form-loan-link" data-loan-id="${loan.id}" style="margin-bottom:10px;">
+            <div class="form-grid">
+              <div class="field">
+                <label>Compte bancaire source</label>
+                <select name="linked_checking_account_id">
+                  <option value="">Tous les comptes courants (${checkingAccounts.length})</option>
+                  ${checkingAccounts
+                    .map(
+                      (a) =>
+                        `<option value="${a.id}" ${Number(loan.linked_checking_account_id) === Number(a.id) ? "selected" : ""}>${esc(a.name)} (${esc(a.institution)})</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
+              <div class="field">
+                <label>IBAN du compte crédit (destinataire)</label>
+                <input name="loan_iban" value="${esc(loan.loan_iban || "")}" placeholder="DE..." />
+              </div>
+              <div class="field">
+                <label>N° de contrat / Mot-clé (ex. n° Darlehen)</label>
+                <input name="match_keyword" value="${esc(loan.match_keyword || "ING")}" placeholder="ING ou n° contrat 10 chiffres" />
+              </div>
+              <div class="field" style="display:flex;align-items:flex-end;gap:6px;">
+                <button class="btn btn-sm full-width" type="submit">🔄 Enregistrer & Détecter</button>
+              </div>
+            </div>
+          </form>
+          <div class="loan-detect-result" id="loan-detect-result-${loan.id}">
+            <div class="muted" style="font-size:0.82rem;">Clique sur <strong>🔄 Enregistrer & Détecter</strong> pour rapprocher tes transactions bancaires réelles.</div>
+          </div>
+        </div>
       </div>`;
     })
     .join("");
@@ -2276,6 +2321,8 @@ async function renderLoans() {
           <div class="field"><label>Mensualité Rate (€)</label><input type="number" step="0.01" name="monthly_payment" placeholder="1350" required /></div>
           <div class="field"><label>Date de début</label><input type="date" name="start_date" required /></div>
           <div class="field"><label>Fin taux fixe (Sollzinsbindung)</label><input type="date" name="fixed_rate_end_date" /></div>
+          <div class="field"><label>IBAN du crédit (optionnel)</label><input name="loan_iban" placeholder="DE..." /></div>
+          <div class="field"><label>N° contrat / Mot-clé</label><input name="match_keyword" value="ING" placeholder="ING ou n° contrat" /></div>
         </div>
         <button class="btn" type="submit">+ Créer le suivi de crédit</button>
       </form>
@@ -2335,6 +2382,8 @@ async function renderLoans() {
       monthly_payment: Number(fd.get("monthly_payment")),
       start_date: fd.get("start_date"),
       fixed_rate_end_date: fd.get("fixed_rate_end_date") || null,
+      loan_iban: fd.get("loan_iban") || "",
+      match_keyword: fd.get("match_keyword") || "ING",
     });
     toast("Crédit immobilier créé et calculé !", "success");
     renderLoans();
@@ -2557,6 +2606,157 @@ async function renderLoans() {
       runLoanSim(form);
     })
   );
+
+  // Loan bank transaction detection & reconciliation runner
+  const runLoanDetect = async (loanId) => {
+    const out = document.getElementById(`loan-detect-result-${loanId}`);
+    if (!out) return;
+    out.innerHTML = `<div class="muted" style="font-size:0.82rem;">Analyse des transactions bancaires en cours…</div>`;
+    try {
+      const data = await api.detectLoanTransactions(loanId);
+      const rec = data.reconciliation;
+      const txs = data.matched_transactions || [];
+      const props = data.proposed_events || [];
+
+      if (!txs.length) {
+        out.innerHTML = `<div class="muted" style="font-size:0.83rem;">Aucune transaction bancaire trouvée avec ces critères. Renseigne l'IBAN du crédit ou le numéro de contrat (ex. les 10 chiffres figurant dans tes libellés ING) puis clique sur <strong>🔄 Enregistrer & Détecter</strong>.</div>`;
+        return;
+      }
+
+      const diff = rec.diff_eur;
+      const diffBadge =
+        diff === null
+          ? `<span class="badge">Ventilation Zinsen/Tilgung partielle</span>`
+          : Math.abs(diff) < 0.05
+          ? `<span class="badge badge-savings">✅ Exact au centime près (écart 0,00 €)</span>`
+          : `<span class="badge badge-loan">Écart banque vs échéancier : ${diff > 0 ? "+" : ""}${fmtEur(diff)}</span>`;
+
+      const discoveredTxt = data.discovered_contracts?.length
+        ? `<span class="badge" style="margin-left:6px;">Contrat(s) détecté(s) : ${esc(data.discovered_contracts.join(", "))}</span>`
+        : "";
+
+      const kindLabel = (k) =>
+        ({
+          installment: `<span class="badge">Mensualité</span>`,
+          sondertilgung: `<span class="badge badge-savings">⚡ Sondertilgung</span>`,
+          interest_only: `<span class="badge badge-loan">Intérêts intercalaires</span>`,
+        }[k] || k);
+
+      const propsHtml = props.length
+        ? `
+        <div class="step-box" style="margin:10px 0;border-color:rgba(16,185,129,0.45);">
+          <div class="section-header" style="margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+            <strong style="font-size:0.86rem;">✨ ${props.length} événement(s) détecté(s) non encore dans l'échéancier</strong>
+            <button type="button" class="btn btn-sm btn-apply-loan-detected" data-loan-id="${loanId}">✅ Tout ajouter à l'échéancier</button>
+          </div>
+          ${props
+            .map(
+              (p) => `
+            <div class="account-row" style="padding:5px 0;">
+              <div>
+                <strong>${esc(fmtDate(p.event_date))}</strong> —
+                <span class="badge ${p.event_type === "sondertilgung" ? "badge-savings" : ""}">${p.event_type === "sondertilgung" ? "Sondertilgung" : "Nouvelle mensualité"}</span>
+                <span class="muted" style="font-size:0.8rem;">${esc(p.notes)}</span>
+              </div>
+              <strong>${fmtEur(p.event_type === "sondertilgung" ? p.amount : p.new_value)}</strong>
+            </div>`
+            )
+            .join("")}
+        </div>`
+        : `<div class="muted" style="font-size:0.8rem;margin:8px 0;">✓ Tous les changements de mensualité et Sondertilgungen détectés sont déjà enregistrés dans l'échéancier.</div>`;
+
+      out.innerHTML = `
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+          ${diffBadge}
+          ${discoveredTxt}
+        </div>
+        <div class="kpi-grid" style="margin-bottom:10px;">
+          <div class="step-box">
+            <div class="kpi-label">Restschuld réel (relevés banque)</div>
+            <div style="font-size:1.18rem;font-weight:700;" class="negative">${rec.real_remaining_balance !== null ? fmtEur(rec.real_remaining_balance) : "—"}</div>
+            <div class="muted" style="font-size:0.74rem;">vs échéancier : ${fmtEur(rec.computed_remaining_balance)}</div>
+          </div>
+          <div class="step-box">
+            <div class="kpi-label">Capital réellement remboursé</div>
+            <div style="font-size:1.15rem;font-weight:700;" class="positive">${rec.real_principal_paid !== null ? fmtEur(rec.real_principal_paid) : "—"}</div>
+            <div class="muted" style="font-size:0.74rem;">Tilgung ${rec.real_tilgung_paid !== null ? fmtEur(rec.real_tilgung_paid) : "—"} + ST ${fmtEur(rec.real_sondertilgung_paid)}</div>
+          </div>
+          <div class="step-box">
+            <div class="kpi-label">Intérêts réels payés (Zinsen)</div>
+            <div style="font-size:1.15rem;font-weight:700;">${fmtEur(rec.real_interest_paid)}</div>
+            <div class="muted" style="font-size:0.74rem;">${rec.installments_count} mensualité(s), ${rec.sondertilgungen_count} ST, ${rec.interest_only_count} intercalaire(s)</div>
+          </div>
+        </div>
+        ${propsHtml}
+        <details>
+          <summary style="cursor:pointer;font-size:0.82rem;font-weight:600;color:var(--text-muted);">
+            📋 Voir les ${txs.length} transactions bancaires rapprochées
+          </summary>
+          <div class="table-wrap" style="max-height:260px;overflow-y:auto;margin-top:8px;">
+            <table style="font-size:0.8rem;">
+              <thead>
+                <tr><th>Date</th><th>Type</th><th>Compte</th><th class="num">Montant</th><th class="num">Zinsen</th><th class="num">Tilgung</th></tr>
+              </thead>
+              <tbody>
+                ${txs
+                  .slice()
+                  .reverse()
+                  .map(
+                    (t) => `
+                  <tr class="tx-clickable-row loan-det-tx-row" data-tx-id="${t.tx_id}" title="Cliquer pour voir le détail de la transaction">
+                    <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
+                    <td>${kindLabel(t.kind)}</td>
+                    <td>${esc(t.account_name)}</td>
+                    <td class="num" style="font-weight:600;">${fmtEur(t.amount)}</td>
+                    <td class="num muted">${t.interest !== null ? fmtEur(t.interest) : "—"}</td>
+                    <td class="num positive">${t.principal !== null ? fmtEur(t.principal) : "—"}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      `;
+
+      out.querySelector(".btn-apply-loan-detected")?.addEventListener("click", async () => {
+        const toSend = props.map((p) => ({
+          event_date: p.event_date,
+          event_type: p.event_type,
+          amount: p.amount || 0,
+          new_value: p.new_value ?? null,
+          notes: p.notes || "",
+        }));
+        const res = await api.applyLoanDetectedEvents(loanId, toSend);
+        toast(`${res.added} événement(s) ajouté(s) à l'échéancier !`, "success");
+        renderLoans();
+      });
+
+      out.querySelectorAll(".loan-det-tx-row").forEach((tr) =>
+        tr.addEventListener("click", () => openTransactionModal(Number(tr.dataset.txId)))
+      );
+    } catch (err) {
+      out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+    }
+  };
+
+  document.querySelectorAll(".form-loan-link").forEach((form) => {
+    const loanId = form.dataset.loanId;
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const accVal = fd.get("linked_checking_account_id");
+      await api.patchLoan(loanId, {
+        linked_checking_account_id: accVal ? Number(accVal) : null,
+        loan_iban: fd.get("loan_iban") || "",
+        match_keyword: fd.get("match_keyword") || "",
+      });
+      toast("Liaison bancaire enregistrée — analyse en cours…", "success");
+      runLoanDetect(loanId);
+    });
+    // Auto-run detection immediately on load so user sees real vs computed right away!
+    runLoanDetect(loanId);
+  });
 }
 
 // ------------------------------------------------------------------

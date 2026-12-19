@@ -1477,6 +1477,92 @@ def test_transaction_detail_sender_and_recipient_accounts(tmp_path: Path, monkey
         assert d3["counterparty_account"]["iban"] == "DE44500105175407324931"
 
 
+def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json as _json
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "loan_detect.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        dkb_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, created_at) "
+            "VALUES ('DKB Commun', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 3000, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+
+        # Realistic mix: older Finanzguru rows (no IBAN) + recent Enable Banking row (with creditor_account IBAN) + ETF noise
+        txs = [
+            # Intercalary interest only (no Tilgung)
+            ("t0", "2026-02-27", -1070.33, "ING", "ING-DIBA AG 1111222233 27.02.2026 ZINSEN 1.070,33", None),
+            # 5 monthly installments at 2030.63 (Finanzguru, no IBAN)
+            ("t1", "2026-03-30", -2030.63, "ING", "ING-DIBA AG 1111222233 30.03.2026 ZINSEN 1.337,92 TILGUNG 692,71", None),
+            ("t2", "2026-04-30", -2030.63, "ING", "ING-DIBA AG 1111222233 30.04.2026 ZINSEN 1.335,97 TILGUNG 694,66", None),
+            ("t3", "2026-05-29", -2030.63, "ING", "ING-DIBA AG 1111222233 29.05.2026 ZINSEN 1.334,01 TILGUNG 696,62", None),
+            # Sondertilgung 3000€
+            ("t4", "2026-06-08", -3000.00, "ING", "ING-DIBA AG 1111222233 Sondertilgung", None),
+            ("t5", "2026-06-30", -2030.63, "ING", "ING-DIBA AG 1111222233 30.06.2026 ZINSEN 1.332,05 TILGUNG 698,58", None),
+            ("t6", "2026-07-30", -2030.63, "ING", "ING-DIBA AG 1111222233 30.07.2026 ZINSEN 1.321,63 TILGUNG 709,00", None),
+            # Rate increase to 2525.42 (recent EB row with loan IBAN -> auto-discovers 1111222233!)
+            (
+                "t7",
+                "2026-08-28",
+                -2525.42,
+                "Max Mustermann",
+                "ING-DIBA AG 1111222233 28.08.2026 ZINSEN 1.319,63 TILGUNG 1.205,79",
+                _json.dumps({"creditor_account": {"iban": "DE44500105175407324931"}}),
+            ),
+            # Unrelated ING ETF Sparplan (must be ignored!)
+            ("t_etf", "2026-08-01", -300.00, "ING", "Sparplan ISIN IE00B4L5Y983 Direkt-Depot", None),
+        ]
+        for h, dt, amt, cp, desc, raw in txs:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, 'BOOK', ?, '2026-01-01T00:00:00Z')",
+                (dkb_id, h, dt, amt, cp, desc, raw),
+            )
+
+    with TestClient(main_mod.app) as client:
+        loan = client.post(
+            "/api/loans",
+            json={
+                "name": "ING Baufinanzierung",
+                "institution": "ING",
+                "initial_principal": 475000,
+                "annual_interest_rate": 3.38,
+                "monthly_payment": 2030.63,
+                "start_date": "2026-02-28",
+                "fixed_rate_end_date": "2035-12-30",
+                "loan_iban": "DE44500105175407324931",
+                "match_keyword": "",
+            },
+        ).json()
+
+        det = client.get(f"/api/loans/{loan['id']}/detect-transactions").json()
+        assert det["discovered_contracts"] == ["1111222233"]
+        rec = det["reconciliation"]
+        assert rec["matched_count"] == 8  # All 8 loan rows, 0 ETF Sparplan!
+        assert rec["interest_only_count"] == 1
+        assert rec["installments_count"] == 6
+        assert rec["sondertilgungen_count"] == 1
+        # Exact sum of Tilgung (692.71+694.66+696.62+698.58+709.00+1205.79 = 4697.36) + 3000 = 7697.36
+        assert rec["real_principal_paid"] == pytest.approx(7697.36, rel=1e-5)
+        assert rec["real_remaining_balance"] == pytest.approx(467302.64, rel=1e-5)
+
+        # Should propose 2 missing events: Sondertilgung (3000) + payment_change (2525.42)
+        prop_types = sorted(p["event_type"] for p in det["proposed_events"])
+        assert prop_types == ["payment_change", "sondertilgung"]
+
+        # Apply proposed events in 1 click and verify no duplicate proposals remain
+        ap = client.post(
+            f"/api/loans/{loan['id']}/apply-detected-events",
+            json={"events": [{k: v for k, v in p.items() if k != "tx_id"} for p in det["proposed_events"]]},
+        ).json()
+        assert ap["added"] == 2
+        det_after = client.get(f"/api/loans/{loan['id']}/detect-transactions").json()
+        assert det_after["proposed_events"] == []
+
+
 
 
 
