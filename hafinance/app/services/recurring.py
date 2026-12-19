@@ -212,8 +212,10 @@ class RecurringService:
     def _load_debit_transactions(self, since_date: str | None = None) -> list[dict[str, Any]]:
         query = """
             SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
-                   t.category_id, COALESCE(c.kind, 'expense') AS cat_kind
+                   t.category_id, COALESCE(c.kind, 'expense') AS cat_kind,
+                   a.name AS account_name
             FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.amount < 0
               AND COALESCE(c.kind, 'expense') != 'transfer'
@@ -324,6 +326,19 @@ class RecurringService:
                     item["next_expected_date"] = nd.isoformat()
                 except ValueError:
                     pass
+                item["transactions"] = [
+                    {
+                        "id": t["id"],
+                        "booking_date": t["booking_date"],
+                        "amount": t["amount"],
+                        "counterparty": t["counterparty"],
+                        "description": t["description"],
+                        "account_name": t.get("account_name", ""),
+                    }
+                    for t in reversed(matched[-24:])
+                ]
+            else:
+                item["transactions"] = []
             confirmed.append(item)
 
         # Detect proposals per (merchant, amount-cluster) so separate contracts never get averaged together!
@@ -423,6 +438,17 @@ class RecurringService:
                         "suggested_category_name": cat_info["name"],
                         "suggested_category_color": cat_info["color"],
                         "tx_ids": [it["id"] for it in cl],
+                        "transactions": [
+                            {
+                                "id": it["id"],
+                                "booking_date": it["booking_date"],
+                                "amount": it["amount"],
+                                "counterparty": it["counterparty"],
+                                "description": it["description"],
+                                "account_name": it.get("account_name", ""),
+                            }
+                            for it in reversed(cl[-24:])
+                        ],
                     }
                 )
 

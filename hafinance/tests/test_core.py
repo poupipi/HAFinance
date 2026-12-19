@@ -571,6 +571,7 @@ def test_recurring_splits_same_merchant_multi_contracts(tmp_path: Path, monkeypa
         names = " ".join(p["name"] for p in ov["proposals"])
         assert "Strom" in names and "Gas" in names
         assert all(p["suggested_category_name"] == "Énergie & Charges" for p in ov["proposals"])
+        assert all(len(p["transactions"]) == 3 for p in ov["proposals"])
 
 
 def test_recurring_12_month_window_ignores_old_cancelled_but_keeps_active_yearly(

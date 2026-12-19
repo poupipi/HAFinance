@@ -234,6 +234,30 @@ async function renderRecurring() {
   state.categories = categories;
   const s = data.summary;
 
+  const renderTxMiniTable = (txs) => {
+    if (!txs || !txs.length) return `<div class="muted" style="font-size:0.8rem;">Aucune opération détaillée disponible.</div>`;
+    return `
+      <div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:4px 0;">
+        <table style="font-size:0.8rem;">
+          <thead><tr><th>Date</th><th>Compte</th><th>Tiers</th><th>Libellé</th><th class="num">Montant</th></tr></thead>
+          <tbody>
+            ${txs
+              .map(
+                (t) => `
+              <tr>
+                <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
+                <td><span class="badge">${esc(t.account_name || "—")}</span></td>
+                <td>${esc(t.counterparty || "—")}</td>
+                <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
+                <td class="num negative" style="font-weight:600;">${fmtEur(t.amount)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>`;
+  };
+
   const proposalsRows = data.proposals.length
     ? data.proposals
         .map((p, idx) => {
@@ -247,8 +271,9 @@ async function renderRecurring() {
         <tr>
           <td>
             <input type="text" class="rec-prop-name" data-idx="${idx}" value="${esc(p.name)}" style="font-weight:600;padding:4px 8px;margin-bottom:4px;" />
-            <div class="muted" style="font-size:0.76rem;">
-              ${p.occurrences} fois • Dernier : ${esc(p.last_date)} • Prochain : ${esc(p.next_expected_date)}
+            <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>${p.occurrences} fois • Dernier : ${esc(p.last_date)} • Prochain : ${esc(p.next_expected_date)}</span>
+              <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="prop-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(p.transactions || []).length})</button>
             </div>
           </td>
           <td>
@@ -268,6 +293,9 @@ async function renderRecurring() {
             <button class="btn btn-success btn-sm btn-rec-confirm" data-idx="${idx}">✓ Confirmer</button>
             <button class="btn btn-ghost btn-sm btn-rec-ignore" data-idx="${idx}" title="Ce n'est pas un abonnement">✕</button>
           </td>
+        </tr>
+        <tr id="prop-tx-${idx}" class="hidden">
+          <td colspan="5" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(p.transactions)}</td>
         </tr>`;
         })
         .join("")
@@ -280,7 +308,10 @@ async function renderRecurring() {
       <tr class="rec-conf-row" data-freq="${esc(r.frequency)}">
         <td>
           <div style="font-weight:600;">${esc(r.name)}</div>
-          <div class="muted" style="font-size:0.76rem;">Motif : <code>${esc(r.match_pattern)}</code> • ${r.occurrences || 0} op.</div>
+          <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>Motif : <code>${esc(r.match_pattern)}</code> • ${r.occurrences || 0} op.</span>
+            <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="conf-tx-${r.id}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(r.transactions || []).length})</button>
+          </div>
         </td>
         <td><span class="badge badge-${r.frequency === "yearly" ? "savings" : r.frequency === "weekly" ? "loan" : "checking"}">${freqLabel(r.frequency)}</span></td>
         <td><span class="dot" style="background:${esc(r.category_color)}"></span> ${esc(r.category_name)}</td>
@@ -288,6 +319,9 @@ async function renderRecurring() {
         <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
         <td class="num muted">${fmtEur(r.monthly_equivalent)}/mois</td>
         <td class="num"><button class="btn btn-danger btn-sm btn-rec-del" data-id="${r.id}">×</button></td>
+      </tr>
+      <tr id="conf-tx-${r.id}" class="hidden rec-conf-detail" data-freq="${esc(r.frequency)}">
+        <td colspan="7" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
       </tr>`
         )
         .join("")
@@ -416,11 +450,19 @@ async function renderRecurring() {
     });
   });
 
+  document.querySelectorAll(".btn-toggle-rec-tx").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetRow = document.getElementById(btn.dataset.target);
+      if (targetRow) targetRow.classList.toggle("hidden");
+    });
+  });
+
   document.getElementById("rec-freq-filter")?.addEventListener("change", (e) => {
     const chosen = e.target.value;
     document.querySelectorAll(".rec-conf-row").forEach((row) => {
       row.classList.toggle("hidden", Boolean(chosen && row.dataset.freq !== chosen));
     });
+    document.querySelectorAll(".rec-conf-detail").forEach((row) => row.classList.add("hidden"));
   });
 }
 
