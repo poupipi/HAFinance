@@ -93,6 +93,14 @@ export const api = {
   },
   updateTxCategory: (txId, categoryId) =>
     apiRequest(`api/transactions/${txId}`, { method: "PATCH", body: { category_id: Number(categoryId) } }),
+  txExportCsvUrl: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (k !== "limit" && k !== "offset" && v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    return apiUrl(`api/transactions/export.csv?${qs.toString()}`);
+  },
+  importCategoriesCsv: (file) => uploadFileChunked(file, "categories_csv"),
   txDuplicates: () => apiRequest("api/transactions/duplicates"),
   txDeleteDuplicates: (deleteIds, preservePairs = []) =>
     apiRequest("api/transactions/duplicates/delete", {
@@ -108,6 +116,12 @@ export const api = {
 
   categories: () => apiRequest("api/categories"),
   createCategory: (payload) => apiRequest("api/categories", { method: "POST", body: payload }),
+  patchCategory: (id, payload) => apiRequest(`api/categories/${id}`, { method: "PATCH", body: payload }),
+  mergeCategory: (sourceId, targetCategoryId) =>
+    apiRequest(`api/categories/${sourceId}/merge`, {
+      method: "POST",
+      body: { target_category_id: Number(targetCategoryId) },
+    }),
   deleteCategory: (id) => apiRequest(`api/categories/${id}`, { method: "DELETE" }),
   createCategoriesBulk: (categories) => apiRequest("api/categories/bulk", { method: "POST", body: { categories } }),
   rules: () => apiRequest("api/rules"),

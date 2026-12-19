@@ -463,10 +463,27 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
         bulk = client.post("/api/categories/bulk", json={"categories": tax["suggested_categories"]}).json()
         assert bulk["created"] == 1
 
-        # Test manual category create & delete
+        # Test manual category create, rename, merge & delete
         c_new = client.post("/api/categories", json={"name": "Cadeaux", "kind": "expense", "color": "#ec4899"}).json()
         assert c_new["name"] == "Cadeaux"
+        c_ren = client.patch(f"/api/categories/{c_new['id']}", json={"name": "Cadeaux & Fêtes"}).json()
+        assert c_ren["name"] == "Cadeaux & Fêtes"
+        c_dup = client.post("/api/categories", json={"name": "Presents", "kind": "expense", "color": "#f43f5e"}).json()
+        m_res = client.post(f"/api/categories/{c_dup['id']}/merge", json={"target_category_id": c_new["id"]}).json()
+        assert m_res["merged"] is True
         assert client.delete(f"/api/categories/{c_new['id']}").status_code == 200
+
+        # Test CSV export + category reimport round-trip
+        csv_resp = client.get("/api/transactions/export.csv")
+        assert csv_resp.status_code == 200
+        assert "DECATHLON" in csv_resp.text
+        edited_csv = csv_resp.text.replace("Loisirs & Voyages", "Sport Perso")
+        reimp = client.post(
+            "/api/transactions/import-categories-csv",
+            files={"file": ("edited.csv", edited_csv.encode("utf-8"), "text/csv")},
+        ).json()
+        assert reimp["updated"] == 1
+        assert reimp["created_categories"] == 1
 
         prev_all = client.post("/api/ai/categorize/preview?scope=all&offset=0&max_groups=10&period=2026-11").json()
         assert prev_all["total_groups"] == 1

@@ -65,7 +65,21 @@ def anonymize_text(text: str) -> str:
     s = _RE_AMOUNT.sub("", s)
     s = _RE_LONG_NUM.sub("[NUM]", s)
     s = re.sub(r"\s+", " ", s).strip(" |-:,;")
-    return s[:160]
+    return s[:240]
+
+
+def amount_bucket(amount: float) -> str:
+    """Privacy-preserving coarse amount range (never sends exact amount)."""
+    a = abs(float(amount))
+    if a < 15:
+        return "<15€"
+    if a < 50:
+        return "15-50€"
+    if a < 200:
+        return "50-200€"
+    if a < 800:
+        return "200-800€"
+    return ">800€"
 
 
 class GeminiCategorizerService:
@@ -101,6 +115,14 @@ class GeminiCategorizerService:
                 (uncat_id,),
             ).fetchone()[0]
             total_count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            amazon_count = conn.execute(
+                "SELECT COUNT(*) FROM transactions "
+                "WHERE LOWER(counterparty) LIKE '%amazon%' OR LOWER(counterparty) LIKE '%amzn%' "
+                "   OR LOWER(description) LIKE '%amazon%' OR LOWER(description) LIKE '%amzn%'"
+            ).fetchone()[0]
+            amazon_enriched = conn.execute(
+                "SELECT COUNT(*) FROM transactions WHERE raw_json LIKE '%\"amazon_match\"%'"
+            ).fetchone()[0]
             years = [
                 {"period": r["y"], "count": int(r["cnt"])}
                 for r in conn.execute(
@@ -123,6 +145,8 @@ class GeminiCategorizerService:
             "model": self.get_model(),
             "uncategorized_count": int(uncat_count),
             "total_transactions": int(total_count),
+            "amazon_count": int(amazon_count),
+            "amazon_enriched_count": int(amazon_enriched),
             "available_years": years,
             "available_months": months,
         }
@@ -165,7 +189,13 @@ class GeminiCategorizerService:
             params.append(period)
 
         with self.db.session() as conn:
-            if scope != "all":
+            if scope == "amazon":
+                clauses.append(
+                    "(LOWER(t.counterparty) LIKE '%amazon%' OR LOWER(t.counterparty) LIKE '%amzn%' "
+                    "OR LOWER(t.description) LIKE '%amazon%' OR LOWER(t.description) LIKE '%amzn%' "
+                    "OR t.raw_json LIKE '%\"amazon_match\"%')"
+                )
+            elif scope != "all":
                 uncat_row = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()
                 uncat_id = uncat_row["id"] if uncat_row else -1
                 clauses.append("(t.category_id IS NULL OR t.category_id = ?)")
@@ -175,6 +205,7 @@ class GeminiCategorizerService:
             rows = conn.execute(
                 f"""
                 SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                       t.raw_json,
                        a.name AS account_name,
                        COALESCE(c.name, 'Non catégorisé') AS current_category
                 FROM transactions t
@@ -191,13 +222,28 @@ class GeminiCategorizerService:
         for r in rows:
             direction = "income" if float(r["amount"]) >= 0 else "expense"
             anon_cp = anonymize_text(r["counterparty"] or "")
-            anon_desc = anonymize_text(r["description"] or "")
+
+            # For enriched Amazon orders, extract the exact matched product names from raw_json!
+            desc_source = r["description"] or ""
+            if r["raw_json"] and '"amazon_match"' in str(r["raw_json"]):
+                try:
+                    robj = json.loads(r["raw_json"])
+                    amz_items = (robj.get("amazon_match") or {}).get("items") or []
+                    if amz_items:
+                        desc_source = "Produits Amazon : " + " ; ".join(str(x) for x in amz_items[:5])
+                except Exception:
+                    pass
+            anon_desc = anonymize_text(desc_source)
 
             cp_low = anon_cp.lower()
-            is_generic = not anon_cp or any(g in cp_low for g in GENERIC_NO_RULE_MERCHANTS)
+            is_generic = (
+                scope == "amazon"
+                or not anon_cp
+                or any(g in cp_low for g in GENERIC_NO_RULE_MERCHANTS)
+            )
             group_key = (
                 anon_cp.lower(),
-                anon_desc.lower()[:80] if is_generic else "",
+                anon_desc.lower()[:110] if is_generic else "",
                 direction,
             )
 
@@ -206,12 +252,14 @@ class GeminiCategorizerService:
                     "anon_counterparty": anon_cp,
                     "anon_description": anon_desc,
                     "direction": direction,
+                    "amounts": [],
                     "tx_ids": [],
                     "transactions": [],
                     "sample_date": r["booking_date"],
                     "current_category": r["current_category"],
                     "is_generic": is_generic,
                 }
+            groups[group_key]["amounts"].append(abs(float(r["amount"])))
             groups[group_key]["tx_ids"].append(r["id"])
             if len(groups[group_key]["transactions"]) < 15:
                 groups[group_key]["transactions"].append(
@@ -225,9 +273,40 @@ class GeminiCategorizerService:
                     }
                 )
 
-        ordered = sorted(groups.values(), key=lambda g: len(g["tx_ids"]), reverse=True)
+        for g in groups.values():
+            avg_a = sum(g["amounts"]) / len(g["amounts"]) if g["amounts"] else 0.0
+            g["amount_range"] = amount_bucket(avg_a)
+
+        ordered = sorted(groups.values(), key=lambda g: (len(g["tx_ids"]), g["sample_date"]), reverse=True)
         total_groups = len(ordered)
         return ordered[offset : offset + max_groups], total_groups
+
+    def _build_few_shot_examples(self) -> str:
+        """Collect up to 2 anonymized examples per already-used category to teach Gemini user style."""
+        with self.db.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.name AS cat_name, t.counterparty, COUNT(*) AS cnt
+                FROM transactions t
+                JOIN categories c ON t.category_id = c.id
+                WHERE c.name != 'Non catégorisé' AND t.counterparty != ''
+                GROUP BY c.name, t.counterparty
+                ORDER BY cnt DESC
+                LIMIT 200
+                """
+            ).fetchall()
+        by_cat: dict[str, list[str]] = {}
+        for r in rows:
+            cn = r["cat_name"]
+            if len(by_cat.get(cn, [])) >= 3:
+                continue
+            cleaned = anonymize_text(r["counterparty"])
+            if cleaned and cleaned not in by_cat.get(cn, []):
+                by_cat.setdefault(cn, []).append(cleaned)
+        if not by_cat:
+            return ""
+        lines = [f"- {cat}: {', '.join(ex)}" for cat, ex in sorted(by_cat.items())]
+        return "Exemples anonymisés des catégories déjà utilisées par cet utilisateur :\n" + "\n".join(lines) + "\n\n"
 
     def _call_gemini_json(self, prompt: str) -> tuple[Any, str]:
         """Call Gemini REST API with automatic retry and fallback models on 503/429/404."""
@@ -410,20 +489,31 @@ class GeminiCategorizerService:
                 "merchant": g["anon_counterparty"],
                 "description": g["anon_description"],
                 "direction": g["direction"],
+                "amount_range": g.get("amount_range", ""),
             }
             for idx, g in enumerate(groups)
         ]
+
+        few_shot = self._build_few_shot_examples()
+        amazon_instruction = (
+            "IMPORTANT : ce sont des commandes Amazon — classe chaque commande selon les PRODUITS achetés indiqués dans 'description' (ex: couches/café -> Courses, livres/jouets/LEGO -> Loisirs, câbles/maison -> Shopping & Maison, etc.).\n"
+            if scope == "amazon"
+            else "Si 'description' liste des produits Amazon, classe selon la nature des produits achetés.\n"
+        )
 
         prompt = (
             "Tu es un assistant comptable personnel franco-allemand (banques DKB, ING, PayPal, Amazon).\n"
             "Classe chaque élément dans UNE SEULE catégorie exacte de la liste suivante :\n"
             f"{cat_list_str}\n\n"
+            f"{few_shot}"
             "Règles :\n"
             "1. Utilise EXACTEMENT un nom de catégorie de la liste ci-dessus.\n"
-            "2. Pour 'rule_pattern', propose un mot-clé court réutilisable (ex: 'ROSSMANN', 'DECATHLON') "
+            f"2. {amazon_instruction}"
+            "3. Utilise 'amount_range' (tranche approximative anonyme) pour distinguer petits achats courants, abonnements et grosses charges.\n"
+            "4. Pour 'rule_pattern', propose un mot-clé court réutilisable (ex: 'ROSSMANN', 'DECATHLON') "
             "UNIQUEMENT si le marchand correspond toujours à la même catégorie. "
             "Laisse 'rule_pattern' vide ('') pour les marchands génériques (Amazon, PayPal, virements entre particuliers).\n"
-            "3. Renvoie uniquement un tableau JSON de la forme :\n"
+            "5. Renvoie uniquement un tableau JSON de la forme :\n"
             '[{"id": 0, "category": "Courses & Alimentation", "confidence": "high", "rule_pattern": "ROSSMANN"}]\n\n'
             f"Éléments anonymisés à classer :\n{json.dumps(anon_payload, ensure_ascii=False)}"
         )

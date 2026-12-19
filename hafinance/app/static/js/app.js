@@ -579,10 +579,28 @@ async function renderTransactions() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = `
-    <button class="btn btn-sm" id="btn-tx-go-ai">🤖 Catégoriser par IA</button>
-    <button class="btn btn-secondary btn-sm" id="btn-tx-import">📥 Importer</button>`;
-  document.getElementById("btn-tx-import")?.addEventListener("click", () => switchTab("sync"));
+    <a class="btn btn-secondary btn-sm" id="btn-tx-export-filtered" href="${esc(api.txExportCsvUrl(state.txFilters))}" download>📥 Exporter CSV (filtré)</a>
+    <a class="btn btn-secondary btn-sm" id="btn-tx-export-all" href="${esc(api.txExportCsvUrl({}))}" download>📥 Exporter TOUT (CSV)</a>
+    <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
+      📤 Réimporter catégories CSV
+      <input type="file" id="input-reimport-cats-csv" accept=".csv" style="display:none;" />
+    </label>
+    <button class="btn btn-sm" id="btn-tx-go-ai">🤖 Catégoriser par IA</button>`;
   document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => switchTab("sync"));
+  document.getElementById("input-reimport-cats-csv")?.addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const res = await api.importCategoriesCsv(file);
+      toast(
+        `${res.updated} catégorie(s) mise(s) à jour depuis CSV${res.created_categories ? ` (${res.created_categories} nouvelle(s) créée(s))` : ""} !`,
+        "success"
+      );
+      renderTransactions();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
 
   const [accounts, categories, txResp, aiStatus, dupResp] = await Promise.all([
     api.accounts(),
@@ -1861,9 +1879,9 @@ async function renderSync() {
         </span>
       </div>
       <p class="muted" style="font-size:0.83rem;margin-top:0;">
-        <strong>Confidentialité stricte :</strong> avant tout appel Gemini, HAFinance supprime localement les IBAN, références, e-mails, dates et montants exacts.
-        Bascule automatique sur modèle de secours en cas de pic 503.
-        <strong>${aiStatus.uncategorized_count}</strong> non classée(s) sur <strong>${aiStatus.total_transactions}</strong> opération(s) au total.
+        <strong>Confidentialité stricte :</strong> avant tout appel Gemini, HAFinance supprime localement les IBAN, références, e-mails, dates et montants exacts (seule une tranche approximative ex. <code>15-50€</code> et des exemples de tes catégories sont transmis).
+        <strong>${aiStatus.uncategorized_count}</strong> non classée(s) sur <strong>${aiStatus.total_transactions}</strong> op. •
+        Amazon : <strong>${aiStatus.amazon_enriched_count || 0}/${aiStatus.amazon_count || 0}</strong> enrichie(s) avec le nom des produits.
       </p>
 
       <form id="form-ai-config" class="form-grid" style="align-items:end;">
@@ -1910,9 +1928,10 @@ async function renderSync() {
       <div class="step-box" style="margin-bottom:0;">
         <div class="step-title">Étape 2 — Classer les transactions de la période choisie (par lots automatiques)</div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-          <select id="ai-scope-select" style="width:auto;min-width:240px;">
+          <select id="ai-scope-select" style="width:auto;min-width:250px;">
             <option value="all">TOUTES les transactions de la période</option>
             <option value="uncategorized" ${aiStatus.uncategorized_count > 0 ? "selected" : ""}>Non catégorisées uniquement</option>
+            <option value="amazon">📦 Commandes Amazon uniquement (${aiStatus.amazon_count || 0} op.)</option>
           </select>
           <select id="ai-cap-select" style="width:auto;min-width:195px;">
             <option value="135">Top 135 marchands (~80% des op.)</option>
@@ -2002,7 +2021,7 @@ async function renderSync() {
 
       <div class="card">
         <div class="section-header">
-          <h3>Gérer mes catégories (${categories.length})</h3>
+          <h3>Gérer mes catégories (${categories.length}) — Créer, Renommer, Fusionner</h3>
         </div>
         <form id="form-new-category" style="margin-bottom:12px;">
           <div class="form-grid">
@@ -2019,21 +2038,39 @@ async function renderSync() {
           </div>
           <button class="btn btn-sm" type="submit">+ Créer la catégorie</button>
         </form>
-        <div style="display:flex;gap:7px;flex-wrap:wrap;max-height:175px;overflow-y:auto;">
-          ${categories
-            .map(
-              (c) => `
-            <span class="badge" style="padding:5px 9px;">
-              <span class="dot" style="background:${esc(c.color)}"></span>
-              ${esc(c.name)} <span class="muted" style="font-weight:400;">(${esc(c.kind)})</span>
-              ${
-                c.name !== "Non catégorisé"
-                  ? `<button class="btn btn-ghost btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" style="padding:0 5px;margin-left:3px;border:0;">×</button>`
-                  : ""
-              }
-            </span>`
-            )
-            .join("")}
+        <div class="table-wrap" style="max-height:290px;overflow-y:auto;">
+          <table style="font-size:0.82rem;">
+            <thead><tr><th>Catégorie</th><th>Type</th><th class="num">Op.</th><th class="num">Actions (Fusionner / Renommer / Suppr.)</th></tr></thead>
+            <tbody>
+              ${categories
+                .map((c) => {
+                  const mergeOpts = categories
+                    .filter((other) => other.id !== c.id)
+                    .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
+                    .join("");
+                  const isDefault = c.name === "Non catégorisé";
+                  return `
+                <tr>
+                  <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
+                  <td><span class="badge">${esc(c.kind)}</span></td>
+                  <td class="num muted">${c.tx_count ?? 0}</td>
+                  <td class="num" style="white-space:nowrap;">
+                    ${
+                      !isDefault
+                        ? `
+                      <select class="cat-merge-select" data-source-id="${c.id}" data-source-name="${esc(c.name)}" style="width:auto;max-width:150px;padding:3px 6px;font-size:0.75rem;margin-right:4px;">
+                        <option value="">⇄ Fusionner vers...</option>${mergeOpts}
+                      </select>
+                      <button class="btn btn-secondary btn-sm btn-rename-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Renommer" style="padding:3px 7px;">✏️</button>
+                      <button class="btn btn-danger btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" style="padding:3px 7px;">×</button>`
+                        : `<span class="muted" style="font-size:0.75rem;">Par défaut</span>`
+                    }
+                  </td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -2608,6 +2645,43 @@ async function renderSync() {
       toast(err.message, "error");
     }
   });
+
+  document.querySelectorAll(".btn-rename-category").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const nextName = window.prompt("Nouveau nom de la catégorie :", b.dataset.name);
+      if (!nextName || !nextName.trim() || nextName.trim() === b.dataset.name) return;
+      try {
+        await api.patchCategory(b.dataset.id, { name: nextName.trim() });
+        toast(`Catégorie renommée en "${nextName.trim()}" !`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    })
+  );
+
+  document.querySelectorAll(".cat-merge-select").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      const targetId = sel.value;
+      if (!targetId) return;
+      const targetLabel = sel.options[sel.selectedIndex].text;
+      if (!window.confirm(`Fusionner "${sel.dataset.sourceName}" dans "${targetLabel}" ? (Toutes ses transactions, règles et abonnements seront déplacés)`)) {
+        sel.value = "";
+        return;
+      }
+      try {
+        const res = await api.mergeCategory(sel.dataset.sourceId, targetId);
+        toast(
+          `Fusion terminée : ${res.moved_transactions} op., ${res.moved_rules} règle(s) déplacée(s) vers "${targetLabel}" !`,
+          "success"
+        );
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+        sel.value = "";
+      }
+    })
+  );
 
   document.querySelectorAll(".btn-del-category").forEach((b) =>
     b.addEventListener("click", async () => {

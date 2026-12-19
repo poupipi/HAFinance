@@ -10,7 +10,7 @@ from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,7 +26,7 @@ from app.importers.sg_cto import parse_sg_cto_csv
 from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
 from app.services.categorizer import CategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
-from app.services.duplicates import DuplicateService
+from app.services.duplicates import DuplicateService, detect_tx_source
 from app.services.ha_notifier import HomeAssistantNotifier
 from app.services.loan_engine import LoanService
 from app.services.market_prices import MarketPriceService
@@ -697,6 +697,160 @@ class DuplicateDeletePayload(BaseModel):
     preserve_pairs: list[DuplicatePreservePair] = []
 
 
+@app.get("/api/transactions/export.csv")
+def export_transactions_csv(
+    account_id: int | None = None,
+    category_id: int | None = None,
+    month: str | None = None,
+    period: str | None = None,
+    search: str | None = None,
+    direction: str | None = Query(None, pattern="^(expense|income)$"),
+    fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
+    min_amount: float | None = Query(None, ge=0),
+    max_amount: float | None = Query(None, ge=0),
+    sort: str = Query("date_desc", pattern="^(date_desc|date_asc|amount_desc|amount_asc)$"),
+) -> Response:
+    import csv as _csv
+    import io as _io
+
+    data = list_transactions(
+        account_id=account_id,
+        category_id=category_id,
+        month=month,
+        period=period,
+        search=search,
+        direction=direction,
+        fixed_filter=fixed_filter,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        sort=sort,
+        limit=100000,
+        offset=0,
+    )
+    items = data["items"]
+
+    # Fetch external_id & raw_json for source column
+    with db.session() as conn:
+        src_map = {
+            r["id"]: detect_tx_source(dict(r))
+            for r in conn.execute("SELECT id, external_id, raw_json FROM transactions").fetchall()
+        }
+
+    buf = _io.StringIO()
+    buf.write("\ufeff")  # UTF-8 BOM for clean Excel & Google Sheets opening
+    writer = _csv.writer(buf, delimiter=";")
+    writer.writerow([
+        "id",
+        "date",
+        "compte",
+        "banque",
+        "tiers",
+        "libelle",
+        "montant",
+        "devise",
+        "categorie",
+        "cout_fixe",
+        "abonnement",
+        "source",
+    ])
+    for t in items:
+        writer.writerow([
+            t["id"],
+            t["booking_date"],
+            t["account_name"],
+            t["institution"],
+            t["counterparty"],
+            t["description"],
+            f"{float(t['amount']):.2f}".replace(".", ","),
+            t["currency"],
+            t["category_name"],
+            "Oui" if t.get("is_fixed") else "Non",
+            t.get("recurring_name") or "",
+            src_map.get(t["id"], "csv"),
+        ])
+
+    filename = f"hafinance_transactions_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+    return Response(
+        content=buf.getvalue().encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _process_categories_csv_bytes(raw: bytes) -> dict[str, int]:
+    import csv as _csv
+    import io as _io
+    from app.importers.sg_cto import _decode_bytes, _normalize_header
+
+    text = _decode_bytes(raw)
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return {"updated": 0, "created_categories": 0, "unchanged": 0, "total_rows": 0}
+    sample = "\n".join(lines[:10])
+    delimiter = ";" if sample.count(";") >= sample.count(",") else ","
+    reader = _csv.DictReader(_io.StringIO("\n".join(lines)), delimiter=delimiter)
+
+    updated = 0
+    unchanged = 0
+    created_categories = 0
+    total_rows = 0
+
+    with db.session() as conn:
+        cat_by_lower = {
+            r["name"].strip().lower(): r["id"]
+            for r in conn.execute("SELECT id, name FROM categories").fetchall()
+        }
+        tx_cat_map = {
+            r["id"]: r["category_id"]
+            for r in conn.execute("SELECT id, category_id FROM transactions").fetchall()
+        }
+
+        for row in reader:
+            norm = {_normalize_header(k): (v or "").strip() for k, v in row.items() if k}
+            raw_id = norm.get("id", "")
+            raw_cat = norm.get("categorie") or norm.get("category") or norm.get("category_name") or ""
+            if not raw_id.isdigit() or not raw_cat:
+                continue
+            total_rows += 1
+            tx_id = int(raw_id)
+            if tx_id not in tx_cat_map:
+                continue
+            cat_key = raw_cat.strip().lower()
+            if cat_key not in cat_by_lower:
+                c = conn.execute(
+                    "INSERT INTO categories (name, kind, color, icon) VALUES (?, 'expense', '#3b82f6', 'tag')",
+                    (raw_cat.strip(),),
+                )
+                cat_by_lower[cat_key] = int(c.lastrowid)
+                created_categories += 1
+            new_cat_id = cat_by_lower[cat_key]
+            if tx_cat_map[tx_id] == new_cat_id:
+                unchanged += 1
+            else:
+                conn.execute("UPDATE transactions SET category_id = ? WHERE id = ?", (new_cat_id, tx_id))
+                tx_cat_map[tx_id] = new_cat_id
+                updated += 1
+
+    db.log_sync_run(
+        source="categories_csv",
+        status="success",
+        items_imported=updated,
+        items_skipped=unchanged,
+        message=f"{updated} catégorie(s) mise(s) à jour depuis CSV ({created_categories} créée(s)).",
+    )
+    return {
+        "updated": updated,
+        "created_categories": created_categories,
+        "unchanged": unchanged,
+        "total_rows": total_rows,
+    }
+
+
+@app.post("/api/transactions/import-categories-csv")
+async def import_categories_csv(file: UploadFile = File(...)) -> dict[str, int]:
+    return _process_categories_csv_bytes(await file.read())
+
+
 @app.get("/api/transactions/duplicates")
 def list_duplicate_transactions(include_same_source: bool = Query(False)) -> dict[str, Any]:
     return DuplicateService(db).find_duplicates(include_same_source=include_same_source)
@@ -739,8 +893,76 @@ def update_transaction_category(tx_id: int, payload: TransactionCategoryPatch) -
 @app.get("/api/categories")
 def list_categories() -> list[dict[str, Any]]:
     with db.session() as conn:
-        rows = conn.execute("SELECT * FROM categories ORDER BY kind, name").fetchall()
+        rows = conn.execute(
+            """
+            SELECT c.*, (SELECT COUNT(*) FROM transactions t WHERE t.category_id = c.id) AS tx_count
+            FROM categories c
+            ORDER BY c.kind, c.name
+            """
+        ).fetchall()
     return [dict(r) for r in rows]
+
+
+class CategoryPatch(BaseModel):
+    name: str | None = None
+    kind: str | None = Field(None, pattern="^(expense|income|transfer|investment)$")
+    color: str | None = None
+
+
+class CategoryMergePayload(BaseModel):
+    target_category_id: int
+
+
+@app.patch("/api/categories/{category_id}")
+def patch_category(category_id: int, payload: CategoryPatch) -> dict[str, Any]:
+    with db.session() as conn:
+        row = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Catégorie introuvable")
+        if row["name"] == "Non catégorisé" and payload.name and payload.name.strip() != "Non catégorisé":
+            raise HTTPException(status_code=400, detail="Impossible de renommer 'Non catégorisé'.")
+        new_name = payload.name.strip() if payload.name else row["name"]
+        new_kind = payload.kind if payload.kind else row["kind"]
+        new_color = payload.color.strip() if payload.color else row["color"]
+        try:
+            conn.execute(
+                "UPDATE categories SET name = ?, kind = ?, color = ? WHERE id = ?",
+                (new_name, new_kind, new_color, category_id),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Nom déjà utilisé ou invalide : {exc}") from exc
+        updated = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+    return dict(updated)
+
+
+@app.post("/api/categories/{source_id}/merge")
+def merge_categories(source_id: int, payload: CategoryMergePayload) -> dict[str, Any]:
+    target_id = payload.target_category_id
+    if source_id == target_id:
+        raise HTTPException(status_code=400, detail="Impossible de fusionner une catégorie avec elle-même.")
+    with db.session() as conn:
+        src = conn.execute("SELECT * FROM categories WHERE id = ?", (source_id,)).fetchone()
+        dst = conn.execute("SELECT * FROM categories WHERE id = ?", (target_id,)).fetchone()
+        if not src or not dst:
+            raise HTTPException(status_code=404, detail="Catégorie source ou cible introuvable.")
+        if src["name"] == "Non catégorisé":
+            raise HTTPException(status_code=400, detail="Impossible de fusionner 'Non catégorisé' comme source.")
+        tx_moved = conn.execute(
+            "UPDATE transactions SET category_id = ? WHERE category_id = ?", (target_id, source_id)
+        ).rowcount
+        rules_moved = conn.execute(
+            "UPDATE categorization_rules SET category_id = ? WHERE category_id = ?", (target_id, source_id)
+        ).rowcount
+        rec_moved = conn.execute(
+            "UPDATE recurring_items SET category_id = ? WHERE category_id = ?", (target_id, source_id)
+        ).rowcount
+        conn.execute("DELETE FROM categories WHERE id = ?", (source_id,))
+    return {
+        "merged": True,
+        "moved_transactions": tx_moved,
+        "moved_rules": rules_moved,
+        "moved_recurring": rec_moved,
+    }
 
 
 @app.post("/api/categories")
@@ -832,7 +1054,7 @@ def ai_propose_taxonomy(
 @app.post("/api/ai/categorize/preview")
 def ai_categorize_preview(
     max_groups: int = Query(35, ge=1, le=60),
-    scope: str = Query("uncategorized", pattern="^(uncategorized|all)$"),
+    scope: str = Query("uncategorized", pattern="^(uncategorized|all|amazon)$"),
     offset: int = Query(0, ge=0),
     period: str = Query(""),
 ) -> dict[str, Any]:
@@ -1477,7 +1699,7 @@ def api_reconcile_amazon() -> dict[str, Any]:
 
 
 class ChunkFinalizePayload(BaseModel):
-    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf|amazon_csv)$")
+    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf|amazon_csv|categories_csv)$")
     filename: str
     account_id: int | None = None
     fallback_account_id: int | None = None
@@ -1532,6 +1754,8 @@ def chunk_upload_finalize(upload_id: str, payload: ChunkFinalizePayload) -> dict
         )
     if payload.target == "amazon_csv":
         return _process_amazon_csv_bytes(raw, payload.filename)
+    if payload.target == "categories_csv":
+        return _process_categories_csv_bytes(raw)
     if payload.account_id is None:
         raise HTTPException(status_code=400, detail="account_id requis pour ce type d'import")
     if payload.target == "bank_csv":
