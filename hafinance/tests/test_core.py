@@ -1217,6 +1217,65 @@ def test_enable_banking_incremental_sync_and_rate_limit(tmp_path: Path, monkeypa
     assert "Quota quotidien DSP2" in res["message"]
 
 
+def test_market_prices_gbp_subunit_fx_and_auto_heal_ticker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.services.market_prices import MarketPriceService, _normalize_subunit_currency
+
+    assert _normalize_subunit_currency("GBp") == ("GBP", 100.0)
+    assert _normalize_subunit_currency("GBX") == ("GBP", 100.0)
+    assert _normalize_subunit_currency("GBP") == ("GBP", 1.0)
+    assert _normalize_subunit_currency("EUR") == ("EUR", 1.0)
+
+    # FX conversion helper
+    converted = MarketPriceService._apply_fx_to_points(
+        [("2026-01-02", 90.0), ("2026-01-05", 92.0)],
+        [("2026-01-01", 1.18), ("2026-01-04", 1.20)],
+    )
+    assert converted == [("2026-01-02", 106.2), ("2026-01-05", 110.4)]
+
+    # Auto-healing stale .L ticker + corrupted GBp price_history (>10x scale anomaly)
+    test_db = Database(tmp_path / "heal_prices.db")
+    test_db.init_db()
+    with test_db.session() as conn:
+        sid = conn.execute(
+            "INSERT INTO securities (isin, ticker, name, asset_class, currency, last_price, last_price_date) "
+            "VALUES ('IE00B6R52259', 'SSAC.L', 'iShares MSCI ACWI', 'ETF', 'EUR', 108.66, '2026-12-19')"
+        ).lastrowid
+        conn.executemany(
+            "INSERT INTO price_history (security_id, price_date, close_price, currency) VALUES (?, ?, ?, ?)",
+            [
+                (sid, "2026-12-16", 8950.0, "GBP"),
+                (sid, "2026-12-17", 9010.0, "GBP"),
+                (sid, "2026-12-18", 9067.0, "GBP"),
+                (sid, "2026-12-19", 108.66, "EUR"),
+            ],
+        )
+
+    svc = MarketPriceService(test_db)
+    monkeypatch.setattr(MarketPriceService, "resolve_ticker_from_isin", lambda self, isin: "IUSQ.DE")
+    monkeypatch.setattr(
+        MarketPriceService,
+        "fetch_price_history",
+        lambda self, ticker, range_str="5y", interval="1d": (
+            [("2026-12-16", 106.5), ("2026-12-17", 107.4), ("2026-12-18", 108.48)],
+            "EUR",
+        ),
+    )
+
+    res = svc.refresh_all_prices(full_history=False)
+    assert res["status"] == "success"
+    with test_db.session() as conn:
+        sec = conn.execute("SELECT ticker, last_price, currency FROM securities WHERE id = ?", (sid,)).fetchone()
+        assert sec["ticker"] == "IUSQ.DE"
+        assert sec["currency"] == "EUR"
+        assert sec["last_price"] == 108.48
+        rows = conn.execute(
+            "SELECT price_date, close_price, currency FROM price_history WHERE security_id = ? ORDER BY price_date",
+            (sid,),
+        ).fetchall()
+        assert len(rows) == 3
+        assert all(r["currency"] == "EUR" and r["close_price"] < 200 for r in rows)
+
+
 
 
 

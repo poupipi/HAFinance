@@ -17,41 +17,214 @@ HEADERS = {
     "Accept": "application/json",
 }
 
-# Preferred European exchanges for EUR-denominated ETFs & French stocks
+# Preferred European exchanges for EUR-denominated ETFs & stocks
+EUR_SUFFIXES = (".DE", ".PA", ".AS", ".MI", ".F")
 PREFERRED_SUFFIXES = (".DE", ".PA", ".AS", ".MI", ".F", ".SW", "")
+
+# OpenFIGI exchange code -> Yahoo Finance ticker suffix (EUR exchanges in priority order)
+OPENFIGI_EUR_EXCHANGES = (
+    ("GY", ".DE"),  # Xetra
+    ("GR", ".DE"),  # Germany Composite / Xetra
+    ("GS", ".DE"),  # Stuttgart / Xetra
+    ("FP", ".PA"),  # Euronext Paris
+    ("NA", ".AS"),  # Euronext Amsterdam
+    ("IM", ".MI"),  # Borsa Italiana
+    ("GF", ".F"),   # Frankfurt
+)
+
+# Sub-unit currencies on Yahoo Finance (quoted in 1/100th of the major currency)
+SUBUNIT_CURRENCIES = {
+    "GBp": ("GBP", 100.0),
+    "GBX": ("GBP", 100.0),
+    "ZAc": ("ZAR", 100.0),
+    "ZAX": ("ZAR", 100.0),
+    "ILA": ("ILS", 100.0),
+    "ILX": ("ILS", 100.0),
+}
+
+
+def _normalize_subunit_currency(raw_currency: str | None) -> tuple[str, float]:
+    """Return (ISO_currency_code, divisor) preserving case-sensitive GBp/ZAc detection."""
+    raw = str(raw_currency or "EUR").strip()
+    if raw in SUBUNIT_CURRENCIES:
+        return SUBUNIT_CURRENCIES[raw]
+    upper = raw.upper()
+    if upper in SUBUNIT_CURRENCIES:
+        return SUBUNIT_CURRENCIES[upper]
+    return upper or "EUR", 1.0
 
 
 class MarketPriceService:
     def __init__(self, database: Database | None = None):
         self.db = database or default_db
+        self._fx_cache: dict[tuple[str, str], list[tuple[str, float]]] = {}
+
+    def _probe_yahoo_currency(self, ticker: str) -> str | None:
+        """Check if a Yahoo ticker exists and return its normalized ISO currency (e.g. 'EUR')."""
+        try:
+            with httpx.Client(timeout=10.0, headers=HEADERS) as client:
+                resp = client.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+                    params={"range": "5d", "interval": "1d"},
+                )
+                if resp.status_code != 200:
+                    return None
+                results = (resp.json().get("chart") or {}).get("result") or []
+                if not results:
+                    return None
+                meta = results[0].get("meta") or {}
+                if meta.get("regularMarketPrice") is None:
+                    closes = ((results[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+                    if not any(c is not None for c in closes):
+                        return None
+                ccy, _ = _normalize_subunit_currency(meta.get("currency"))
+                return ccy
+        except Exception:
+            return None
+
+    def _resolve_eur_candidates_via_openfigi(self, isin: str) -> list[str]:
+        """Use Bloomberg OpenFIGI (free public endpoint) to find EUR exchange tickers (Xetra/Paris/Amsterdam/Milan)."""
+        try:
+            with httpx.Client(timeout=10.0, headers=HEADERS) as client:
+                resp = client.post(
+                    "https://api.openfigi.com/v3/mapping",
+                    json=[{"idType": "ID_ISIN", "idValue": isin}],
+                )
+                if resp.status_code != 200:
+                    return []
+                payload = resp.json()
+                if not isinstance(payload, list) or not payload:
+                    return []
+                data = payload[0].get("data") or []
+        except Exception as exc:
+            logger.debug("OpenFIGI lookup échoué pour %s: %s", isin, exc)
+            return []
+
+        by_exch: dict[str, list[str]] = {}
+        for item in data:
+            exch = str(item.get("exchCode") or "").upper()
+            tk = str(item.get("ticker") or "").strip().upper()
+            if exch and tk and " " not in tk:
+                by_exch.setdefault(exch, []).append(tk)
+
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for exch_code, suffix in OPENFIGI_EUR_EXCHANGES:
+            for tk in by_exch.get(exch_code, []):
+                sym = f"{tk}{suffix}"
+                if sym not in seen:
+                    seen.add(sym)
+                    candidates.append(sym)
+        return candidates
+
+    def _fetch_fx_history_to_eur(self, from_currency: str, range_str: str = "5y") -> list[tuple[str, float]]:
+        """Fetch historical FX conversion rates (1 unit of from_currency -> EUR) via Yahoo Finance."""
+        ccy = from_currency.upper()
+        if ccy == "EUR":
+            return []
+        cache_key = (ccy, range_str)
+        if cache_key in self._fx_cache:
+            return self._fx_cache[cache_key]
+
+        fx_ticker = f"{ccy}EUR=X"
+        try:
+            with httpx.Client(timeout=15.0, headers=HEADERS) as client:
+                resp = client.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{fx_ticker}",
+                    params={"range": range_str, "interval": "1d"},
+                )
+                if resp.status_code != 200:
+                    return []
+                results = (resp.json().get("chart") or {}).get("result") or []
+                if not results:
+                    return []
+                r0 = results[0]
+                timestamps = r0.get("timestamp") or []
+                closes = ((r0.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+                by_date: dict[str, float] = {}
+                for ts, cl in zip(timestamps, closes):
+                    if cl is not None and float(cl) > 0:
+                        d_iso = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+                        by_date[d_iso] = float(cl)
+                reg = (r0.get("meta") or {}).get("regularMarketPrice")
+                if reg is not None and float(reg) > 0 and timestamps:
+                    last_d = datetime.fromtimestamp(timestamps[-1], tz=timezone.utc).date().isoformat()
+                    by_date[last_d] = float(reg)
+                pts = sorted(by_date.items())
+                self._fx_cache[cache_key] = pts
+                return pts
+        except Exception as exc:
+            logger.warning("Yahoo FX échoué pour %s: %s", fx_ticker, exc)
+            return []
+
+    @staticmethod
+    def _apply_fx_to_points(
+        points: list[tuple[str, float]], fx_points: list[tuple[str, float]]
+    ) -> list[tuple[str, float]]:
+        """Convert each (date, price) using the latest available FX rate <= date (or first available rate)."""
+        if not points or not fx_points:
+            return points
+        converted: list[tuple[str, float]] = []
+        fx_idx = 0
+        last_rate = fx_points[0][1]
+        for dt, val in points:
+            while fx_idx < len(fx_points) and fx_points[fx_idx][0] <= dt:
+                last_rate = fx_points[fx_idx][1]
+                fx_idx += 1
+            converted.append((dt, round(val * last_rate, 4)))
+        return converted
 
     def resolve_ticker_from_isin(self, isin: str) -> str | None:
+        quotes: list[dict[str, Any]] = []
         try:
             with httpx.Client(timeout=15.0, headers=HEADERS) as client:
                 resp = client.get(
                     "https://query1.finance.yahoo.com/v1/finance/search",
-                    params={"q": isin, "quotesCount": 10, "newsCount": 0},
+                    params={"q": isin, "quotesCount": 20, "newsCount": 0},
                 )
-                if resp.status_code != 200:
-                    return None
-                quotes = resp.json().get("quotes", [])
+                if resp.status_code == 200:
+                    quotes = resp.json().get("quotes", [])
         except Exception as exc:
             logger.warning("Yahoo search échoué pour %s: %s", isin, exc)
-            return None
 
-        if not quotes:
-            return None
+        # 1. If Yahoo already returned a European EUR-exchange ticker, prefer it immediately
+        for suffix in EUR_SUFFIXES:
+            for q in quotes:
+                sym = str(q.get("symbol") or "")
+                if sym.endswith(suffix):
+                    return sym
 
-        # Prefer German (.DE) or Paris (.PA) exchanges for EUR pricing
+        # 2. Otherwise query OpenFIGI for exact Xetra/Paris/Amsterdam/Milan tickers & verify EUR on Yahoo
+        eur_candidates = self._resolve_eur_candidates_via_openfigi(isin)
+
+        # Also try swapping the base symbol returned by Yahoo (e.g. SSAC.L -> SSAC.AS / SSAC.DE)
+        for q in quotes:
+            sym = str(q.get("symbol") or "")
+            if "." in sym:
+                base = sym.split(".", 1)[0]
+                for suffix in EUR_SUFFIXES:
+                    cand = f"{base}{suffix}"
+                    if cand not in eur_candidates:
+                        eur_candidates.append(cand)
+
+        for cand in eur_candidates[:8]:
+            ccy = self._probe_yahoo_currency(cand)
+            if ccy == "EUR":
+                logger.info("ISIN %s résolu en EUR via %s", isin, cand)
+                return cand
+
+        # 3. Fallback to best remaining Yahoo quote (FX conversion to EUR will handle GBP/USD/CHF)
         for suffix in PREFERRED_SUFFIXES:
             for q in quotes:
                 sym = str(q.get("symbol") or "")
                 if suffix and sym.endswith(suffix):
                     return sym
-        return str(quotes[0].get("symbol") or "") or None
+        if quotes:
+            return str(quotes[0].get("symbol") or "") or None
+        return None
 
     def fetch_latest_price(self, ticker: str) -> tuple[float, str, str] | None:
-        """Return (close_price, price_date_iso, currency) or None."""
+        """Return (close_price_in_eur, price_date_iso, currency) or None."""
         try:
             with httpx.Client(timeout=15.0, headers=HEADERS) as client:
                 resp = client.get(
@@ -70,7 +243,7 @@ class MarketPriceService:
             return None
         r0 = results[0]
         meta = r0.get("meta") or {}
-        currency = str(meta.get("currency") or "EUR").upper()
+        currency, divisor = _normalize_subunit_currency(meta.get("currency"))
 
         price = meta.get("regularMarketPrice")
         timestamps = r0.get("timestamp") or []
@@ -88,12 +261,18 @@ class MarketPriceService:
 
         if price is None:
             return None
-        return round(float(price), 4), price_date, currency
+        norm_price = float(price) / divisor
+        if currency != "EUR":
+            fx_pts = self._fetch_fx_history_to_eur(currency, range_str="1mo")
+            if fx_pts:
+                norm_price *= fx_pts[-1][1]
+                currency = "EUR"
+        return round(norm_price, 4), price_date, currency
 
     def fetch_price_history(
         self, ticker: str, range_str: str = "5y", interval: str = "1d"
     ) -> tuple[list[tuple[str, float]], str] | None:
-        """Fetch historical daily/weekly close prices from Yahoo Finance chart API.
+        """Fetch historical daily/weekly close prices from Yahoo Finance chart API, normalized to EUR.
 
         Returns ([(price_date_iso, close_price), ...], currency) or None.
         """
@@ -115,7 +294,7 @@ class MarketPriceService:
             return None
         r0 = results[0]
         meta = r0.get("meta") or {}
-        currency = str(meta.get("currency") or "EUR").upper()
+        currency, divisor = _normalize_subunit_currency(meta.get("currency"))
         timestamps = r0.get("timestamp") or []
         closes = ((r0.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
 
@@ -124,7 +303,7 @@ class MarketPriceService:
             if cl is None:
                 continue
             try:
-                val = round(float(cl), 4)
+                val = round(float(cl) / divisor, 4)
                 if val <= 0:
                     continue
                 d_iso = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
@@ -136,7 +315,7 @@ class MarketPriceService:
         reg_price = meta.get("regularMarketPrice")
         if reg_price is not None and timestamps:
             try:
-                val = round(float(reg_price), 4)
+                val = round(float(reg_price) / divisor, 4)
                 if val > 0:
                     last_d = datetime.fromtimestamp(timestamps[-1], tz=timezone.utc).date().isoformat()
                     by_date[last_d] = val
@@ -145,16 +324,36 @@ class MarketPriceService:
 
         if not by_date:
             return None
-        return sorted(by_date.items()), currency
+        sorted_pts = sorted(by_date.items())
+        if currency != "EUR":
+            fx_pts = self._fetch_fx_history_to_eur(currency, range_str=range_str)
+            if fx_pts:
+                sorted_pts = self._apply_fx_to_points(sorted_pts, fx_pts)
+                currency = "EUR"
+        return sorted_pts, currency
 
     def refresh_all_prices(self, full_history: bool = False) -> dict[str, Any]:
         started_at = utc_now_iso()
         with self.db.session() as conn:
-            securities = conn.execute("SELECT id, isin, ticker, name FROM securities").fetchall()
-            hist_counts = {
-                int(r["security_id"]): int(r["cnt"])
+            securities = conn.execute("SELECT id, isin, ticker, name, currency, last_price FROM securities").fetchall()
+            hist_stats = {
+                int(r["security_id"]): {
+                    "cnt": int(r["cnt"]),
+                    "min_p": float(r["min_p"] or 0.0),
+                    "max_p": float(r["max_p"] or 0.0),
+                    "non_eur": int(r["non_eur"] or 0),
+                }
                 for r in conn.execute(
-                    "SELECT security_id, COUNT(*) AS cnt FROM price_history GROUP BY security_id"
+                    """
+                    SELECT
+                        security_id,
+                        COUNT(*) AS cnt,
+                        MIN(close_price) AS min_p,
+                        MAX(close_price) AS max_p,
+                        SUM(CASE WHEN UPPER(COALESCE(currency, 'EUR')) != 'EUR' THEN 1 ELSE 0 END) AS non_eur
+                    FROM price_history
+                    GROUP BY security_id
+                    """
                 ).fetchall()
             }
 
@@ -163,35 +362,58 @@ class MarketPriceService:
         failed: list[str] = []
 
         for sec in securities:
-            ticker = sec["ticker"]
-            if not ticker:
-                ticker = self.resolve_ticker_from_isin(sec["isin"])
-                if ticker:
+            sid = int(sec["id"])
+            old_ticker = sec["ticker"]
+            ticker = old_ticker
+            stats = hist_stats.get(sid, {"cnt": 0, "min_p": 0.0, "max_p": 0.0, "non_eur": 0})
+            last_p = float(sec["last_price"] or 0.0)
+
+            # Detect stale non-EUR ticker (e.g. .L quoted in GBp) or corrupted scale anomaly (>10x jump)
+            has_scale_anomaly = (
+                stats["cnt"] >= 2
+                and stats["min_p"] > 0
+                and (stats["max_p"] / stats["min_p"] > 15.0 or (last_p > 0 and stats["max_p"] / last_p > 10.0))
+            )
+            has_bad_history = stats["non_eur"] > 0 or has_scale_anomaly
+            needs_ticker_upgrade = (
+                not ticker
+                or (not any(str(ticker).endswith(s) for s in EUR_SUFFIXES) and (full_history or has_bad_history))
+            )
+
+            ticker_changed = False
+            if needs_ticker_upgrade:
+                resolved = self.resolve_ticker_from_isin(sec["isin"])
+                if resolved and resolved != old_ticker:
+                    ticker = resolved
+                    ticker_changed = True
                     with self.db.session() as conn:
-                        conn.execute("UPDATE securities SET ticker = ? WHERE id = ?", (ticker, sec["id"]))
+                        conn.execute("UPDATE securities SET ticker = ? WHERE id = ?", (ticker, sid))
             if not ticker:
                 failed.append(f"{sec['isin']} (ticker introuvable)")
                 continue
 
-            # Automatically fetch 5 years of daily history on first sync (or when full_history=True)
-            need_full = full_history or hist_counts.get(int(sec["id"]), 0) < 30
+            # Automatically fetch 5 years of daily history on first sync, full_history, ticker change, or bad history
+            need_full = full_history or ticker_changed or has_bad_history or stats["cnt"] < 30
             hist_res = self.fetch_price_history(ticker, range_str="5y" if need_full else "1mo", interval="1d")
             if hist_res:
                 points, currency = hist_res
                 price_date, price = points[-1]
                 with self.db.session() as conn:
+                    if need_full:
+                        # Clean replace of price_history so stale GBp/wrong-exchange points are wiped
+                        conn.execute("DELETE FROM price_history WHERE security_id = ?", (sid,))
                     conn.execute(
                         "UPDATE securities SET last_price = ?, last_price_date = ?, currency = ? WHERE id = ?",
-                        (price, price_date, currency, sec["id"]),
+                        (price, price_date, currency, sid),
                     )
                     conn.executemany(
                         """
                         INSERT INTO price_history (security_id, price_date, close_price, currency)
                         VALUES (?, ?, ?, ?)
                         ON CONFLICT(security_id, price_date)
-                        DO UPDATE SET close_price = excluded.close_price
+                        DO UPDATE SET close_price = excluded.close_price, currency = excluded.currency
                         """,
-                        [(sec["id"], d_iso, p_val, currency) for d_iso, p_val in points],
+                        [(sid, d_iso, p_val, currency) for d_iso, p_val in points],
                     )
                 history_points_saved += len(points)
                 updated += 1
@@ -206,16 +428,16 @@ class MarketPriceService:
             with self.db.session() as conn:
                 conn.execute(
                     "UPDATE securities SET last_price = ?, last_price_date = ?, currency = ? WHERE id = ?",
-                    (price, price_date, currency, sec["id"]),
+                    (price, price_date, currency, sid),
                 )
                 conn.execute(
                     """
                     INSERT INTO price_history (security_id, price_date, close_price, currency)
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT(security_id, price_date)
-                    DO UPDATE SET close_price = excluded.close_price
+                    DO UPDATE SET close_price = excluded.close_price, currency = excluded.currency
                     """,
-                    (sec["id"], price_date, price, currency),
+                    (sid, price_date, price, currency),
                 )
             history_points_saved += 1
             updated += 1
