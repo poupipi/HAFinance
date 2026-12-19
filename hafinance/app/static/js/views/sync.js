@@ -1,0 +1,1109 @@
+import { api } from "../api.js";
+import { fmtDate, fmtDateTime, fmtEur, fmtMonth } from "../charts.js";
+import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
+
+export async function renderSync() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = "";
+
+  const [ebStatus, ebConns, accounts, categories, rules, syncRuns, aiStatus] = await Promise.all([
+    api.ebStatus(),
+    api.ebConnections(),
+    api.accounts(),
+    api.categories(),
+    api.rules(),
+    api.syncRuns(),
+    api.aiStatus(),
+  ]);
+
+  const checkAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
+  const invAccounts = accounts.filter((a) => a.account_type === "investment");
+  const checkAccOpts = checkAccounts
+    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
+    .join("");
+  const invAccOpts = invAccounts
+    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
+    .join("");
+  const catOpts = categories.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  const aiYearOpts = (aiStatus.available_years || [])
+    .map((y) => `<option value="${esc(y.period)}">Année ${esc(y.period)} (${y.count} op.)</option>`)
+    .join("");
+  const aiMonthOpts = (aiStatus.available_months || [])
+    .map((m) => `<option value="${esc(m.period)}">Mois ${esc(fmtMonth(m.period))} (${m.count} op.)</option>`)
+    .join("");
+
+  const connsHtml = ebConns.length
+    ? ebConns
+        .map(
+          (c) => `
+      <div class="account-row">
+        <div>
+          <strong>${esc(c.aspsp_name)}</strong> (${esc(c.aspsp_country)})
+          <span class="badge">${esc(c.status)}</span>
+          <div class="muted" style="font-size:0.78rem;">Valide jusqu'au : ${esc(fmtDate(c.valid_until))}</div>
+        </div>
+      </div>`
+        )
+        .join("")
+    : `<div class="muted" style="font-size:0.85rem;">Aucune banque Enable Banking connectée pour l'instant.</div>`;
+
+  root.innerHTML = `
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h2>1. Synchronisation automatique DKB — Enable Banking (API DSP2 gratuite)</h2>
+        <span class="badge ${ebStatus.configured ? "badge-investment" : "badge-loan"}">
+          ${ebStatus.configured ? "✓ Clé & App ID configurés" : "Non configuré"}
+        </span>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:0;">
+        <div class="step-box">
+          <div class="step-title">Étape A — Identifiants de ton app Enable Banking</div>
+          <form id="form-eb-config">
+            <div class="field" style="margin-bottom:8px;">
+              <label>Application ID (UUID dans le Control Panel Enable Banking)</label>
+              <input name="app_id" value="${esc(ebStatus.app_id)}" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>Redirect URL (doit correspondre à celle déclarée dans Enable Banking, en https://)</label>
+              <input name="redirect_url" value="${esc(ebStatus.redirect_url)}" />
+            </div>
+            <button class="btn btn-sm" type="submit">Enregistrer App ID & URL</button>
+          </form>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0;" />
+
+          <form id="form-eb-key">
+            <div class="field" style="margin-bottom:8px;">
+              <label>Clé privée RSA (.pem) — stockée uniquement localement (${ebStatus.has_private_key ? "✓ présente" : "absente"})</label>
+              <input type="file" name="file" accept=".pem,.key" required />
+            </div>
+            <button class="btn btn-secondary btn-sm" type="submit">Importer la clé .pem</button>
+          </form>
+        </div>
+
+        <div class="step-box">
+          <div class="step-title">Étape B — Connecter tes 2 comptes DKB (zéro port ouvert requis)</div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="field"><label>Pays</label><input id="eb-country" value="DE" /></div>
+            <div class="field"><label>Rechercher banque</label><input id="eb-search" value="DKB" /></div>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" id="btn-eb-find">🔎 Chercher banque</button>
+            <button class="btn btn-sm" id="btn-eb-sync-now">↻ Synchroniser maintenant</button>
+          </div>
+          <div id="eb-aspsp-results" style="margin-bottom:10px;"></div>
+          <div id="eb-auth-link-box" class="hidden" style="margin-bottom:10px;"></div>
+
+          <form id="form-eb-complete">
+            <div class="field" style="margin-bottom:8px;">
+              <label>Après validation dans la DKB-App, colle ici l'URL de retour (contenant <code>?code=...</code>) ou juste le code</label>
+              <input name="code_or_url" placeholder="https://localhost:8099/api/enablebanking/callback?code=..." required />
+            </div>
+            <button class="btn btn-success btn-sm" type="submit">✓ Finaliser la connexion & synchroniser</button>
+          </form>
+        </div>
+      </div>
+
+      <div style="margin-top:12px;">
+        <h3 style="font-size:0.9rem;margin:0 0 6px;">Connexions actives</h3>
+        ${connsHtml}
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="card">
+        <div class="section-header"><h3>2. Import ING Direkt-Depot (CSV / PDF)</h3></div>
+        <p class="muted" style="font-size:0.82rem;margin-top:0;">
+          Importe ton export <strong>CSV <code>Depotübersicht</code></strong> (recommandé : 1 clic, met à jour toutes tes positions ETF + PRU + cours) ou tes relevés PDF (<em>Wertpapierabrechnung / Ertragsabrechnung</em>).
+        </p>
+        ${
+          invAccounts.length
+            ? `<form id="form-ing-pdf">
+          <div class="field" style="margin-bottom:8px;">
+            <label>Compte ING Depot (CSV : routage auto via Depotnummer)</label>
+            <select name="account_id">
+              <option value="">✨ Auto par Depotnummer (recommandé pour CSV ING)</option>
+              ${invAccOpts}
+            </select>
+          </div>
+          <div class="dropzone"><input type="file" name="files" accept=".csv,.pdf" multiple required /></div>
+          <button class="btn btn-sm full-width" type="submit">📥 Importer CSV / PDF ING</button>
+        </form>`
+            : `<div class="muted" style="font-size:0.83rem;">Crée d'abord ton compte <strong>ING Direkt-Depot</strong> (type Bourse) ci-dessous.</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="section-header"><h3>3. Import CSV Société Générale CTO</h3></div>
+        <p class="muted" style="font-size:0.82rem;margin-top:0;">
+          Importe ton export CSV d'opérations ou de positions SG CTO (détection auto ISIN, quantité, PRU, cours).
+        </p>
+        ${
+          invAccounts.length
+            ? `<form id="form-sg-csv">
+          <div class="field" style="margin-bottom:8px;"><label>Compte SG CTO</label><select name="account_id">${invAccOpts}</select></div>
+          <div class="dropzone"><input type="file" name="file" accept=".csv,.txt" required /></div>
+          <button class="btn btn-sm full-width" type="submit">📊 Importer CSV SG CTO</button>
+        </form>`
+            : `<div class="muted" style="font-size:0.83rem;">Crée d'abord ton compte <strong>Société Générale CTO</strong> (type Bourse) ci-dessous.</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="section-header"><h3>4. Historique Finanzguru (.xlsx) / DKB (.csv)</h3></div>
+        <p class="muted" style="font-size:0.82rem;margin-top:0;">
+          Importe directement ton export Excel <strong>Finanzguru (.xlsx)</strong> (routage auto par IBAN + catégories + anti-doublon Enable Banking) ou un CSV DKB.
+        </p>
+        <form id="form-bank-history">
+          <div class="field" style="margin-bottom:8px;">
+            <label>Compte cible (pour .xlsx Finanzguru : auto par IBAN par défaut)</label>
+            <select name="account_id">
+              <option value="">✨ Auto par IBAN (recommandé pour Finanzguru .xlsx)</option>
+              ${checkAccOpts}
+            </select>
+          </div>
+          <label style="display:flex;align-items:center;gap:7px;font-size:0.78rem;color:var(--text-muted);margin-bottom:8px;cursor:pointer;">
+            <input type="checkbox" name="auto_create_accounts" ${checkAccounts.length ? "" : "checked"} style="width:auto;" />
+            Créer aussi les comptes inconnus (décocher pour importer uniquement dans tes comptes DKB existants)
+          </label>
+          <div class="dropzone"><input type="file" name="file" accept=".xlsx,.csv" required /></div>
+          <button class="btn btn-sm full-width" type="submit">📥 Importer Finanzguru (.xlsx) / CSV</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h3>5. Enrichissement & Catégorisation Amazon (.csv)</h3>
+        <button class="btn btn-secondary btn-sm" id="btn-amazon-reconcile">↻ Re-rapprocher avec DKB / PayPal</button>
+      </div>
+      <p class="muted" style="font-size:0.83rem;margin-top:0;">
+        Importe ton export CSV Amazon (<strong>RGPD officiel</strong> <code>Retail.OrderHistory.1.csv</code> ou extension <strong>Amazon Order History Reporter</strong>).
+        HAFinance associe automatiquement les achats Amazon aux débits DKB / PayPal (par n° de commande ou montant ± date), remplace le libellé générique par le <strong>nom des articles</strong> et catégorise automatiquement.
+      </p>
+      <form id="form-amazon-csv" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <input type="file" name="file" accept=".csv,.txt" required style="flex:1 1 260px;" />
+        <button class="btn btn-sm" type="submit">📦 Importer & Rapprocher Amazon CSV</button>
+      </form>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h3>6. Catégorisation IA — Gemini anonymisé</h3>
+        <span class="badge ${aiStatus.configured ? "badge-investment" : "badge-loan"}">
+          ${aiStatus.configured ? `✓ Clé configurée (${esc(aiStatus.key_masked)})` : "Clé API non configurée"}
+        </span>
+      </div>
+      <p class="muted" style="font-size:0.83rem;margin-top:0;">
+        <strong>Confidentialité stricte :</strong> avant tout appel Gemini, HAFinance supprime localement les IBAN, références, e-mails, dates et montants exacts (seule une tranche approximative ex. <code>15-50€</code> et des exemples de tes catégories sont transmis).
+        <strong>${aiStatus.uncategorized_count}</strong> non classée(s) sur <strong>${aiStatus.total_transactions}</strong> op. •
+        Amazon : <strong>${aiStatus.amazon_enriched_count || 0}/${aiStatus.amazon_count || 0}</strong> enrichie(s) avec le nom des produits.
+      </p>
+
+      <form id="form-ai-config" class="form-grid" style="align-items:end;">
+        <div class="field">
+          <label>Clé API Google AI Studio (Gemini) — stockée uniquement sur ton Pi</label>
+          <input type="password" name="api_key" placeholder="${aiStatus.configured ? "Laisser vide pour garder la clé actuelle" : "AIzaSy..."}" />
+        </div>
+        <div class="field">
+          <label>Modèle Gemini (libre ou depuis la liste)</label>
+          <input name="model" id="ai-model-input" list="gemini-models-list" value="${esc(aiStatus.model)}" placeholder="gemini-3.5-flash-lite" />
+          <datalist id="gemini-models-list">
+            <option value="gemini-3.5-flash-lite"></option>
+            <option value="gemini-3.5-flash"></option>
+            <option value="gemini-3-flash-preview"></option>
+            <option value="gemini-2.5-flash-lite"></option>
+          </datalist>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" type="submit">Enregistrer clé & modèle</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="btn-ai-models" ${aiStatus.configured ? "" : "disabled"}>↻ Modèles dispo</button>
+        </div>
+      </form>
+
+      <div class="step-box" style="margin-top:12px;">
+        <div class="step-title">Période à analyser (s'applique aux Étapes 1 et 2)</div>
+        <select id="ai-period-select" style="max-width:360px;">
+          <option value="">Toute la période (${aiStatus.total_transactions} op.)</option>
+          ${aiYearOpts ? `<optgroup label="Par année">${aiYearOpts}</optgroup>` : ""}
+          ${aiMonthOpts ? `<optgroup label="Par mois">${aiMonthOpts}</optgroup>` : ""}
+        </select>
+      </div>
+
+      <div class="step-box">
+        <div class="step-title">Étape 1 (recommandée) — Laisser l'IA proposer de nouvelles catégories adaptées à tes dépenses</div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-taxonomy" ${aiStatus.configured ? "" : "disabled"}>
+            🧠 Analyser & proposer des catégories
+          </button>
+          <span class="muted" style="font-size:0.8rem;">Ex : Enfants, Santé & Pharmacie, Bricolage, Cadeaux... (rien n'est créé sans ta validation)</span>
+        </div>
+        <div id="ai-taxonomy-box" class="hidden" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="step-box" style="margin-bottom:0;">
+        <div class="step-title">Étape 2 — Classer les transactions de la période choisie (par lots automatiques)</div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <select id="ai-scope-select" style="width:auto;min-width:250px;">
+            <option value="all">TOUTES les transactions de la période</option>
+            <option value="uncategorized" ${aiStatus.uncategorized_count > 0 ? "selected" : ""}>Non catégorisées uniquement</option>
+            <option value="amazon">📦 Commandes Amazon uniquement (${aiStatus.amazon_count || 0} op.)</option>
+          </select>
+          <select id="ai-cap-select" style="width:auto;min-width:195px;">
+            <option value="135">Top 135 marchands (~80% des op.)</option>
+            <option value="315">Top 315 marchands (~95% des op.)</option>
+            <option value="1800">Tous les marchands (complet)</option>
+          </select>
+          <button class="btn btn-sm" type="button" id="btn-ai-preview" ${aiStatus.configured ? "" : "disabled"}>
+            🤖 Lancer l'analyse par lots
+          </button>
+        </div>
+        <div id="ai-preview-box" class="hidden" style="margin-top:14px;"></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h3>Gérer mes comptes (${accounts.length}) — Supprimer les doublons ou fusionner</h3>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Compte</th>
+              <th>Type</th>
+              <th>IBAN</th>
+              <th class="num">Opérations</th>
+              <th class="num">Solde</th>
+              <th class="num">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              accounts.length
+                ? accounts
+                    .map((a) => {
+                      const count = (a.tx_count || 0) + (a.trade_count || 0);
+                      const mergeTargets = accounts
+                        .filter((other) => other.id !== a.id && other.account_type === a.account_type)
+                        .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
+                        .join("");
+                      return `
+                  <tr>
+                    <td><strong>${esc(a.name)}</strong><div class="muted" style="font-size:0.75rem;">${esc(a.institution)}</div></td>
+                    <td><span class="badge badge-${esc(a.account_type)}">${accountTypeLabel(a.account_type)}</span></td>
+                    <td><code style="font-size:0.76rem;">${esc(a.iban || "—")}</code></td>
+                    <td class="num"><span class="badge">${count} op.</span></td>
+                    <td class="num ${a.balance < 0 ? "negative" : ""}">${fmtEur(a.balance)}</td>
+                    <td class="num" style="white-space:nowrap;">
+                      ${
+                        mergeTargets
+                          ? `<select class="merge-target-select" data-source-id="${a.id}" style="width:auto;max-width:165px;padding:4px 6px;font-size:0.78rem;margin-right:4px;">
+                              <option value="">⇄ Fusionner vers...</option>${mergeTargets}
+                            </select>`
+                          : ""
+                      }
+                      <button class="btn btn-danger btn-sm btn-del-account" data-id="${a.id}" data-name="${esc(a.name)}" data-count="${count}">🗑 Supprimer</button>
+                    </td>
+                  </tr>`;
+                    })
+                    .join("")
+                : `<tr><td colspan="6" class="muted" style="text-align:center;">Aucun compte.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-header"><h3>Créer un compte manuel (ING Depot, SG CTO, DKB...)</h3></div>
+        <form id="form-new-account">
+          <div class="form-grid">
+            <div class="field"><label>Nom</label><input name="name" placeholder="ING Direkt-Depot" required /></div>
+            <div class="field"><label>Banque</label><input name="institution" placeholder="ING / Société Générale / DKB" required /></div>
+            <div class="field"><label>Type</label>
+              <select name="account_type">
+                <option value="investment">Bourse (ETF / CTO)</option>
+                <option value="checking">Compte courant</option>
+                <option value="savings">Épargne / Livret</option>
+              </select>
+            </div>
+            <div class="field"><label>IBAN / Réf (optionnel)</label><input name="iban" placeholder="DE..." /></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Créer le compte</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+          <h3>Gérer mes catégories (${categories.length}) — Créer, Renommer, Fusionner</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" id="btn-harmonize-colors" title="Attribuer des couleurs distinctes et les bons types (Revenu/Dépense) à toutes les catégories">🎨 Harmoniser couleurs</button>
+            <button class="btn btn-secondary btn-sm" id="btn-cleanup-empty-cats" title="Supprimer toutes les catégories sans aucune transaction">🧹 Nettoyer vides (${categories.filter((c) => c.name !== "Non catégorisé" && (c.tx_count ?? 0) === 0).length})</button>
+          </div>
+        </div>
+        <form id="form-new-category" style="margin-bottom:12px;">
+          <div class="form-grid">
+            <div class="field"><label>Nom de la catégorie</label><input name="name" placeholder="Ex: Enfants, Maison, Cadeaux..." required /></div>
+            <div class="field"><label>Type</label>
+              <select name="kind">
+                <option value="expense">Dépense</option>
+                <option value="income">Revenu</option>
+                <option value="investment">Investissement / Épargne</option>
+                <option value="transfer">Virement interne (exclu des stats)</option>
+              </select>
+            </div>
+            <div class="field"><label>Couleur</label><input type="color" name="color" value="#3b82f6" style="height:36px;padding:2px 4px;" /></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Créer la catégorie</button>
+        </form>
+        <div class="table-wrap" style="max-height:290px;overflow-y:auto;">
+          <table style="font-size:0.82rem;">
+            <thead><tr><th>Catégorie</th><th>Type</th><th class="num">Op.</th><th class="num">Actions (Fusionner / Renommer / Suppr.)</th></tr></thead>
+            <tbody>
+              ${categories
+                .map((c) => {
+                  const mergeOpts = categories
+                    .filter((other) => other.id !== c.id)
+                    .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
+                    .join("");
+                  const isDefault = c.name === "Non catégorisé";
+                  return `
+                <tr>
+                  <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
+                  <td><span class="badge">${esc(c.kind)}</span></td>
+                  <td class="num muted">${c.tx_count ?? 0}</td>
+                  <td class="num" style="white-space:nowrap;">
+                    ${
+                      !isDefault
+                        ? `
+                      <select class="cat-merge-select" data-source-id="${c.id}" data-source-name="${esc(c.name)}" style="width:auto;max-width:150px;padding:3px 6px;font-size:0.75rem;margin-right:4px;">
+                        <option value="">⇄ Fusionner vers...</option>${mergeOpts}
+                      </select>
+                      <button class="btn btn-secondary btn-sm btn-rename-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Renommer" style="padding:3px 7px;">✏️</button>
+                      <button class="btn btn-danger btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" style="padding:3px 7px;">×</button>`
+                        : `<span class="muted" style="font-size:0.75rem;">Par défaut</span>`
+                    }
+                  </td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+          <h3>Règles de catégorisation auto (${rules.length})</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
+            <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
+          </div>
+        </div>
+        <form id="form-new-rule" style="margin-bottom:12px;">
+          <div class="form-grid">
+            <div class="field"><label>Nom</label><input name="name" placeholder="Ex: Boulangerie" required /></div>
+            <div class="field"><label>Mot-clé ou Regex</label><input name="pattern" placeholder="BÄCKEREI|PAUL" required /></div>
+            <div class="field"><label>Catégorie</label><select name="category_id">${catOpts}</select></div>
+          </div>
+          <button class="btn btn-sm" type="submit">+ Ajouter la règle</button>
+        </form>
+        <div style="max-height:180px;overflow-y:auto;">
+          ${rules
+            .map(
+              (r) => `
+            <div class="account-row" style="padding:6px 0;">
+              <div><strong>${esc(r.name)}</strong> <code style="font-size:0.75rem;color:var(--text-muted);">${esc(r.pattern)}</code> → <span class="badge">${esc(r.category_name)}</span></div>
+              <button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}">×</button>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header"><h3>Journal des synchronisations & imports</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date (UTC)</th><th>Source</th><th>Statut</th><th class="num">Importés</th><th class="num">Doublons</th><th>Détail</th></tr></thead>
+          <tbody>
+            ${
+              syncRuns.length
+                ? syncRuns
+                    .map(
+                      (sr) => `
+                  <tr>
+                    <td>${esc(fmtDateTime(sr.finished_at || sr.started_at))}</td>
+                    <td><code>${esc(sr.source)}</code></td>
+                    <td><span class="badge">${esc(sr.status)}</span></td>
+                    <td class="num">${sr.items_imported}</td>
+                    <td class="num">${sr.items_skipped}</td>
+                    <td class="muted">${esc(sr.message)}</td>
+                  </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="6" class="muted" style="text-align:center;">Aucune exécution enregistrée.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="border-color:rgba(239,68,68,0.4);">
+      <div class="section-header">
+        <h3>🧹 Repartir sur une base saine (réinitialisation propre)</h3>
+      </div>
+      <p class="muted" style="font-size:0.83rem;margin-top:0;">
+        Supprime toutes les <strong>transactions</strong>, <strong>investissements</strong>, <strong>prêts</strong>, <strong>abonnements</strong>,
+        <strong>commandes Amazon</strong> et <strong>comptes manuels / Finanzguru</strong>.<br />
+        <strong>Conservés intacts :</strong> ta clé privée <code>.pem</code> Enable Banking, ton App ID, ta clé API Gemini, toutes tes <strong>catégories</strong> et <strong>règles de catégorisation</strong>.
+      </p>
+      <label style="display:flex;align-items:center;gap:8px;font-size:0.83rem;margin-bottom:12px;cursor:pointer;">
+        <input type="checkbox" id="chk-reset-keep-eb" checked style="width:auto;" />
+        Garder ma session Enable Banking active et mes comptes DKB liés (tu n'auras qu'à cliquer sur « Synchroniser maintenant » sans revalider la DKB-App)
+      </label>
+      <button class="btn btn-danger btn-sm" id="btn-reset-data">🧹 Réinitialiser toutes les données financières</button>
+    </div>
+
+    <div class="card" style="margin-top:20px;border-color:rgba(16,185,129,0.35);">
+      <div class="section-header" style="flex-wrap:wrap;gap:10px;">
+        <div>
+          <h2>💾 Sauvegarde complète de la base HAFinance</h2>
+          <div class="muted" style="font-size:0.82rem;">
+            Télécharge une copie à chaud cohérente (<code>SQLite .db</code>) contenant l'intégralité de tes transactions, catégories, règles, abonnements, investissements, biens immobiliers et crédit.
+          </div>
+        </div>
+        <a class="btn btn-success btn-sm" href="${api.backupDbUrl()}" download>💾 Télécharger sauvegarde (.db)</a>
+      </div>
+    </div>
+  `;
+
+  // Event bindings
+  document.getElementById("form-eb-config")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.ebSaveConfig({ app_id: fd.get("app_id"), redirect_url: fd.get("redirect_url") });
+    toast("Configuration Enable Banking enregistrée.", "success");
+    renderSync();
+  });
+
+  document.getElementById("form-eb-key")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = e.target.querySelector("input[type=file]").files[0];
+    try {
+      await api.ebUploadKey(file);
+      toast("Clé privée .pem validée et enregistrée localement !", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-eb-find")?.addEventListener("click", async () => {
+    const country = document.getElementById("eb-country").value;
+    const search = document.getElementById("eb-search").value;
+    const box = document.getElementById("eb-aspsp-results");
+    try {
+      const list = await api.ebAspsps(country, search);
+      if (!list.length) {
+        box.innerHTML = `<div class="muted">Aucune banque trouvée pour "${esc(search)}" (${esc(country)}).</div>`;
+        return;
+      }
+      box.innerHTML = list
+        .slice(0, 6)
+        .map(
+          (b) => `
+        <div class="account-row" style="padding:6px 0;">
+          <span><strong>${esc(b.name)}</strong> (${esc(b.country)})</span>
+          <button class="btn btn-sm btn-start-aspsp" data-name="${esc(b.name)}" data-country="${esc(b.country)}">Connecter →</button>
+        </div>`
+        )
+        .join("");
+
+      box.querySelectorAll(".btn-start-aspsp").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await api.ebStartAuth({
+              aspsp_name: btn.dataset.name,
+              aspsp_country: btn.dataset.country,
+            });
+            const linkBox = document.getElementById("eb-auth-link-box");
+            linkBox.classList.remove("hidden");
+            linkBox.innerHTML = `<a class="btn btn-success btn-sm" href="${esc(res.auth_url)}" target="_blank" rel="noopener">
+              🔐 Ouvrir la page d'autorisation ${esc(btn.dataset.name)}
+            </a>`;
+            toast("Lien d'autorisation généré ! Valide dans la DKB-App puis colle l'URL de retour.", "success");
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-eb-complete")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await api.ebCompleteAuth(fd.get("code_or_url"));
+      toast(
+        `Banque connectée (${res.connection.accounts.length} compte(s)) — ${res.sync.imported} opération(s) importée(s) !`,
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-eb-sync-now")?.addEventListener("click", async () => {
+    try {
+      const res = await api.ebSync();
+      toast(res.message, res.status === "error" ? "error" : "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-ing-pdf")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accId = e.target.querySelector("select").value;
+    const files = e.target.querySelector("input[type=file]").files;
+    const res = await api.importIngPdfs(accId, files);
+    const hasCsv = Array.from(files).some((f) => f.name.toLowerCase().endsWith(".csv"));
+    const routedInfo = res.routed?.length ? ` → ${res.routed.join(", ")}` : "";
+    toast(
+      res.errors.length
+        ? `Erreur import ING : ${res.errors.join(" | ")}`
+        : hasCsv
+        ? `${res.imported} position(s) ETF ING importée(s)${routedInfo} !`
+        : `${res.imported} PDF ING importé(s), ${res.skipped} doublon(s).`,
+      res.errors.length ? "error" : "success"
+    );
+    renderSync();
+  });
+
+  document.getElementById("form-sg-csv")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accId = e.target.querySelector("select").value;
+    const file = e.target.querySelector("input[type=file]").files[0];
+    const res = await api.importSgCsv(accId, file);
+    toast(`${res.imported} ligne(s) SG CTO importée(s), ${res.skipped} doublon(s).`, "success");
+    renderSync();
+  });
+
+  document.getElementById("form-bank-history")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accId = e.target.querySelector("select").value;
+    const autoCreate = Boolean(e.target.querySelector("input[name=auto_create_accounts]")?.checked);
+    const file = e.target.querySelector("input[type=file]").files[0];
+    if (!file) return;
+    try {
+      if (file.name.toLowerCase().endsWith(".xlsx")) {
+        const res = await api.importFinanzguruXlsx(file, accId, autoCreate);
+        toast(res.message, "success");
+      } else {
+        if (!accId) {
+          toast("Sélectionne un compte cible pour un import CSV.", "error");
+          return;
+        }
+        const res = await api.importBankCsv(accId, file);
+        toast(`${res.imported} opération(s) CSV importée(s), ${res.skipped} doublon(s).`, "success");
+      }
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-reset-data")?.addEventListener("click", async () => {
+    const keepEb = Boolean(document.getElementById("chk-reset-keep-eb")?.checked);
+    const msg = keepEb
+      ? "Effacer toutes les transactions, prêts, investissements, abonnements et comptes manuels ? (Tes clés, catégories, règles et comptes DKB Enable Banking seront conservés)"
+      : "Effacer TOUTES les données financières ET les connexions Enable Banking ? (Seules tes clés, catégories et règles seront conservées)";
+    if (!window.confirm(msg)) return;
+    try {
+      const res = await api.resetData(keepEb);
+      toast(
+        `Base réinitialisée (${res.deleted.transactions} opérations supprimées). Tu peux maintenant cliquer sur « Synchroniser maintenant » puis importer Finanzguru !`,
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-amazon-csv")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = e.target.querySelector("input[type=file]").files[0];
+    if (!file) return;
+    try {
+      const res = await api.importAmazonCsv(file);
+      toast(res.message, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-amazon-reconcile")?.addEventListener("click", async () => {
+    try {
+      const res = await api.reconcileAmazon();
+      toast(
+        `${res.matched_transactions} transaction(s) enrichie(s), ${res.categorized} catégorisée(s) (${res.unmatched_items} article(s) en attente).`,
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("form-ai-config")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api.aiSaveConfig({ api_key: fd.get("api_key") || null, model: fd.get("model") });
+      toast("Configuration Gemini enregistrée localement.", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-ai-models")?.addEventListener("click", async () => {
+    try {
+      const models = await api.aiModels();
+      const dl = document.getElementById("gemini-models-list");
+      dl.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+      toast(`${models.length} modèle(s) Gemini disponible(s) chargés dans la liste !`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-ai-taxonomy")?.addEventListener("click", async (e) => {
+    const btn = e.target;
+    const box = document.getElementById("ai-taxonomy-box");
+    const period = document.getElementById("ai-period-select")?.value || "";
+    btn.disabled = true;
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="muted" style="padding:10px;">🧠 Analyse anonymisée (${esc(period || "toute la période")}) par Gemini...</div>`;
+    try {
+      const res = await api.aiProposeTaxonomy(period);
+      const suggs = res.suggested_categories || [];
+      if (!suggs.length) {
+        box.innerHTML = `<div class="muted">${esc(res.summary || "Tes catégories actuelles couvrent déjà bien ton historique !")}</div>`;
+        return;
+      }
+      const rows = suggs
+        .map(
+          (s, i) => `
+        <div class="account-row" style="padding:7px 0;">
+          <label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
+            <input type="checkbox" class="ai-tax-chk" data-idx="${i}" checked style="width:auto;" />
+            <span class="dot" style="background:${esc(s.color)};width:12px;height:12px;"></span>
+            <div>
+              <strong>${esc(s.name)}</strong> <span class="badge">${esc(s.kind)}</span>
+              <div class="muted" style="font-size:0.78rem;">${esc(s.reason)}</div>
+            </div>
+          </label>
+        </div>`
+        )
+        .join("");
+
+      box.innerHTML = `
+        ${res.summary ? `<p style="margin:0 0 10px;font-size:0.86rem;">💡 ${esc(res.summary)}</p>` : ""}
+        <div>${rows}</div>
+        <div style="margin-top:10px;">
+          <button class="btn btn-success btn-sm" id="btn-ai-create-cats">✓ Créer les catégories cochées</button>
+        </div>`;
+
+      document.getElementById("btn-ai-create-cats")?.addEventListener("click", async () => {
+        const chosen = suggs.filter((_, i) => box.querySelector(`.ai-tax-chk[data-idx="${i}"]`)?.checked);
+        if (!chosen.length) return;
+        const r = await api.createCategoriesBulk(
+          chosen.map((c) => ({ name: c.name, kind: c.kind, color: c.color }))
+        );
+        toast(`${r.created} nouvelle(s) catégorie(s) créée(s) ! Tu peux maintenant lancer l'Étape 2.`, "success");
+        renderSync();
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  let currentAiProposals = [];
+  document.getElementById("btn-ai-preview")?.addEventListener("click", async (e) => {
+    const btn = e.target;
+    const box = document.getElementById("ai-preview-box");
+    const scope = document.getElementById("ai-scope-select")?.value || "uncategorized";
+    const period = document.getElementById("ai-period-select")?.value || "";
+    const maxCap = Number(document.getElementById("ai-cap-select")?.value || 135);
+    btn.disabled = true;
+    box.classList.remove("hidden");
+    currentAiProposals = [];
+    let stopRequested = false;
+    let partialWarning = "";
+
+    try {
+      const batchSize = 45;
+      let offset = 0;
+      let totalGroups = 0;
+      let batchNum = 0;
+
+      while (offset < maxCap && batchNum < 40 && !stopRequested) {
+        batchNum += 1;
+        const targetCap = totalGroups > 0 ? Math.min(totalGroups, maxCap) : maxCap;
+        const pct = targetCap > 0 ? Math.min(99, Math.round((offset / targetCap) * 100)) : 10;
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap;">
+            <span class="muted" style="font-size:0.85rem;">
+              🤖 Analyse Gemini (${esc(period || "toute la période")}) — lot #${batchNum} (${offset}${totalGroups ? ` / ${targetCap}` : ""} groupes)...
+            </span>
+            <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-stop">⏹ Arrêter & afficher (${currentAiProposals.length} prêts)</button>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
+        document.getElementById("btn-ai-stop")?.addEventListener("click", () => {
+          stopRequested = true;
+          toast("Arrêt demandé après ce lot...", "info");
+        });
+
+        try {
+          const res = await api.aiPreview({ maxGroups: batchSize, scope, offset, period });
+          totalGroups = res.total_groups || 0;
+          if (res.proposals && res.proposals.length) {
+            currentAiProposals.push(...res.proposals);
+          }
+          if (!res.has_more || !res.proposals || !res.proposals.length) break;
+          offset = res.next_offset;
+        } catch (batchErr) {
+          if (currentAiProposals.length > 0) {
+            partialWarning = `Analyse interrompue au lot #${batchNum} (${batchErr.message}), mais les ${currentAiProposals.length} groupes déjà analysés sont conservés ci-dessous !`;
+            toast(partialWarning, "error");
+            break;
+          }
+          throw batchErr;
+        }
+      }
+
+      if (!currentAiProposals.length) {
+        box.innerHTML = `<div class="muted">Aucune transaction à analyser dans ce périmètre !</div>`;
+        return;
+      }
+
+      const totalTxImpacted = currentAiProposals.reduce((acc, p) => acc + (p.tx_count || 0), 0);
+      const changedCount = currentAiProposals.filter((p) => p.changed).length;
+
+      const renderAiTxMini = (txs, totalCount) => {
+        if (!txs || !txs.length) return `<div class="muted" style="font-size:0.78rem;">Aucun détail disponible.</div>`;
+        return `
+          <div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px;">
+            <table style="font-size:0.79rem;">
+              <thead><tr><th>Date</th><th>Compte</th><th>Tiers</th><th>Libellé complet</th><th class="num">Montant</th></tr></thead>
+              <tbody>
+                ${txs
+                  .map(
+                    (t) => `
+                  <tr>
+                    <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
+                    <td><span class="badge">${esc(t.account_name || "—")}</span></td>
+                    <td>${esc(t.counterparty || "—")}</td>
+                    <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
+                    <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:600;">${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+            ${totalCount > txs.length ? `<div class="muted" style="font-size:0.74rem;margin-top:6px;">Affichage des ${txs.length} plus récentes sur ${totalCount} opérations regroupées.</div>` : ""}
+          </div>`;
+      };
+
+      const rows = currentAiProposals
+        .map((p, idx) => {
+          const opts = categories
+            .map((c) => `<option value="${c.id}" ${c.id === p.suggested_category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+            .join("");
+          const shouldPrecheck = scope === "uncategorized" || p.changed;
+          return `
+          <tr>
+            <td><input type="checkbox" class="ai-chk-apply" data-idx="${idx}" ${shouldPrecheck ? "checked" : ""} style="width:auto;" /></td>
+            <td>
+              <div style="font-weight:600;">${esc(p.anon_counterparty || "—")}</div>
+              <div class="muted" style="font-size:0.76rem;max-width:280px;overflow:hidden;text-overflow:ellipsis;">${esc(p.anon_description)}</div>
+            </td>
+            <td class="num" style="white-space:nowrap;">
+              <button type="button" class="btn btn-ghost btn-sm btn-toggle-ai-tx" data-target="ai-tx-${idx}" style="padding:2px 8px;font-size:0.75rem;">
+                👁 ${p.tx_count} op.
+              </button>
+            </td>
+            <td class="muted" style="font-size:0.8rem;">${esc(p.current_category || "—")}</td>
+            <td><select class="ai-cat-sel" data-idx="${idx}" style="min-width:155px;padding:4px 6px;">${opts}</select></td>
+            <td>
+              ${
+                p.rule_pattern
+                  ? `<label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;cursor:pointer;">
+                      <input type="checkbox" class="ai-chk-rule" data-idx="${idx}" ${shouldPrecheck ? "checked" : ""} style="width:auto;" />
+                      <code>${esc(p.rule_pattern)}</code>
+                    </label>`
+                  : `<span class="muted" style="font-size:0.76rem;">—</span>`
+              }
+            </td>
+          </tr>
+          <tr id="ai-tx-${idx}" class="hidden">
+            <td colspan="6" style="padding:4px 8px 10px;">${renderAiTxMini(p.transactions, p.tx_count)}</td>
+          </tr>`;
+        })
+        .join("");
+
+      box.innerHTML = `
+        ${partialWarning ? `<div class="warning-text" style="font-size:0.82rem;margin-bottom:8px;">⚠️ ${esc(partialWarning)}</div>` : ""}
+        <div class="section-header" style="margin-bottom:8px;">
+          <span class="muted" style="font-size:0.84rem;">
+            <strong>${currentAiProposals.length} groupe(s)</strong> (${totalTxImpacted} opérations) analysés —
+            <strong>${changedCount}</strong> changement(s) proposé(s) pré-coché(s).
+          </span>
+          <button class="btn btn-success btn-sm" id="btn-ai-apply">✓ Appliquer la sélection</button>
+        </div>
+        <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>OK</th><th>Marchand / Libellé anonymisé</th><th class="num">Nb</th><th>Actuelle</th><th>Proposition IA</th><th>Règle auto</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+
+      box.querySelectorAll(".btn-toggle-ai-tx").forEach((b) => {
+        b.addEventListener("click", () => {
+          const row = document.getElementById(b.dataset.target);
+          if (row) row.classList.toggle("hidden");
+        });
+      });
+
+      document.getElementById("btn-ai-apply")?.addEventListener("click", async () => {
+        const itemsToApply = [];
+        currentAiProposals.forEach((p, idx) => {
+          const chk = box.querySelector(`.ai-chk-apply[data-idx="${idx}"]`);
+          if (!chk || !chk.checked) return;
+          const catSel = box.querySelector(`.ai-cat-sel[data-idx="${idx}"]`);
+          const ruleChk = box.querySelector(`.ai-chk-rule[data-idx="${idx}"]`);
+          itemsToApply.push({
+            tx_ids: p.tx_ids,
+            category_id: Number(catSel.value),
+            create_rule: Boolean(ruleChk && ruleChk.checked),
+            rule_pattern: p.rule_pattern || "",
+            rule_name: `IA: ${p.rule_pattern || p.anon_counterparty}`,
+          });
+        });
+        const applyRes = await api.aiApply(itemsToApply);
+        toast(
+          `${applyRes.updated_transactions} opération(s) catégorisée(s) et ${applyRes.created_rules} règle(s) créée(s) !`,
+          "success"
+        );
+        renderSync();
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.querySelectorAll(".btn-del-account").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const count = Number(btn.dataset.count || 0);
+      const msg =
+        count > 0
+          ? `Supprimer le compte "${btn.dataset.name}" et ses ${count} opération(s) ?`
+          : `Supprimer le compte vide "${btn.dataset.name}" ?`;
+      if (!window.confirm(msg)) return;
+      try {
+        await api.deleteAccount(btn.dataset.id);
+        toast(`Compte "${btn.dataset.name}" supprimé.`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll(".merge-target-select").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const targetId = sel.value;
+      if (!targetId) return;
+      const targetLabel = sel.options[sel.selectedIndex].text;
+      if (!window.confirm(`Fusionner ce compte dans "${targetLabel}" (les doublons seront ignorés) puis le supprimer ?`)) {
+        sel.value = "";
+        return;
+      }
+      try {
+        const res = await api.mergeAccount(sel.dataset.sourceId, targetId);
+        toast(
+          `Fusion terminée : ${res.moved_transactions} opération(s) déplacée(s), ${res.skipped_duplicates} doublon(s) ignoré(s).`,
+          "success"
+        );
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+        sel.value = "";
+      }
+    });
+  });
+
+  document.getElementById("form-new-account")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.createAccount({
+      name: fd.get("name"),
+      institution: fd.get("institution"),
+      account_type: fd.get("account_type"),
+      iban: fd.get("iban") || "",
+    });
+    toast("Compte créé !", "success");
+    renderSync();
+  });
+
+  document.getElementById("form-new-category")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api.createCategory({
+        name: fd.get("name"),
+        kind: fd.get("kind"),
+        color: fd.get("color") || "#3b82f6",
+      });
+      toast(`Catégorie "${fd.get("name")}" créée !`, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.querySelectorAll(".btn-rename-category").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const nextName = window.prompt("Nouveau nom de la catégorie :", b.dataset.name);
+      if (!nextName || !nextName.trim() || nextName.trim() === b.dataset.name) return;
+      try {
+        await api.patchCategory(b.dataset.id, { name: nextName.trim() });
+        toast(`Catégorie renommée en "${nextName.trim()}" !`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    })
+  );
+
+  document.querySelectorAll(".cat-merge-select").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      const targetId = sel.value;
+      if (!targetId) return;
+      const targetLabel = sel.options[sel.selectedIndex].text;
+      if (!window.confirm(`Fusionner "${sel.dataset.sourceName}" dans "${targetLabel}" ? (Toutes ses transactions, règles et abonnements seront déplacés)`)) {
+        sel.value = "";
+        return;
+      }
+      try {
+        const res = await api.mergeCategory(sel.dataset.sourceId, targetId);
+        toast(
+          `Fusion terminée : ${res.moved_transactions} op., ${res.moved_rules} règle(s) déplacée(s) vers "${targetLabel}" !`,
+          "success"
+        );
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+        sel.value = "";
+      }
+    })
+  );
+
+  document.querySelectorAll(".btn-del-category").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!window.confirm(`Supprimer la catégorie "${b.dataset.name}" ? (Les transactions associées repasseront en "Non catégorisé")`)) return;
+      try {
+        await api.deleteCategory(b.dataset.id);
+        toast(`Catégorie "${b.dataset.name}" supprimée.`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    })
+  );
+
+  document.getElementById("form-new-rule")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api.createRule({
+      name: fd.get("name"),
+      pattern: fd.get("pattern"),
+      category_id: Number(fd.get("category_id")),
+      is_regex: String(fd.get("pattern")).includes("|"),
+    });
+    toast("Règle ajoutée !", "success");
+    renderSync();
+  });
+
+  document.getElementById("btn-harmonize-colors")?.addEventListener("click", async () => {
+    try {
+      const res = await api.harmonizeCategoryColors();
+      toast(`${res.updated} catégorie(s) harmonisée(s) (couleurs + types) !`, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-cleanup-empty-cats")?.addEventListener("click", async () => {
+    if (!window.confirm("Supprimer toutes les catégories vides (0 opération) et leurs anciennes règles associées ?")) return;
+    try {
+      const res = await api.cleanupEmptyCategories();
+      toast(
+        res.deleted > 0
+          ? `${res.deleted} catégorie(s) vide(s) supprimée(s) !`
+          : "Aucune catégorie vide à supprimer.",
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-learn-rules")?.addEventListener("click", async () => {
+    try {
+      const res = await api.learnRulesFromHistory();
+      toast(
+        `Règles générées : ${res.created} créée(s), ${res.updated} mise(s) à jour (${res.merchants_learned} marchands appris sur ${res.categories_covered} catégories) !`,
+        "success"
+      );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-apply-rules")?.addEventListener("click", async () => {
+    const res = await api.applyRules();
+    toast(`${res.updated} opération(s) recatégorisée(s).`, "success");
+  });
+
+  document.querySelectorAll(".btn-del-rule").forEach((b) =>
+    b.addEventListener("click", async () => {
+      await api.deleteRule(b.dataset.id);
+      toast("Règle supprimée.", "success");
+      renderSync();
+    })
+  );
+}

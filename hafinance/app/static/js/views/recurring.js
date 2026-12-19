@@ -1,0 +1,365 @@
+import { api } from "../api.js";
+import { fmtDate, fmtEur } from "../charts.js";
+import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
+
+export async function renderRecurring() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = `
+    <select id="rec-months-select" style="width:auto;min-width:190px;padding:6px 10px;">
+      <option value="12" ${state.recurringMonths === 12 ? "selected" : ""}>12 derniers mois (actifs)</option>
+      <option value="24" ${state.recurringMonths === 24 ? "selected" : ""}>24 derniers mois</option>
+      <option value="0" ${state.recurringMonths === 0 ? "selected" : ""}>Tout l'historique</option>
+    </select>
+    <button class="btn btn-secondary btn-sm" id="btn-rec-refresh">↻ Re-détecter</button>
+    <button class="btn btn-danger btn-sm" id="btn-rec-reset" title="Remettre à zéro pour re-détecter proprement">↺ Réinitialiser</button>`;
+  document.getElementById("rec-months-select")?.addEventListener("change", (e) => {
+    state.recurringMonths = Number(e.target.value);
+    renderRecurring();
+  });
+  document.getElementById("btn-rec-refresh")?.addEventListener("click", () => renderRecurring());
+  document.getElementById("btn-rec-reset")?.addEventListener("click", async () => {
+    if (!window.confirm("Effacer les abonnements confirmés/ignorés pour tout re-détecter proprement sur la fenêtre choisie ?")) return;
+    await api.recurringReset();
+    toast("Abonnements réinitialisés — détection relancée.", "success");
+    renderRecurring();
+  });
+
+  const [data, categories] = await Promise.all([api.recurring(state.recurringMonths), api.categories()]);
+  state.categories = categories;
+  const s = data.summary;
+
+  const renderTxMiniTable = (txs) => {
+    if (!txs || !txs.length) return `<div class="muted" style="font-size:0.8rem;">Aucune opération détaillée disponible.</div>`;
+    return `
+      <div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:4px 0;">
+        <table style="font-size:0.8rem;">
+          <thead><tr><th>Date</th><th>Compte</th><th>Tiers</th><th>Libellé</th><th class="num">Montant</th></tr></thead>
+          <tbody>
+            ${txs
+              .map(
+                (t) => `
+              <tr>
+                <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
+                <td><span class="badge">${esc(t.account_name || "—")}</span></td>
+                <td>${esc(t.counterparty || "—")}</td>
+                <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
+                <td class="num negative" style="font-weight:600;">${fmtEur(t.amount)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>`;
+  };
+
+  const proposalsRows = data.proposals.length
+    ? data.proposals
+        .map((p, idx) => {
+          const catOpts = categories
+            .map((c) => `<option value="${c.id}" ${c.id === p.suggested_category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+            .join("");
+          const freqOpts = ["weekly", "monthly", "quarterly", "yearly"]
+            .map((f) => `<option value="${f}" ${f === p.frequency ? "selected" : ""}>${freqLabel(f)}</option>`)
+            .join("");
+          return `
+        <tr>
+          <td>
+            <input type="text" class="rec-prop-name" data-idx="${idx}" value="${esc(p.name)}" style="font-weight:600;padding:4px 8px;margin-bottom:4px;" />
+            <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>${p.occurrences} fois • Dernier : ${esc(fmtDate(p.last_date))} • Prochain : ${esc(fmtDate(p.next_expected_date))}</span>
+              ${p.price_change_note ? `<span class="badge badge-savings">↗ ${esc(p.price_change_note)}</span>` : ""}
+              <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="prop-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(p.transactions || []).length})</button>
+            </div>
+          </td>
+          <td>
+            <select class="rec-prop-freq" data-idx="${idx}" style="min-width:120px;padding:4px 6px;">${freqOpts}</select>
+          </td>
+          <td class="num">
+            <div style="font-weight:700;" class="negative">-${fmtEur(p.expected_amount)}</div>
+            <div class="muted" style="font-size:0.74rem;">${fmtEur(p.monthly_equivalent)}/mois</div>
+          </td>
+          <td>
+            <select class="rec-prop-cat" data-idx="${idx}" style="min-width:155px;padding:4px 6px;">${catOpts}</select>
+            <label style="display:flex;align-items:center;gap:5px;font-size:0.74rem;margin-top:4px;color:var(--text-muted);cursor:pointer;">
+              <input type="checkbox" class="rec-prop-rule" data-idx="${idx}" checked style="width:auto;" /> Créer règle auto
+            </label>
+          </td>
+          <td class="num" style="white-space:nowrap;">
+            <button class="btn btn-success btn-sm btn-rec-confirm" data-idx="${idx}">✓ Confirmer</button>
+            <button class="btn btn-ghost btn-sm btn-rec-ignore" data-idx="${idx}" title="Ce n'est pas un abonnement">✕</button>
+          </td>
+        </tr>
+        <tr id="prop-tx-${idx}" class="hidden">
+          <td colspan="5" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(p.transactions)}</td>
+        </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="muted" style="text-align:center;padding:22px;">Aucune nouvelle dépense récurrente en attente de confirmation.</td></tr>`;
+
+  const confirmedRows = data.confirmed.length
+    ? data.confirmed
+        .map(
+          (r) => `
+      <tr class="rec-conf-row" data-freq="${esc(r.frequency)}">
+        <td>
+          <div style="font-weight:600;">
+            ${esc(r.name)}
+            ${r.is_overdue ? `<span class="badge badge-loan" style="margin-left:6px;">⚠️ Plus de débit récent</span>` : ""}
+          </div>
+          <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>Motif : <code>${esc(r.match_pattern)}</code> • ${r.occurrences || 0} op.</span>
+            <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="conf-tx-${r.id}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(r.transactions || []).length})</button>
+          </div>
+        </td>
+        <td><span class="badge badge-${r.frequency === "yearly" ? "savings" : r.frequency === "weekly" ? "loan" : "checking"}">${freqLabel(r.frequency)}</span></td>
+        <td><span class="dot" style="background:${esc(r.category_color)}"></span> ${esc(r.category_name)}</td>
+        <td style="white-space:nowrap;">${esc(fmtDate(r.next_expected_date))}</td>
+        <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
+        <td class="num muted">${fmtEur(r.monthly_equivalent)}/mois</td>
+        <td class="num" style="white-space:nowrap;">
+          <button class="btn btn-secondary btn-sm btn-rec-edit" data-id="${r.id}" data-name="${esc(r.name)}" data-pattern="${esc(r.match_pattern)}" title="Modifier le motif de détection (ex: numéro de contrat)">✏️</button>
+          <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${r.id}" data-active="false" title="Marquer comme terminé / résilié">📦 Terminer</button>
+          <button class="btn btn-danger btn-sm btn-rec-del" data-id="${r.id}">×</button>
+        </td>
+      </tr>
+      <tr id="conf-tx-${r.id}" class="hidden rec-conf-detail" data-freq="${esc(r.frequency)}">
+        <td colspan="7" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
+      </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="7" class="muted" style="text-align:center;padding:22px;">Confirme tes premières dépenses récurrentes ci-dessus pour calculer ton budget fixe mensuel.</td></tr>`;
+
+  const expiredList = data.expired_proposals || [];
+  const archivedList = data.archived || [];
+  const expiredHtml =
+    expiredList.length || archivedList.length
+      ? `<div class="card" style="margin-bottom:20px;">
+        <details>
+          <summary style="cursor:pointer;font-weight:650;font-size:0.98rem;">
+            🕘 Contrats terminés / expirés (${expiredList.length + archivedList.length}) — exclus de ton budget actif
+          </summary>
+          <div class="muted" style="font-size:0.8rem;margin:8px 0 12px;">
+            Anciens loyers, contrats résiliés ou prélèvements sans nouveau débit depuis longtemps. Ils ne comptent plus dans tes charges mensuelles actives.
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Contrat</th><th>Statut</th><th>Dernier débit</th><th class="num">Ancien montant</th><th class="num">Action</th></tr></thead>
+              <tbody>
+                ${archivedList
+                  .map(
+                    (a) => `
+                  <tr>
+                    <td><strong>${esc(a.name)}</strong> <span class="badge">${freqLabel(a.frequency)}</span></td>
+                    <td><span class="badge">Archivé</span></td>
+                    <td>${esc(fmtDate(a.last_date))}</td>
+                    <td class="num muted">-${fmtEur(a.expected_amount)}</td>
+                    <td class="num">
+                      <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${a.id}" data-active="true">↺ Réactiver</button>
+                      <button class="btn btn-danger btn-sm btn-rec-del" data-id="${a.id}">×</button>
+                    </td>
+                  </tr>`
+                  )
+                  .join("")}
+                ${expiredList
+                  .map(
+                    (ep, idx) => `
+                  <tr>
+                    <td>
+                      <strong>${esc(ep.name)}</strong> <span class="badge">${freqLabel(ep.frequency)}</span>
+                      <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="exp-tx-${idx}" style="padding:2px 7px;font-size:0.73rem;margin-left:6px;">👁 Voir (${(ep.transactions || []).length})</button>
+                    </td>
+                    <td><span class="badge badge-loan">Expiré (${ep.days_since_last} j)</span></td>
+                    <td>${esc(fmtDate(ep.last_date))}</td>
+                    <td class="num muted">-${fmtEur(ep.expected_amount)}</td>
+                    <td class="num">
+                      <button class="btn btn-ghost btn-sm btn-rec-ignore-exp" data-idx="${idx}">Masquer</button>
+                    </td>
+                  </tr>
+                  <tr id="exp-tx-${idx}" class="hidden">
+                    <td colspan="5" style="padding:4px 8px 12px;">${renderTxMiniTable(ep.transactions)}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>`
+      : "";
+
+  const ignoredHtml = data.ignored.length
+    ? `<div class="card">
+        <div class="section-header"><h3>Propositions ignorées (${data.ignored.length})</h3></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${data.ignored
+            .map(
+              (ig) => `<span class="badge">${esc(ig.name)}
+                <button class="btn btn-ghost btn-sm btn-rec-del" data-id="${ig.id}" style="padding:1px 6px;margin-left:4px;border:0;">↺</button>
+              </span>`
+            )
+            .join("")}
+        </div>
+      </div>`
+    : "";
+
+  root.innerHTML = `
+    <div class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">Charges fixes mensuelles (confirmées)</div>
+        <div class="kpi-value negative">-${fmtEur(s.monthly_total)}</div>
+        <div class="kpi-sub">Équivalent mensuel lissé (hebdo + mensuel + trim. + annuel)</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Total annuel estimé</div>
+        <div class="kpi-value">-${fmtEur(s.yearly_total)}</div>
+        <div class="kpi-sub">Sur 12 mois</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Abonnements confirmés</div>
+        <div class="kpi-value positive">${s.confirmed_count}</div>
+        <div class="kpi-sub">Suivis automatiquement</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Propositions à valider</div>
+        <div class="kpi-value ${s.proposals_count > 0 ? "warning-text" : ""}">${s.proposals_count}</div>
+        <div class="kpi-sub">Hebdomadaires, mensuels, trimestriels, annuels</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h2>🔔 Propositions détectées à confirmer (${data.proposals.length})</h2>
+        <span class="muted" style="font-size:0.82rem;">Ajuste la fréquence ou la catégorie si besoin avant de confirmer</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Marchand & historique</th><th>Fréquence</th><th class="num">Montant</th><th>Classification proposée</th><th class="num">Action</th></tr></thead>
+          <tbody>${proposalsRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h2>✓ Mes dépenses récurrentes confirmées (${data.confirmed.length})</h2>
+        <select id="rec-freq-filter" style="width:auto;min-width:170px;">
+          <option value="">Toutes fréquences</option>
+          <option value="weekly">Hebdomadaire</option>
+          <option value="monthly">Mensuel</option>
+          <option value="quarterly">Trimestriel</option>
+          <option value="yearly">Annuel</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Abonnement / Contrat</th><th>Fréquence</th><th>Catégorie</th><th>Prochaine échéance</th><th class="num">Montant</th><th class="num">Lissé/mois</th><th></th></tr></thead>
+          <tbody>${confirmedRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    ${expiredHtml}
+    ${ignoredHtml}
+  `;
+
+  document.querySelectorAll(".btn-rec-confirm").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const idx = Number(btn.dataset.idx);
+      const p = data.proposals[idx];
+      const customName = document.querySelector(`.rec-prop-name[data-idx="${idx}"]`)?.value?.trim() || p.name;
+      const freq = document.querySelector(`.rec-prop-freq[data-idx="${idx}"]`).value;
+      const catId = Number(document.querySelector(`.rec-prop-cat[data-idx="${idx}"]`).value);
+      const createRule = Boolean(document.querySelector(`.rec-prop-rule[data-idx="${idx}"]`)?.checked);
+      try {
+        const res = await api.recurringConfirm({
+          name: customName,
+          match_pattern: p.match_pattern,
+          frequency: freq,
+          expected_amount: p.expected_amount,
+          category_id: catId,
+          last_date: p.last_date,
+          occurrences: p.occurrences,
+          tx_ids: p.tx_ids,
+          apply_category: true,
+          create_rule: createRule,
+        });
+        toast(
+          `"${customName}" confirmé (${freqLabel(freq)}) — ${res.categorized_transactions} op. classée(s)${res.rule_created ? " + règle créée" : ""} !`,
+          "success"
+        );
+        renderRecurring();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-ignore").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const p = data.proposals[Number(btn.dataset.idx)];
+      await api.recurringIgnore({ name: p.name, match_pattern: p.match_pattern, frequency: p.frequency });
+      toast(`"${p.name}" ignoré.`, "info");
+      renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api.recurringDelete(btn.dataset.id);
+      toast("Entrée supprimée / restaurée.", "success");
+      renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-edit").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nextPattern = window.prompt(
+        `Motif de détection pour "${btn.dataset.name}" (ex: numéro de contrat ou nom de marchand sans ::montant pour inclure les hausses de tarif) :`,
+        btn.dataset.pattern
+      );
+      if (!nextPattern || !nextPattern.trim() || nextPattern.trim() === btn.dataset.pattern) return;
+      try {
+        await api.recurringPatch(btn.dataset.id, { match_pattern: nextPattern.trim() });
+        toast(`Motif mis à jour : "${nextPattern.trim()}"`, "success");
+        renderRecurring();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-archive").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const reactivate = btn.dataset.active === "true";
+      await api.recurringArchive(btn.dataset.id, reactivate);
+      toast(reactivate ? "Abonnement réactivé." : "Abonnement marqué comme terminé (sorti du budget actif).", "success");
+      renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-rec-ignore-exp").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const ep = expiredList[Number(btn.dataset.idx)];
+      await api.recurringIgnore({ name: ep.name, match_pattern: ep.match_pattern, frequency: ep.frequency });
+      toast(`"${ep.name}" masqué.`, "info");
+      renderRecurring();
+    });
+  });
+
+  document.querySelectorAll(".btn-toggle-rec-tx").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetRow = document.getElementById(btn.dataset.target);
+      if (targetRow) targetRow.classList.toggle("hidden");
+    });
+  });
+
+  document.getElementById("rec-freq-filter")?.addEventListener("change", (e) => {
+    const chosen = e.target.value;
+    document.querySelectorAll(".rec-conf-row").forEach((row) => {
+      row.classList.toggle("hidden", Boolean(chosen && row.dataset.freq !== chosen));
+    });
+    document.querySelectorAll(".rec-conf-detail").forEach((row) => row.classList.add("hidden"));
+  });
+}
+
