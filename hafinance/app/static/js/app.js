@@ -8,6 +8,8 @@ const state = {
   recurringMonths: 12,
   analyticsFilters: {
     period: "12m",
+    date_from: "",
+    date_to: "",
     account_id: "",
     exclude_transfers: true,
     exclude_investments: false,
@@ -15,7 +17,6 @@ const state = {
   },
   analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, fixedFilter, amount }
   analyticsTrend: {
-    year: "", // "" -> auto latest available year, or "YYYY" / "12m"
     selectedCats: null, // null -> auto Top 5 most expensive categories
   },
   invFilters: {
@@ -99,6 +100,127 @@ function parseHexColor(hex) {
 function hexToRgba(hex, alpha) {
   const [r, g, b] = parseHexColor(hex);
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function mountDateRangeCalendar({ wrapId, btnId, panelId, initialFrom = "", initialTo = "", onApply, onOpen }) {
+  const wrap = document.getElementById(wrapId);
+  const panel = document.getElementById(panelId);
+  const btn = document.getElementById(btnId);
+  if (!wrap || !panel || !btn) return null;
+
+  const FR_MONTHS = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
+  let draftFrom = initialFrom || "";
+  let draftTo = initialTo || "";
+  const initRef = draftTo || draftFrom || new Date().toISOString().slice(0, 10);
+  let calYear = Number(initRef.slice(0, 4)) || new Date().getFullYear();
+  let calMonth = (Number(initRef.slice(5, 7)) || new Date().getMonth() + 1) - 1;
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const isoDate = (y, m0, d) => `${y}-${pad2(m0 + 1)}-${pad2(d)}`;
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const renderPanel = () => {
+    const firstDow = (new Date(calYear, calMonth, 1).getDay() + 6) % 7;
+    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+    let cells = ["Lu", "Ma", "Me", "Je", "Ve", "Sa", "Di"].map((d) => `<div class="cal-dow">${d}</div>`).join("");
+    for (let i = 0; i < firstDow; i++) cells += `<div></div>`;
+    for (let day = 1; day <= daysInMonth; day++) {
+      const ds = isoDate(calYear, calMonth, day);
+      const isEdge = ds === draftFrom || ds === draftTo;
+      const inRange = draftFrom && draftTo && ds > draftFrom && ds < draftTo;
+      const isToday = ds === todayIso;
+      const cls = `cal-day${isEdge ? " is-edge" : inRange ? " in-range" : ""}${isToday ? " is-today" : ""}`;
+      cells += `<button type="button" class="${cls}" data-date="${ds}">${day}</button>`;
+    }
+
+    panel.innerHTML = `
+      <div class="cal-presets">
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="30d" style="padding:2px 7px;font-size:0.73rem;">30 j</button>
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="90d" style="padding:2px 7px;font-size:0.73rem;">90 j</button>
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="month" style="padding:2px 7px;font-size:0.73rem;">Ce mois</button>
+        <button type="button" class="btn btn-secondary btn-sm cal-preset" data-preset="ytd" style="padding:2px 7px;font-size:0.73rem;">Cette année</button>
+        <button type="button" class="btn btn-ghost btn-sm cal-preset" data-preset="clear" style="padding:2px 7px;font-size:0.73rem;">Effacer</button>
+      </div>
+      <div class="cal-header">
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn btn-ghost btn-sm cal-nav" data-nav="prev-yr" style="padding:2px 6px;" title="Année précédente">«</button>
+          <button type="button" class="btn btn-ghost btn-sm cal-nav" data-nav="prev-mo" style="padding:2px 7px;" title="Mois précédent">‹</button>
+        </div>
+        <span>${FR_MONTHS[calMonth]} ${calYear}</span>
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn btn-ghost btn-sm cal-nav" data-nav="next-mo" style="padding:2px 7px;" title="Mois suivant">›</button>
+          <button type="button" class="btn btn-ghost btn-sm cal-nav" data-nav="next-yr" style="padding:2px 6px;" title="Année suivante">»</button>
+        </div>
+      </div>
+      <div class="cal-grid">${cells}</div>
+      <div class="cal-footer">
+        <span class="muted">${draftFrom ? esc(fmtDate(draftFrom)) : "Début ?"} → ${draftTo ? esc(fmtDate(draftTo)) : "Fin ?"}</span>
+        <button type="button" class="btn btn-sm cal-apply-btn" style="padding:3px 10px;font-size:0.76rem;">✓ Appliquer</button>
+      </div>
+    `;
+
+    panel.querySelectorAll(".cal-nav").forEach((b) =>
+      b.addEventListener("click", () => {
+        const nav = b.dataset.nav;
+        if (nav === "prev-mo") { calMonth -= 1; if (calMonth < 0) { calMonth = 11; calYear -= 1; } }
+        else if (nav === "next-mo") { calMonth += 1; if (calMonth > 11) { calMonth = 0; calYear += 1; } }
+        else if (nav === "prev-yr") { calYear -= 1; }
+        else if (nav === "next-yr") { calYear += 1; }
+        renderPanel();
+      })
+    );
+    panel.querySelectorAll(".cal-day").forEach((b) =>
+      b.addEventListener("click", () => {
+        const picked = b.dataset.date;
+        if (!draftFrom || (draftFrom && draftTo)) {
+          draftFrom = picked;
+          draftTo = "";
+        } else if (picked < draftFrom) {
+          draftTo = draftFrom;
+          draftFrom = picked;
+        } else {
+          draftTo = picked;
+        }
+        renderPanel();
+      })
+    );
+    panel.querySelectorAll(".cal-preset").forEach((b) =>
+      b.addEventListener("click", () => {
+        const now = new Date();
+        const toIso = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+        const p = b.dataset.preset;
+        if (p === "clear") { draftFrom = ""; draftTo = ""; }
+        else if (p === "30d") { draftFrom = toIso(new Date(now.getTime() - 30 * 86400000)); draftTo = toIso(now); }
+        else if (p === "90d") { draftFrom = toIso(new Date(now.getTime() - 90 * 86400000)); draftTo = toIso(now); }
+        else if (p === "month") { draftFrom = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-01`; draftTo = toIso(now); }
+        else if (p === "ytd") { draftFrom = `${now.getFullYear()}-01-01`; draftTo = toIso(now); }
+        panel.classList.add("hidden");
+        onApply(draftFrom, draftTo);
+      })
+    );
+    panel.querySelector(".cal-apply-btn")?.addEventListener("click", () => {
+      panel.classList.add("hidden");
+      onApply(draftFrom, draftTo || draftFrom);
+    });
+  };
+
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const opening = panel.classList.contains("hidden");
+    if (opening && onOpen) onOpen();
+    panel.classList.toggle("hidden");
+    if (opening) renderPanel();
+  });
+  panel.addEventListener("click", (e) => e.stopPropagation());
+
+  const outsideKey = `_hfCalOutside_${wrapId}`;
+  if (window[outsideKey]) document.removeEventListener("click", window[outsideKey]);
+  window[outsideKey] = (e) => {
+    if (!wrap.contains(e.target) && !panel.classList.contains("hidden")) {
+      panel.classList.add("hidden");
+    }
+  };
+  document.addEventListener("click", window[outsideKey]);
+  return { panel };
 }
 
 function blendWithThemeSurface(hex, ratio = 0.24) {
@@ -1692,13 +1814,15 @@ async function renderAnalytics() {
   document.getElementById("btn-an-reset")?.addEventListener("click", () => {
     state.analyticsFilters = {
       period: "12m",
+      date_from: "",
+      date_to: "",
       account_id: "",
       exclude_transfers: true,
       exclude_investments: false,
       mode: "category",
     };
     state.analyticsSelectedSeg = null;
-    state.analyticsTrend = { year: "", selectedCats: null };
+    state.analyticsTrend = { selectedCats: null };
     renderAnalytics();
   });
 
@@ -1711,61 +1835,44 @@ async function renderAnalytics() {
   const f = state.analyticsFilters;
   const s = data.summary;
 
-  // Determine 1-year period for the per-category spending trend chart
-  const availYears = data.available_years || [];
-  if (!state.analyticsTrend.year) {
-    state.analyticsTrend.year = availYears.length ? availYears[0] : "12m";
-  }
-  const trendPeriod = state.analyticsTrend.year;
-  const trendData =
-    trendPeriod === f.period && f.mode === "category"
-      ? data
-      : await api.analytics({
-          period: trendPeriod,
-          account_id: f.account_id,
-          exclude_transfers: f.exclude_transfers,
-          exclude_investments: f.exclude_investments,
-          mode: "category",
-        });
-
-  const trendCats = trendData.expenses?.categories || [];
+  const trendSeries = data.expenses_by_category || data.expenses;
+  const trendCats = trendSeries?.categories || [];
   const validTrendNames = new Set(trendCats.map((c) => c.name));
   if (state.analyticsTrend.selectedCats === null) {
     state.analyticsTrend.selectedCats = trendCats.slice(0, 5).map((c) => c.name);
   } else {
-    // Keep only categories present in the selected year (fallback to Top 5 if year change emptied it)
-    const kept = state.analyticsTrend.selectedCats.filter((n) => validTrendNames.has(n));
-    state.analyticsTrend.selectedCats = kept;
+    state.analyticsTrend.selectedCats = state.analyticsTrend.selectedCats.filter((n) => validTrendNames.has(n));
   }
 
-  // Ensure a full 12-month X-axis when a calendar year is selected (up to latest month in that year or Dec for past years)
-  let trendMonths = trendData.months || [];
-  if (/^\d{4}$/.test(trendPeriod)) {
+  let trendMonths = data.months || [];
+  if (!f.date_from && !f.date_to && /^\d{4}$/.test(f.period)) {
     const nowYr = String(new Date().getFullYear());
     const maxMo =
-      trendPeriod === nowYr
+      f.period === nowYr
         ? Math.max(
             new Date().getMonth() + 1,
             ...trendMonths.map((m) => Number(m.slice(5, 7)) || 1)
           )
         : 12;
-    trendMonths = Array.from({ length: maxMo }, (_, i) => `${trendPeriod}-${String(i + 1).padStart(2, "0")}`);
+    trendMonths = Array.from({ length: maxMo }, (_, i) => `${f.period}-${String(i + 1).padStart(2, "0")}`);
   }
 
-  const trendYearOpts = [
-    ...availYears.map(
-      (y) => `<option value="${esc(y)}" ${trendPeriod === y ? "selected" : ""}>Année ${esc(y)}</option>`
-    ),
-    `<option value="12m" ${trendPeriod === "12m" ? "selected" : ""}>12 derniers mois glissants</option>`,
-  ].join("");
-
+  const hasCustomAnRange = Boolean(f.date_from || f.date_to);
   const yearOpts = (data.available_years || [])
-    .map((y) => `<option value="${esc(y)}" ${f.period === y ? "selected" : ""}>Année ${esc(y)}</option>`)
+    .map((y) => `<option value="${esc(y)}" ${!hasCustomAnRange && f.period === y ? "selected" : ""}>Année ${esc(y)}</option>`)
     .join("");
   const accOpts = accounts
     .filter((a) => a.account_type === "checking" || a.account_type === "savings")
     .map((a) => `<option value="${a.id}" ${String(a.id) === String(f.account_id) ? "selected" : ""}>${esc(a.name)}</option>`)
     .join("");
+  const anRangeChipHtml = hasCustomAnRange
+    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
+        <span class="filter-chip">
+          📅 Plage personnalisée : ${esc(f.date_from ? fmtDate(f.date_from) : "…")} → ${esc(f.date_to ? fmtDate(f.date_to) : "…")}
+          <button type="button" id="btn-an-clear-range" title="Revenir à la période rapide">×</button>
+        </span>
+      </div>`
+    : "";
 
   const renderCategoryTable = (cats, direction) => {
     if (!cats.length) return `<div class="muted" style="padding:14px;">Aucune catégorie sur cette période.</div>`;
@@ -1803,12 +1910,25 @@ async function renderAnalytics() {
     <div class="card" style="margin-bottom:20px;">
       <div class="filters-bar" style="margin-bottom:0;align-items:center;">
         <select id="an-period">
-          <option value="6m" ${f.period === "6m" ? "selected" : ""}>6 derniers mois</option>
-          <option value="12m" ${f.period === "12m" ? "selected" : ""}>12 derniers mois</option>
-          <option value="24m" ${f.period === "24m" ? "selected" : ""}>24 derniers mois</option>
-          <option value="all" ${f.period === "all" ? "selected" : ""}>Tout l'historique</option>
+          <option value="6m" ${!hasCustomAnRange && f.period === "6m" ? "selected" : ""}>6 derniers mois</option>
+          <option value="12m" ${!hasCustomAnRange && f.period === "12m" ? "selected" : ""}>12 derniers mois</option>
+          <option value="24m" ${!hasCustomAnRange && f.period === "24m" ? "selected" : ""}>24 derniers mois</option>
+          <option value="all" ${!hasCustomAnRange && f.period === "all" ? "selected" : ""}>Tout l'historique</option>
           ${yearOpts ? `<optgroup label="Par année">${yearOpts}</optgroup>` : ""}
         </select>
+        <div class="date-range-wrap" id="an-date-range-wrap">
+          <button type="button" class="multi-cat-trigger" id="an-date-range-btn" title="Ouvrir le calendrier pour choisir une plage de dates personnalisée">
+            <span style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              📅 ${
+                hasCustomAnRange
+                  ? `<strong>${esc(f.date_from ? fmtDate(f.date_from) : "…")} → ${esc(f.date_to ? fmtDate(f.date_to) : "…")}</strong>`
+                  : `<span>Plage de dates</span>`
+              }
+            </span>
+            <span style="opacity:0.7;font-size:0.75rem;">▾</span>
+          </button>
+          <div class="date-range-panel hidden" id="an-date-range-panel"></div>
+        </div>
         <select id="an-account">
           <option value="">Tous les comptes courants</option>
           ${accOpts}
@@ -1822,6 +1942,7 @@ async function renderAnalytics() {
           Exclure épargne / investissements
         </label>
       </div>
+      ${anRangeChipHtml}
     </div>
 
     <div class="kpi-grid">
@@ -1876,11 +1997,10 @@ async function renderAnalytics() {
     <div class="card" style="margin-bottom:20px;">
       <div class="section-header" style="flex-wrap:wrap;gap:10px;">
         <div>
-          <h2>📈 Évolution mensuelle des dépenses par catégorie (1 an)</h2>
-          <div class="muted" style="font-size:0.8rem;">Par défaut les 5 catégories les plus coûteuses — coche/décoche librement les courbes ci-dessous</div>
+          <h2>📈 Évolution mensuelle des dépenses par catégorie</h2>
+          <div class="muted" style="font-size:0.8rem;">Suit la plage sélectionnée ci-dessus • Par défaut les 5 catégories les plus coûteuses (clique pour afficher/masquer)</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <select id="an-trend-year" style="width:auto;min-width:155px;">${trendYearOpts}</select>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-top5">Top 5</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-all">Toutes</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-trend-none">Aucune</button>
@@ -2081,7 +2201,7 @@ async function renderAnalytics() {
 
     const sel = state.analyticsTrend.selectedCats || [];
     const selSet = new Set(sel);
-    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendData.expenses, sel);
+    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendSeries, sel);
 
     chartBox.querySelectorAll(".an-trend-dot").forEach((dot) => {
       dot.addEventListener("click", () => {
@@ -2134,11 +2254,6 @@ async function renderAnalytics() {
   };
   renderTrendWidget();
 
-  document.getElementById("an-trend-year")?.addEventListener("change", (e) => {
-    state.analyticsTrend.year = e.target.value;
-    state.analyticsTrend.selectedCats = null; // Reset to Top 5 of the newly chosen year
-    renderAnalytics();
-  });
   document.getElementById("btn-trend-top5")?.addEventListener("click", () => {
     state.analyticsTrend.selectedCats = trendCats.slice(0, 5).map((c) => c.name);
     renderTrendWidget();
@@ -2152,8 +2267,35 @@ async function renderAnalytics() {
     renderTrendWidget();
   });
 
-  const refresh = () => {
+  mountDateRangeCalendar({
+    wrapId: "an-date-range-wrap",
+    btnId: "an-date-range-btn",
+    panelId: "an-date-range-panel",
+    initialFrom: state.analyticsFilters.date_from,
+    initialTo: state.analyticsFilters.date_to,
+    onApply: (df, dt) => {
+      state.analyticsFilters.date_from = df;
+      state.analyticsFilters.date_to = dt;
+      state.analyticsSelectedSeg = null;
+      state.analyticsTrend.selectedCats = null;
+      renderAnalytics();
+    },
+  });
+  document.getElementById("btn-an-clear-range")?.addEventListener("click", () => {
+    state.analyticsFilters.date_from = "";
+    state.analyticsFilters.date_to = "";
+    state.analyticsSelectedSeg = null;
+    state.analyticsTrend.selectedCats = null;
+    renderAnalytics();
+  });
+
+  const refresh = (source = "") => {
     state.analyticsFilters.period = document.getElementById("an-period").value;
+    if (source === "period") {
+      state.analyticsFilters.date_from = "";
+      state.analyticsFilters.date_to = "";
+      state.analyticsTrend.selectedCats = null;
+    }
     state.analyticsFilters.account_id = document.getElementById("an-account").value;
     state.analyticsFilters.exclude_transfers = document.getElementById("an-ex-transfers").checked;
     state.analyticsFilters.exclude_investments = document.getElementById("an-ex-investments").checked;
@@ -2168,8 +2310,9 @@ async function renderAnalytics() {
     });
   });
 
-  ["an-period", "an-account", "an-ex-transfers", "an-ex-investments"].forEach((id) => {
-    document.getElementById(id)?.addEventListener("change", refresh);
+  document.getElementById("an-period")?.addEventListener("change", () => refresh("period"));
+  ["an-account", "an-ex-transfers", "an-ex-investments"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", () => refresh());
   });
 
   document.querySelectorAll(".btn-an-drill").forEach((btn) => {
@@ -2178,9 +2321,9 @@ async function renderAnalytics() {
       state.txFilters = {
         account_id: state.analyticsFilters.account_id,
         category_ids: cid ? [String(cid)] : [],
-        period: /^\d{4}$/.test(state.analyticsFilters.period) ? state.analyticsFilters.period : "",
-        date_from: "",
-        date_to: "",
+        period: !hasCustomAnRange && /^\d{4}$/.test(state.analyticsFilters.period) ? state.analyticsFilters.period : "",
+        date_from: state.analyticsFilters.date_from || "",
+        date_to: state.analyticsFilters.date_to || "",
         search: "",
         direction: btn.dataset.dir,
         fixed_filter: "all",

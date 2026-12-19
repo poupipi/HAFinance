@@ -2652,6 +2652,8 @@ def delete_real_estate(asset_id: int) -> dict[str, Any]:
 @app.get("/api/analytics")
 def get_analytics(
     period: str = Query("12m"),  # "6m", "12m", "24m", "all", or "YYYY"
+    date_from: str | None = None,
+    date_to: str | None = None,
     account_id: int | None = None,
     exclude_transfers: bool = Query(True),
     exclude_investments: bool = Query(False),
@@ -2668,8 +2670,20 @@ def get_analytics(
     if exclude_investments:
         clauses.append("COALESCE(c.kind, 'expense') != 'investment'")
 
+    df = (date_from or "").strip()[:10]
+    dt = (date_to or "").strip()[:10]
+    has_custom_range = False
+    if len(df) == 10 and df[4] == "-" and df[7] == "-":
+        clauses.append("t.booking_date >= ?")
+        params.append(df)
+        has_custom_range = True
+    if len(dt) == 10 and dt[4] == "-" and dt[7] == "-":
+        clauses.append("t.booking_date <= ?")
+        params.append(dt)
+        has_custom_range = True
+
     p = (period or "12m").strip().lower()
-    if len(p) == 4 and p.isdigit():
+    if not has_custom_range and len(p) == 4 and p.isdigit():
         clauses.append("substr(t.booking_date, 1, 4) = ?")
         params.append(p)
 
@@ -2711,7 +2725,9 @@ def get_analytics(
     fixed_monthly_threshold = rec_svc.get_active_monthly_threshold()
 
     all_months = sorted({r["month"] for r in raw_txs if r["month"]})
-    if p in ("6m", "12m", "24m"):
+    if has_custom_range:
+        selected_months = all_months
+    elif p in ("6m", "12m", "24m"):
         limit_m = int(p[:-1])
         selected_months = all_months[-limit_m:]
     else:
@@ -2729,14 +2745,14 @@ def get_analytics(
     fixed_inc_total = round(sum(float(r["amount"]) for r in in_period if float(r["amount"]) > 0 and r["id"] in fixed_map), 2)
     var_inc_total = round(sum(float(r["amount"]) for r in in_period if float(r["amount"]) > 0 and r["id"] not in fixed_map), 2)
 
-    def build_series(direction: str) -> dict[str, Any]:
+    def build_series(direction: str, series_mode: str = mode) -> dict[str, Any]:
         dir_rows = [
             r for r in in_period
             if (float(r["amount"]) < 0 if direction == "expense" else float(r["amount"]) > 0)
         ]
-        if mode == "fixed_only":
+        if series_mode == "fixed_only":
             dir_rows = [r for r in dir_rows if r["id"] in fixed_map]
-        elif mode == "variable_only":
+        elif series_mode == "variable_only":
             dir_rows = [r for r in dir_rows if r["id"] not in fixed_map]
 
         cat_totals: dict[str, dict[str, Any]] = {}
@@ -2744,7 +2760,7 @@ def get_analytics(
 
         for r in dir_rows:
             is_fixed = r["id"] in fixed_map
-            if mode == "fixed_vs_variable":
+            if series_mode == "fixed_vs_variable":
                 if direction == "expense":
                     cname = "🔁 Coûts fixes (Abonnements)" if is_fixed else "🛒 Dépenses variables"
                     ccolor = "#6366f1" if is_fixed else "#f59e0b"
@@ -2765,7 +2781,7 @@ def get_analytics(
                     "category_id": cid,
                     "name": cname,
                     "color": ccolor,
-                    "fixed_filter": f_mode if mode != "category" else "all",
+                    "fixed_filter": f_mode if series_mode != "category" else "all",
                     "total": 0.0,
                 }
             cat_totals[cname]["total"] = round(cat_totals[cname]["total"] + val, 2)
@@ -2782,7 +2798,7 @@ def get_analytics(
                 }
             month_bucket[mk]["amount"] = round(month_bucket[mk]["amount"] + val, 2)
 
-        if mode == "fixed_vs_variable":
+        if series_mode == "fixed_vs_variable":
             sorted_cats = sorted(cat_totals.values(), key=lambda x: 0 if x["fixed_filter"] == "fixed" else 1)
         else:
             sorted_cats = sorted(cat_totals.values(), key=lambda x: x["total"], reverse=True)
@@ -2809,6 +2825,7 @@ def get_analytics(
         }
 
     expenses = build_series("expense")
+    expenses_by_category = expenses if mode == "category" else build_series("expense", "category")
     income = build_series("income")
     n_months = max(1, len(selected_months))
     net_savings = round(income["total"] - expenses["total"], 2)
@@ -2816,10 +2833,13 @@ def get_analytics(
 
     return {
         "period": period,
+        "date_from": df if has_custom_range and df else None,
+        "date_to": dt if has_custom_range and dt else None,
         "mode": mode,
         "months": selected_months,
         "available_years": available_years,
         "expenses": expenses,
+        "expenses_by_category": expenses_by_category,
         "income": income,
         "summary": {
             "total_income": income["total"],
