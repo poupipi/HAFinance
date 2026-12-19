@@ -228,7 +228,7 @@ async function renderRecurring() {
           return `
         <tr>
           <td>
-            <div style="font-weight:600;">${esc(p.name)}</div>
+            <input type="text" class="rec-prop-name" data-idx="${idx}" value="${esc(p.name)}" style="font-weight:600;padding:4px 8px;margin-bottom:4px;" />
             <div class="muted" style="font-size:0.76rem;">
               ${p.occurrences} fois • Dernier : ${esc(p.last_date)} • Prochain : ${esc(p.next_expected_date)}
             </div>
@@ -353,12 +353,13 @@ async function renderRecurring() {
     btn.addEventListener("click", async () => {
       const idx = Number(btn.dataset.idx);
       const p = data.proposals[idx];
+      const customName = document.querySelector(`.rec-prop-name[data-idx="${idx}"]`)?.value?.trim() || p.name;
       const freq = document.querySelector(`.rec-prop-freq[data-idx="${idx}"]`).value;
       const catId = Number(document.querySelector(`.rec-prop-cat[data-idx="${idx}"]`).value);
       const createRule = Boolean(document.querySelector(`.rec-prop-rule[data-idx="${idx}"]`)?.checked);
       try {
         const res = await api.recurringConfirm({
-          name: p.name,
+          name: customName,
           match_pattern: p.match_pattern,
           frequency: freq,
           expected_amount: p.expected_amount,
@@ -370,7 +371,7 @@ async function renderRecurring() {
           create_rule: createRule,
         });
         toast(
-          `"${p.name}" confirmé (${freqLabel(freq)}) — ${res.categorized_transactions} op. classée(s)${res.rule_created ? " + règle créée" : ""} !`,
+          `"${customName}" confirmé (${freqLabel(freq)}) — ${res.categorized_transactions} op. classée(s)${res.rule_created ? " + règle créée" : ""} !`,
           "success"
         );
         renderRecurring();

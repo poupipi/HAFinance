@@ -533,5 +533,46 @@ def test_recurring_weekly_monthly_yearly_and_confirm(tmp_path: Path, monkeypatch
         assert len(ov2["proposals"]) == 1  # only monthly left
 
 
+def test_recurring_splits_same_merchant_multi_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """E.ON Electricity (100€) and E.ON Gas (143€) must be detected as 2 separate monthly contracts, not 121.50€."""
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "eon_test.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        c = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 3000, '2026-12-01T00:00:00Z')"
+        )
+        acc_id = c.lastrowid
+        rows = [
+            ("e1", "2026-09-02", -100.00, "E.ON Energie Deutschland", "Abschlag Strom Vertrag 111"),
+            ("e2", "2026-10-02", -100.00, "E.ON Energie Deutschland", "Abschlag Strom Vertrag 111"),
+            ("e3", "2026-11-02", -100.00, "E.ON Energie Deutschland", "Abschlag Strom Vertrag 111"),
+            ("g1", "2026-09-02", -143.00, "E.ON Energie Deutschland", "Abschlag Gas Vertrag 222"),
+            ("g2", "2026-10-02", -143.00, "E.ON Energie Deutschland", "Abschlag Gas Vertrag 222"),
+            ("g3", "2026-11-02", -143.00, "E.ON Energie Deutschland", "Abschlag Gas Vertrag 222"),
+        ]
+        for h, dt, amt, cp, desc in rows:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, 'BOOK', '2026-12-01T00:00:00Z')",
+                (acc_id, h, dt, amt, cp, desc, uncat_id),
+            )
+
+    with TestClient(main_mod.app) as client:
+        ov = client.get("/api/recurring").json()
+        assert len(ov["proposals"]) == 2
+        amounts = sorted(p["expected_amount"] for p in ov["proposals"])
+        assert amounts == [100.0, 143.0]
+        names = " ".join(p["name"] for p in ov["proposals"])
+        assert "Strom" in names and "Gas" in names
+        assert all(p["suggested_category_name"] == "Énergie & Charges" for p in ov["proposals"])
+
+
+
 
 

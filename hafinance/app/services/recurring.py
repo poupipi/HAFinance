@@ -6,8 +6,9 @@ Detects:
 - quarterly (trimestriel, ~91 days)
 - yearly (annuel, ~365 days)
 
-Proposes candidates with suggested classification for user confirmation,
-persists confirmed/ignored items, and optionally applies the category + creates a rule.
+Supports multiple distinct contracts at the same merchant (e.g. E.ON Electricity 100€
+and E.ON Gas 143€, or multiple insurance policies at Allianz) via amount sub-clustering
+and distinguishing-keyword extraction.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ FREQUENCY_DAYS = {
 RECURRING_CATEGORY_HINTS: list[tuple[tuple[str, ...], str]] = [
     (("netflix", "spotify", "disney", "telekom", "vodafone", "o2", "1&1", "apple.com", "icloud", "openai", "youtube", "prime", "mobilfunk", "internet"), "Télécom & Abonnements"),
     (("allianz", "huk", "axa", "ergo", "adac", "techniker", "aok", "barmer", "versicherung", "haftpflicht", "hausrat", "mutuelle"), "Assurances & Santé"),
-    (("vattenfall", "e.on", "enbw", "stadtwerke", "strom", "gas", "edf", "engie", "wasser", "heizung"), "Énergie & Charges"),
+    (("vattenfall", "e.on", "e on", "eon", "enbw", "stadtwerke", "strom", "gas", "edf", "engie", "wasser", "heizung"), "Énergie & Charges"),
     (("miete", "hausgeld", "baufinanzierung", "darlehen", "kredit", "hypothek", "weg", "loyer"), "Logement & Crédit"),
     (("rundfunk", "gez", "finanzamt", "steuer", "grundsteuer", "impot"), "Impôts & Taxes"),
     (("db vertrieb", "deutschlandticket", "bvg", "mvg", "sncf", "bahn", "parkhaus"), "Transports & Mobilité"),
@@ -46,11 +47,17 @@ RECURRING_CATEGORY_HINTS: list[tuple[tuple[str, ...], str]] = [
     (("sparplan", "direkt-depot", "wertpapier", "trade republic", "scalable"), "Épargne & Investissement"),
 ]
 
+# Meaningful domain words we prefer when naming split contracts from descriptions
+PREFERRED_CONTRACT_WORDS = (
+    "strom", "gas", "wärme", "waerme", "wasser", "heizung", "electricite", "électricité", "gaz",
+    "mobilfunk", "internet", "festnetz", "glasfaser", "dsl", "icloud", "music", "tv",
+    "kfz", "auto", "hausrat", "haftpflicht", "rechtsschutz", "wohngebäude", "kranken", "leben",
+)
+
 
 def normalize_merchant_key(counterparty: str, description: str = "") -> str:
     raw = (counterparty or "").strip() or (description or "").strip()
     s = raw.lower()
-    # Remove dates, IBAN fragments, long numbers, punctuation
     s = re.sub(r"\b\d{2}[./-]\d{2}[./-]\d{2,4}\b", " ", s)
     s = re.sub(r"\d+", " ", s)
     s = re.sub(r"[^a-zäöüßéèêàâôûîç\s&-]", " ", s)
@@ -60,6 +67,74 @@ def normalize_merchant_key(counterparty: str, description: str = "") -> str:
 
 def compute_monthly_equivalent(amount: float, frequency: str) -> float:
     return round(abs(amount) * FREQUENCY_FACTORS.get(frequency, 1.0), 2)
+
+
+def cluster_by_amount(items: list[dict[str, Any]], tolerance_pct: float = 0.15) -> list[list[dict[str, Any]]]:
+    """Split a merchant's transactions into distinct amount clusters (separate contracts).
+
+    Example: E.ON [100, 100, 100, 143, 143, 143] -> [[100, 100, 100], [143, 143, 143]].
+    Small tariff adjustments (<= 15%, e.g. 100 -> 108) stay in the same contract cluster.
+    """
+    sorted_items = sorted(items, key=lambda x: abs(float(x["amount"])))
+    clusters: list[list[dict[str, Any]]] = []
+    for it in sorted_items:
+        amt = abs(float(it["amount"]))
+        if amt <= 0:
+            continue
+        placed = False
+        for cl in clusters:
+            med = statistics.median(abs(float(x["amount"])) for x in cl)
+            # Allow ±15% or ±1.50€ for tiny subscriptions
+            if abs(amt - med) <= max(1.5, med * tolerance_pct):
+                cl.append(it)
+                placed = True
+                break
+        if not placed:
+            clusters.append([it])
+
+    # Sort transactions inside each cluster chronologically
+    for cl in clusters:
+        cl.sort(key=lambda x: x["booking_date"])
+    return clusters
+
+
+def extract_distinguishing_label(cluster: list[dict[str, Any]], other_clusters: list[list[dict[str, Any]]]) -> str:
+    """Find a distinguishing keyword (like 'Strom' vs 'Gas') between sibling contracts at the same merchant."""
+    this_text = " ".join((x.get("description") or "").lower() for x in cluster)
+    other_text = " ".join(
+        (x.get("description") or "").lower() for oc in other_clusters for x in oc
+    )
+
+    for kw in PREFERRED_CONTRACT_WORDS:
+        if kw in this_text and kw not in other_text:
+            return kw.capitalize()
+
+    # Fallback: distinctive word appearing in >=50% of this cluster's descriptions and absent from others
+    def words_of(text: str) -> set[str]:
+        return {w for w in re.findall(r"[a-zäöüßéèêàâôûîç]{4,}", text.lower()) if w not in ("sepa", "lastschrift", "abschlag", "vertrag", "kunden", "monat", "gmbh", "deutschland")}
+
+    other_words = words_of(other_text)
+    counts: Counter[str] = Counter()
+    for x in cluster:
+        for w in words_of(x.get("description") or ""):
+            if w not in other_words:
+                counts[w] += 1
+    if counts:
+        top_word, cnt = counts.most_common(1)[0]
+        if cnt >= max(2, len(cluster) // 2):
+            return top_word.capitalize()
+    return ""
+
+
+def parse_match_pattern(pattern: str) -> tuple[str, float | None]:
+    """Parse 'merchant::100.00' -> ('merchant', 100.0) or 'merchant' -> ('merchant', None)."""
+    if "::" in pattern:
+        base, raw_amt = pattern.rsplit("::", 1)
+        try:
+            return base.strip().lower(), float(raw_amt)
+        except ValueError:
+            return pattern.strip().lower(), None
+    return pattern.strip().lower(), None
 
 
 def classify_cadence(dates: list[date]) -> tuple[str, float] | None:
@@ -73,14 +148,14 @@ def classify_cadence(dates: list[date]) -> tuple[str, float] | None:
 
     med = statistics.median(deltas)
 
-    # Weekly: needs >= 3 occurrences to avoid random 1-week grocery coincidence
+    # Weekly: needs >= 3 occurrences
     if 5 <= med <= 9 and len(unique_dates) >= 3:
         good = sum(1 for d in deltas if 4 <= d <= 11)
         ratio = good / len(deltas)
         if ratio >= 0.6:
             return ("weekly", ratio)
 
-    # Monthly: ~25..35 days, at least 2 distinct months
+    # Monthly: ~24..37 days, at least 2 distinct months
     if 24 <= med <= 37:
         months = {(d.year, d.month) for d in unique_dates}
         good = sum(1 for d in deltas if 20 <= d <= 42)
@@ -88,7 +163,7 @@ def classify_cadence(dates: list[date]) -> tuple[str, float] | None:
         if len(months) >= 2 and ratio >= 0.6:
             return ("monthly", ratio)
 
-    # Quarterly: ~80..105 days
+    # Quarterly: ~78..108 days
     if 78 <= med <= 108:
         good = sum(1 for d in deltas if 70 <= d <= 115)
         ratio = good / len(deltas)
@@ -114,17 +189,14 @@ def suggest_recurring_category(
     cat_name_to_id: dict[str, int],
     categorizer: CategorizerService,
 ) -> int | None:
-    # 1. If transactions already have a non-default majority category, keep it
     valid_existing = [cid for cid in existing_cat_ids if cid is not None and cid != uncat_id]
     if valid_existing:
         return Counter(valid_existing).most_common(1)[0][0]
 
-    # 2. Try user's custom rules
     rule_cat = categorizer.match_category_id(merchant, description, -10.0)
     if rule_cat and rule_cat != uncat_id:
         return rule_cat
 
-    # 3. Try recurring-specific keyword hints
     combined = f"{merchant} {description}".lower()
     for keywords, cat_name in RECURRING_CATEGORY_HINTS:
         if any(kw in combined for kw in keywords) and cat_name in cat_name_to_id:
@@ -152,6 +224,31 @@ class RecurringService:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _is_cluster_covered_by_saved(
+        merchant_key: str,
+        med_amount: float,
+        saved_rows: list[dict[str, Any]],
+    ) -> bool:
+        for row in saved_rows:
+            base, target_amt = parse_match_pattern(row["match_pattern"])
+            if not base:
+                continue
+            name_match = base == merchant_key or base in merchant_key or merchant_key in base
+            if not name_match:
+                continue
+            if target_amt is None:
+                # Legacy/merchant-wide pattern covers all amounts if expected_amount is close or ignored
+                if row["status"] == "ignored":
+                    return True
+                exp = abs(float(row.get("expected_amount") or 0.0))
+                if exp == 0 or abs(med_amount - exp) <= max(2.0, exp * 0.20):
+                    return True
+            else:
+                if abs(med_amount - target_amt) <= max(2.0, target_amt * 0.20):
+                    return True
+        return False
+
     def get_overview(self) -> dict[str, Any]:
         """Return confirmed recurring items, newly detected proposals, ignored items, and totals."""
         txs = self._load_debit_transactions()
@@ -176,9 +273,6 @@ class RecurringService:
         cat_name_to_id = {c["name"]: c["id"] for c in categories}
         uncat_id = cat_name_to_id.get("Non catégorisé")
 
-        saved_by_pattern = {r["match_pattern"].lower(): r for r in saved_rows}
-
-        # Group transactions by normalized merchant key
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for tx in txs:
             key = normalize_merchant_key(tx["counterparty"], tx["description"])
@@ -186,18 +280,22 @@ class RecurringService:
                 continue
             grouped[key].append(tx)
 
-        # Refresh live stats (last_date, occurrences, next_expected_date) on confirmed items
+        # Refresh live stats on confirmed items (respecting amount bucket when split!)
         confirmed: list[dict[str, Any]] = []
         ignored: list[dict[str, Any]] = []
         for item in saved_rows:
             if item["status"] == "ignored":
                 ignored.append(item)
                 continue
-            pat = item["match_pattern"].lower()
-            # Match either exact normalized key or substring in counterparty/description
-            matched = grouped.get(pat) or [
-                t for t in txs if pat in f"{t['counterparty']} {t['description']}".lower()
+            base_pat, target_amt = parse_match_pattern(item["match_pattern"])
+            matched = grouped.get(base_pat) or [
+                t for t in txs if base_pat in f"{t['counterparty']} {t['description']}".lower()
             ]
+            if target_amt is not None:
+                matched = [
+                    t for t in matched
+                    if abs(abs(float(t["amount"])) - target_amt) <= max(2.0, target_amt * 0.20)
+                ]
             if matched:
                 last_d = matched[-1]["booking_date"][:10]
                 item["last_date"] = last_d
@@ -209,72 +307,79 @@ class RecurringService:
                     pass
             confirmed.append(item)
 
-        # Detect new proposals not yet in saved_by_pattern
+        # Detect proposals per (merchant, amount-cluster) so separate contracts never get averaged together!
         proposals: list[dict[str, Any]] = []
-        for key, items in grouped.items():
-            if key in saved_by_pattern:
-                continue
-            # Also skip if any confirmed/ignored pattern already matches this merchant
-            if any(pat in key or key in pat for pat in saved_by_pattern):
-                continue
-
-            dates = []
-            for it in items:
-                try:
-                    dates.append(date.fromisoformat(it["booking_date"][:10]))
-                except ValueError:
+        for key, merchant_items in grouped.items():
+            raw_clusters = cluster_by_amount(merchant_items, tolerance_pct=0.15)
+            # Keep only clusters with >= 2 transactions that actually form a periodic cadence
+            valid_clusters: list[tuple[list[dict[str, Any]], str, float, float]] = []
+            for cl in raw_clusters:
+                if len(cl) < 2:
                     continue
-            cadence = classify_cadence(dates)
-            if not cadence:
-                continue
-            freq, interval_score = cadence
+                dates = []
+                for it in cl:
+                    try:
+                        dates.append(date.fromisoformat(it["booking_date"][:10]))
+                    except ValueError:
+                        continue
+                cadence = classify_cadence(dates)
+                if not cadence:
+                    continue
+                freq, interval_score = cadence
+                med_amt = round(statistics.median(abs(float(it["amount"])) for it in cl), 2)
+                if med_amt <= 0:
+                    continue
+                valid_clusters.append((cl, freq, interval_score, med_amt))
 
-            amounts = [abs(float(it["amount"])) for it in items]
-            med_amt = statistics.median(amounts)
-            if med_amt <= 0:
-                continue
+            is_multi_contract = len(valid_clusters) > 1
+            for cl_idx, (cl, freq, interval_score, med_amt) in enumerate(valid_clusters):
+                if self._is_cluster_covered_by_saved(key, med_amt, saved_rows):
+                    continue
 
-            # Amount consistency check (allow up to 35% variance for utilities/bills)
-            within_tol = sum(1 for a in amounts if abs(a - med_amt) / med_amt <= 0.35)
-            amt_score = within_tol / len(amounts)
-            if amt_score < 0.6:
-                continue
+                latest = cl[-1]
+                dates = [date.fromisoformat(it["booking_date"][:10]) for it in cl]
+                last_d_obj = max(dates)
+                next_d_obj = last_d_obj + timedelta(days=FREQUENCY_DAYS[freq])
+                base_name = (latest["counterparty"] or latest["description"] or key).strip()[:60]
 
-            latest = items[-1]
-            last_d_obj = max(dates)
-            next_d_obj = last_d_obj + timedelta(days=FREQUENCY_DAYS[freq])
-            display_name = (latest["counterparty"] or latest["description"] or key).strip()[:70]
+                if is_multi_contract:
+                    others = [vc[0] for i, vc in enumerate(valid_clusters) if i != cl_idx]
+                    dist = extract_distinguishing_label(cl, others)
+                    display_name = f"{base_name} ({dist})" if dist else f"{base_name} (~{med_amt:.0f} €)"
+                    match_pattern = f"{key}::{med_amt:.2f}"
+                else:
+                    display_name = base_name
+                    match_pattern = key
 
-            sugg_cat_id = suggest_recurring_category(
-                latest["counterparty"] or "",
-                latest["description"] or "",
-                [it["category_id"] for it in items],
-                uncat_id,
-                cat_name_to_id,
-                categorizer,
-            )
-            cat_info = cat_by_id.get(sugg_cat_id) or {"id": uncat_id, "name": "Non catégorisé", "color": "#64748b"}
+                sugg_cat_id = suggest_recurring_category(
+                    latest["counterparty"] or "",
+                    latest["description"] or "",
+                    [it["category_id"] for it in cl],
+                    uncat_id,
+                    cat_name_to_id,
+                    categorizer,
+                )
+                cat_info = cat_by_id.get(sugg_cat_id) or {"id": uncat_id, "name": "Non catégorisé", "color": "#64748b"}
+                confidence = "high" if (interval_score >= 0.8 and len(cl) >= 3) else "medium"
+                monthly_eq = compute_monthly_equivalent(med_amt, freq)
 
-            confidence = "high" if (interval_score >= 0.8 and amt_score >= 0.85 and len(items) >= 3) else "medium"
-            monthly_eq = compute_monthly_equivalent(med_amt, freq)
-
-            proposals.append(
-                {
-                    "name": display_name,
-                    "match_pattern": key,
-                    "frequency": freq,
-                    "expected_amount": round(med_amt, 2),
-                    "monthly_equivalent": monthly_eq,
-                    "occurrences": len(items),
-                    "last_date": last_d_obj.isoformat(),
-                    "next_expected_date": next_d_obj.isoformat(),
-                    "confidence": confidence,
-                    "suggested_category_id": cat_info["id"],
-                    "suggested_category_name": cat_info["name"],
-                    "suggested_category_color": cat_info["color"],
-                    "tx_ids": [it["id"] for it in items],
-                }
-            )
+                proposals.append(
+                    {
+                        "name": display_name,
+                        "match_pattern": match_pattern,
+                        "frequency": freq,
+                        "expected_amount": med_amt,
+                        "monthly_equivalent": monthly_eq,
+                        "occurrences": len(cl),
+                        "last_date": last_d_obj.isoformat(),
+                        "next_expected_date": next_d_obj.isoformat(),
+                        "confidence": confidence,
+                        "suggested_category_id": cat_info["id"],
+                        "suggested_category_name": cat_info["name"],
+                        "suggested_category_color": cat_info["color"],
+                        "tx_ids": [it["id"] for it in cl],
+                    }
+                )
 
         proposals.sort(key=lambda p: (p["confidence"] != "high", -p["monthly_equivalent"]))
 
@@ -283,7 +388,7 @@ class RecurringService:
 
         return {
             "confirmed": confirmed,
-            "proposals": proposals[:40],
+            "proposals": proposals[:50],
             "ignored": ignored,
             "summary": {
                 "confirmed_count": len(confirmed),
@@ -308,6 +413,7 @@ class RecurringService:
         notes: str = "",
     ) -> dict[str, Any]:
         pat = match_pattern.strip().lower()
+        base_pat, _ = parse_match_pattern(pat)
         monthly_eq = compute_monthly_equivalent(expected_amount, frequency)
         next_date = None
         if last_date:
@@ -357,7 +463,6 @@ class RecurringService:
                 ),
             )
 
-            # Classify past matching transactions
             if apply_category and category_id:
                 if tx_ids:
                     for tid in tx_ids:
@@ -367,7 +472,7 @@ class RecurringService:
                         )
                         categorized_tx += cur.rowcount
                 else:
-                    like = f"%{pat}%"
+                    like = f"%{base_pat}%"
                     cur = conn.execute(
                         "UPDATE transactions SET category_id = ? "
                         "WHERE LOWER(counterparty) LIKE ? OR LOWER(description) LIKE ?",
@@ -375,11 +480,10 @@ class RecurringService:
                     )
                     categorized_tx += cur.rowcount
 
-            # Optionally save a reusable categorization rule
-            if create_rule and category_id and len(pat) >= 3:
+            if create_rule and category_id and len(base_pat) >= 3:
                 exists = conn.execute(
                     "SELECT id FROM categorization_rules WHERE LOWER(pattern) = ?",
-                    (pat,),
+                    (base_pat,),
                 ).fetchone()
                 if not exists:
                     conn.execute(
@@ -388,7 +492,7 @@ class RecurringService:
                             (name, pattern, match_field, category_id, priority, is_regex, enabled)
                         VALUES (?, ?, 'any', ?, 25, 0, 1)
                         """,
-                        (f"Abo: {name.strip()[:45]}", pat, int(category_id)),
+                        (f"Abo: {name.strip()[:45]}", base_pat, int(category_id)),
                     )
                     rule_created = True
 
