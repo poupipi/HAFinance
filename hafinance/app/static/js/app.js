@@ -1,12 +1,18 @@
 import { api } from "./api.js";
-import { fmtEur, renderAmortizationChart, renderCashflowChart, renderDonutChart } from "./charts.js";
+import { fmtEur, renderAmortizationChart, renderCashflowChart, renderDonutChart, renderStackedBarChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
   categories: [],
   accounts: [],
   recurringMonths: 12,
-  txViewMode: "list", // "list" | "categories"
+  analyticsFilters: {
+    period: "12m",
+    account_id: "",
+    exclude_transfers: true,
+    exclude_investments: false,
+  },
+  txViewMode: "list", // "list" | "categories" | "duplicates"
   txFilters: {
     account_id: "",
     category_id: "",
@@ -23,7 +29,8 @@ const state = {
 
 const TAB_META = {
   dashboard: ["Vue globale", "Patrimoine net unifié : DKB • ING ETF & Crédit • Société Générale CTO"],
-  transactions: ["Transactions & Budget", "Comptes courants DKB, filtres et catégorisation"],
+  transactions: ["Transactions & Budget", "Comptes courants DKB, filtres, catégories et doublons"],
+  analytics: ["Analyse Dépenses & Revenus", "Graphiques en barres empilées par catégorie et taux d'épargne"],
   recurring: ["Abonnements & Dépenses récurrentes", "Détection hebdomadaire, mensuelle, trimestrielle et annuelle avec confirmation"],
   investments: ["Investissements", "ING Direkt-Depot (ETF) & Société Générale Compte-Titres"],
   loans: ["Crédit Immobilier", "Suivi d'amortissement ING Baufinanzierung & Sondertilgungen"],
@@ -834,7 +841,7 @@ async function renderTransactions() {
         </select>
         <div style="display:flex;gap:6px;flex:0 0 auto;">
           <button class="btn btn-sm" id="btn-tx-filter">Filtrer</button>
-          <button class="btn btn-ghost btn-sm" id="btn-tx-reset" title="Réinitialiser tous les filtres">↺</button>
+          <button class="btn btn-secondary btn-sm" id="btn-tx-reset">↺ Réinitialiser filtres</button>
         </div>
       </div>
 
@@ -971,6 +978,169 @@ async function renderTransactions() {
       const txId = e.target.dataset.txId;
       await api.updateTxCategory(txId, e.target.value);
       toast("Catégorie mise à jour.", "success");
+    });
+  });
+}
+
+// ------------------------------------------------------------------
+// TAB 2C: ANALYTICS (STACKED BAR CHARTS BY CATEGORY)
+// ------------------------------------------------------------------
+async function renderAnalytics() {
+  const root = document.getElementById("view-root");
+  const actions = document.getElementById("topbar-actions");
+  actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-an-reset">↺ Réinitialiser filtres</button>`;
+  document.getElementById("btn-an-reset")?.addEventListener("click", () => {
+    state.analyticsFilters = { period: "12m", account_id: "", exclude_transfers: true, exclude_investments: false };
+    renderAnalytics();
+  });
+
+  const [data, accounts] = await Promise.all([api.analytics(state.analyticsFilters), api.accounts()]);
+  const f = state.analyticsFilters;
+  const s = data.summary;
+
+  const yearOpts = (data.available_years || [])
+    .map((y) => `<option value="${esc(y)}" ${f.period === y ? "selected" : ""}>Année ${esc(y)}</option>`)
+    .join("");
+  const accOpts = accounts
+    .filter((a) => a.account_type === "checking" || a.account_type === "savings")
+    .map((a) => `<option value="${a.id}" ${String(a.id) === String(f.account_id) ? "selected" : ""}>${esc(a.name)}</option>`)
+    .join("");
+
+  const renderCategoryTable = (cats, direction) => {
+    if (!cats.length) return `<div class="muted" style="padding:14px;">Aucune catégorie sur cette période.</div>`;
+    return `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Catégorie</th><th class="num">Part</th><th class="num">Moyenne / mois</th><th class="num">Total période</th><th></th></tr>
+          </thead>
+          <tbody>
+            ${cats
+              .map(
+                (c) => `
+              <tr>
+                <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
+                <td class="num muted">${c.pct}%</td>
+                <td class="num">${fmtEur(c.monthly_avg)}</td>
+                <td class="num ${direction === "income" ? "positive" : "negative"}" style="font-weight:700;">
+                  ${direction === "income" ? "+" : "-"}${fmtEur(c.total)}
+                </td>
+                <td class="num">
+                  <button class="btn btn-ghost btn-sm btn-an-drill" data-cat-id="${c.category_id ?? ""}" data-dir="${direction}" style="padding:2px 8px;font-size:0.75rem;">
+                    Voir →
+                  </button>
+                </td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>`;
+  };
+
+  root.innerHTML = `
+    <div class="card" style="margin-bottom:20px;">
+      <div class="filters-bar" style="margin-bottom:0;align-items:center;">
+        <select id="an-period">
+          <option value="6m" ${f.period === "6m" ? "selected" : ""}>6 derniers mois</option>
+          <option value="12m" ${f.period === "12m" ? "selected" : ""}>12 derniers mois</option>
+          <option value="24m" ${f.period === "24m" ? "selected" : ""}>24 derniers mois</option>
+          <option value="all" ${f.period === "all" ? "selected" : ""}>Tout l'historique</option>
+          ${yearOpts ? `<optgroup label="Par année">${yearOpts}</optgroup>` : ""}
+        </select>
+        <select id="an-account">
+          <option value="">Tous les comptes courants</option>
+          ${accOpts}
+        </select>
+        <label style="display:flex;align-items:center;gap:7px;font-size:0.84rem;cursor:pointer;">
+          <input type="checkbox" id="an-ex-transfers" ${f.exclude_transfers ? "checked" : ""} style="width:auto;" />
+          Exclure virements internes
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;font-size:0.84rem;cursor:pointer;">
+          <input type="checkbox" id="an-ex-investments" ${f.exclude_investments ? "checked" : ""} style="width:auto;" />
+          Exclure épargne / investissements
+        </label>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">Revenus (${s.months_count} mois)</div>
+        <div class="kpi-value positive">+${fmtEur(s.total_income)}</div>
+        <div class="kpi-sub">Moy. ${fmtEur(s.avg_monthly_income)} / mois</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Dépenses (${s.months_count} mois)</div>
+        <div class="kpi-value negative">-${fmtEur(s.total_expenses)}</div>
+        <div class="kpi-sub">Moy. ${fmtEur(s.avg_monthly_expenses)} / mois</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Épargne nette (Revenus − Dépenses)</div>
+        <div class="kpi-value ${s.net_savings >= 0 ? "positive" : "negative"}">${s.net_savings >= 0 ? "+" : ""}${fmtEur(s.net_savings)}</div>
+        <div class="kpi-sub">Moy. ${fmtEur(s.net_savings / Math.max(1, s.months_count))} / mois</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Taux d'épargne</div>
+        <div class="kpi-value ${s.savings_rate_pct >= 0 ? "positive" : "negative"}">${s.savings_rate_pct} %</div>
+        <div class="kpi-sub">Sur la période sélectionnée</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h2>📉 Dépenses mensuelles par catégorie (Stacked Bar)</h2>
+        <strong class="negative">-${fmtEur(data.expenses.total)}</strong>
+      </div>
+      ${renderStackedBarChart(data.expenses, "Aucune dépense sur cette période.")}
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header">
+        <h2>📈 Revenus mensuels par catégorie (Stacked Bar)</h2>
+        <strong class="positive">+${fmtEur(data.income.total)}</strong>
+      </div>
+      ${renderStackedBarChart(data.income, "Aucun revenu sur cette période.")}
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-header"><h3>Détail des dépenses par catégorie</h3></div>
+        ${renderCategoryTable(data.expenses.categories, "expense")}
+      </div>
+      <div class="card">
+        <div class="section-header"><h3>Détail des revenus par catégorie</h3></div>
+        ${renderCategoryTable(data.income.categories, "income")}
+      </div>
+    </div>
+  `;
+
+  const refresh = () => {
+    state.analyticsFilters.period = document.getElementById("an-period").value;
+    state.analyticsFilters.account_id = document.getElementById("an-account").value;
+    state.analyticsFilters.exclude_transfers = document.getElementById("an-ex-transfers").checked;
+    state.analyticsFilters.exclude_investments = document.getElementById("an-ex-investments").checked;
+    renderAnalytics();
+  };
+  ["an-period", "an-account", "an-ex-transfers", "an-ex-investments"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", refresh);
+  });
+
+  document.querySelectorAll(".btn-an-drill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.txFilters = {
+        account_id: state.analyticsFilters.account_id,
+        category_id: btn.dataset.catId,
+        period: /^\d{4}$/.test(state.analyticsFilters.period) ? state.analyticsFilters.period : "",
+        search: "",
+        direction: btn.dataset.dir,
+        min_amount: "",
+        max_amount: "",
+        sort: "date_desc",
+        limit: 100,
+        offset: 0,
+      };
+      state.txViewMode = "list";
+      switchTab("transactions");
     });
   });
 }
@@ -2302,6 +2472,7 @@ async function renderCurrentTab() {
   try {
     if (state.tab === "dashboard") await renderDashboard();
     else if (state.tab === "transactions") await renderTransactions();
+    else if (state.tab === "analytics") await renderAnalytics();
     else if (state.tab === "recurring") await renderRecurring();
     else if (state.tab === "investments") await renderInvestments();
     else if (state.tab === "loans") await renderLoans();

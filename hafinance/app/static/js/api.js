@@ -68,6 +68,13 @@ async function uploadFileChunked(file, target, meta = {}) {
 
 export const api = {
   dashboard: () => apiRequest("api/dashboard"),
+  analytics: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    return apiRequest(`api/analytics?${qs.toString()}`);
+  },
   accounts: () => apiRequest("api/accounts"),
   createAccount: (payload) => apiRequest("api/accounts", { method: "POST", body: payload }),
   deleteAccount: (id) => apiRequest(`api/accounts/${id}`, { method: "DELETE" }),

@@ -1632,6 +1632,137 @@ def delete_loan_event(event_id: int) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------
+# Analytics (Stacked Bar Charts by Category for Expenses & Income)
+# ------------------------------------------------------------------
+@app.get("/api/analytics")
+def get_analytics(
+    period: str = Query("12m"),  # "6m", "12m", "24m", "all", or "YYYY"
+    account_id: int | None = None,
+    exclude_transfers: bool = Query(True),
+    exclude_investments: bool = Query(False),
+) -> dict[str, Any]:
+    clauses = ["1=1"]
+    params: list[Any] = []
+
+    if account_id is not None:
+        clauses.append("t.account_id = ?")
+        params.append(account_id)
+    if exclude_transfers:
+        clauses.append("COALESCE(c.kind, 'expense') != 'transfer'")
+    if exclude_investments:
+        clauses.append("COALESCE(c.kind, 'expense') != 'investment'")
+
+    p = (period or "12m").strip().lower()
+    if len(p) == 4 and p.isdigit():
+        clauses.append("substr(t.booking_date, 1, 4) = ?")
+        params.append(p)
+
+    where_sql = " AND ".join(clauses)
+    with db.session() as conn:
+        available_years = [
+            r["y"]
+            for r in conn.execute(
+                "SELECT DISTINCT substr(booking_date, 1, 4) AS y FROM transactions ORDER BY y DESC"
+            ).fetchall()
+            if r["y"]
+        ]
+
+        rows = conn.execute(
+            f"""
+            SELECT
+                substr(t.booking_date, 1, 7) AS month,
+                t.category_id,
+                COALESCE(c.name, 'Non catégorisé') AS cat_name,
+                COALESCE(c.color, '#64748b') AS cat_color,
+                CASE WHEN t.amount < 0 THEN 'expense' ELSE 'income' END AS dir,
+                ROUND(SUM(ABS(t.amount)), 2) AS total
+            FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE {where_sql} AND t.amount != 0
+            GROUP BY month, t.category_id, cat_name, cat_color, dir
+            ORDER BY month ASC
+            """,
+            params,
+        ).fetchall()
+
+    all_months = sorted({r["month"] for r in rows if r["month"]})
+    if p in ("6m", "12m", "24m"):
+        limit_m = int(p[:-1])
+        selected_months = all_months[-limit_m:]
+    else:
+        selected_months = all_months
+    selected_set = set(selected_months)
+
+    def build_series(direction: str) -> dict[str, Any]:
+        filtered = [r for r in rows if r["dir"] == direction and r["month"] in selected_set]
+        cat_totals: dict[str, dict[str, Any]] = {}
+        by_month: dict[str, list[dict[str, Any]]] = {m: [] for m in selected_months}
+
+        for r in filtered:
+            cname = r["cat_name"]
+            if cname not in cat_totals:
+                cat_totals[cname] = {
+                    "category_id": r["category_id"],
+                    "name": cname,
+                    "color": r["cat_color"],
+                    "total": 0.0,
+                }
+            val = round(float(r["total"]), 2)
+            cat_totals[cname]["total"] = round(cat_totals[cname]["total"] + val, 2)
+            by_month[r["month"]].append(
+                {
+                    "category_id": r["category_id"],
+                    "name": cname,
+                    "color": r["cat_color"],
+                    "amount": val,
+                }
+            )
+
+        sorted_cats = sorted(cat_totals.values(), key=lambda x: x["total"], reverse=True)
+        cat_order = {c["name"]: idx for idx, c in enumerate(sorted_cats)}
+
+        bars = []
+        for m in selected_months:
+            segs = sorted(by_month[m], key=lambda s: cat_order.get(s["name"], 999))
+            m_total = round(sum(s["amount"] for s in segs), 2)
+            bars.append({"month": m, "total": m_total, "segments": segs})
+
+        grand_total = round(sum(b["total"] for b in bars), 2)
+        for c in sorted_cats:
+            c["pct"] = round((c["total"] / grand_total) * 100.0, 1) if grand_total > 0 else 0.0
+            c["monthly_avg"] = round(c["total"] / len(selected_months), 2) if selected_months else 0.0
+
+        return {
+            "total": grand_total,
+            "categories": sorted_cats,
+            "bars": bars,
+        }
+
+    expenses = build_series("expense")
+    income = build_series("income")
+    n_months = max(1, len(selected_months))
+    net_savings = round(income["total"] - expenses["total"], 2)
+    savings_rate = round((net_savings / income["total"]) * 100.0, 1) if income["total"] > 0 else 0.0
+
+    return {
+        "period": period,
+        "months": selected_months,
+        "available_years": available_years,
+        "expenses": expenses,
+        "income": income,
+        "summary": {
+            "total_income": income["total"],
+            "total_expenses": expenses["total"],
+            "net_savings": net_savings,
+            "savings_rate_pct": savings_rate,
+            "avg_monthly_income": round(income["total"] / n_months, 2),
+            "avg_monthly_expenses": round(expenses["total"] / n_months, 2),
+            "months_count": len(selected_months),
+        },
+    }
+
+
+# ------------------------------------------------------------------
 # Sync Logs & Demo Data Controls
 # ------------------------------------------------------------------
 @app.get("/api/sync-runs")

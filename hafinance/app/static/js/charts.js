@@ -169,3 +169,88 @@ export function renderAmortizationChart(yearly) {
     </svg>
   `;
 }
+
+export function renderStackedBarChart(series, emptyLabel = "Aucune donnée sur cette période.") {
+  const bars = series?.bars || [];
+  const cats = series?.categories || [];
+  if (!bars.length || !cats.length || (series?.total || 0) <= 0) {
+    return `<div class="muted" style="padding:36px;text-align:center;">${emptyLabel}</div>`;
+  }
+
+  const w = 780;
+  const h = 280;
+  const padL = 62;
+  const padR = 14;
+  const padT = 24;
+  const padB = 34;
+  const chartW = w - padL - padR;
+  const chartH = h - padT - padB;
+
+  const maxTotal = Math.max(100, ...bars.map((b) => b.total || 0));
+  const step = chartW / bars.length;
+  const barW = Math.max(10, Math.min(44, step * 0.66));
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (chartH / 4) * i;
+    const val = Math.round(maxTotal * (1 - i / 4));
+    const lbl = val >= 1000 ? `${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)} k€` : `${val} €`;
+    grid += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--text-muted)">${lbl}</text>`;
+  }
+
+  const showTopLabels = bars.length <= 15;
+  const xStep = Math.max(1, Math.ceil(bars.length / 12));
+
+  let rects = "";
+  bars.forEach((b, idx) => {
+    const cx = padL + idx * step + step / 2;
+    const x = cx - barW / 2;
+    let currentY = padT + chartH;
+
+    (b.segments || []).forEach((seg) => {
+      const segH = (seg.amount / maxTotal) * chartH;
+      if (segH <= 0.3) return;
+      currentY -= segH;
+      const pct = b.total > 0 ? ((seg.amount / b.total) * 100).toFixed(1) : "0";
+      rects += `
+        <rect x="${x.toFixed(1)}" y="${currentY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, segH).toFixed(1)}"
+          fill="${seg.color || "#3b82f6"}" stroke="var(--card)" stroke-width="0.7" rx="1.5">
+          <title>${b.month} • ${seg.name} : ${fmtEur(seg.amount)} (${pct}%)</title>
+        </rect>`;
+    });
+
+    if (showTopLabels && b.total > 0) {
+      const shortVal = b.total >= 1000 ? `${(b.total / 1000).toFixed(1)}k` : `${Math.round(b.total)}`;
+      rects += `<text x="${cx.toFixed(1)}" y="${Math.max(12, currentY - 5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--text-muted)">${shortVal}</text>`;
+    }
+
+    if (idx % xStep === 0 || idx === bars.length - 1) {
+      const shortMonth = bars.length > 12 ? b.month.slice(2) : b.month;
+      rects += `<text x="${cx.toFixed(1)}" y="${h - 10}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${shortMonth}</text>`;
+    }
+  });
+
+  const legend = cats
+    .slice(0, 14)
+    .map(
+      (c) => `
+      <span style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);font-size:0.78rem;">
+        <span class="dot" style="background:${c.color || "#3b82f6"}"></span>
+        <span>${c.name}</span>
+        <strong class="num">${fmtEur(c.total)}</strong>
+        <span class="muted">(${c.pct}%)</span>
+      </span>`
+    )
+    .join("");
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      ${grid}
+      ${rects}
+    </svg>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;">
+      ${legend}
+    </div>
+  `;
+}

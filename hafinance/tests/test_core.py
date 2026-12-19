@@ -180,6 +180,14 @@ def test_api_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert len(loans) == 1
         assert loans[0]["computed"]["current_balance"] < 310000.0
 
+        # Verify Analytics stacked bar endpoint on demo data
+        an = client.get("/api/analytics?period=12m").json()
+        assert len(an["months"]) >= 1
+        assert an["summary"]["total_income"] > 0
+        assert an["summary"]["total_expenses"] > 0
+        assert len(an["expenses"]["categories"]) > 0
+        assert len(an["expenses"]["bars"]) == len(an["months"])
+
         # Test PEM key validation via upload endpoint
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         pem = priv.private_bytes(
