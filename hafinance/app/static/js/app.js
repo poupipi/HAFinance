@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderCategoryTrendLineChart, renderDonutChart, renderGroupedStackedBarChart, renderLoanComparisonChart, renderMarketRatesChart, renderSecurityPriceChart } from "./charts.js";
+import { computeLinearRegression, fmtDate, fmtDateTime, fmtEur, fmtMonth, renderAmortizationChart, renderCashflowChart, renderCategoryTrendLineChart, renderDonutChart, renderGroupedStackedBarChart, renderLoanComparisonChart, renderMarketRatesChart, renderSecurityPriceChart } from "./charts.js";
 
 const state = {
   tab: "dashboard",
@@ -18,6 +18,8 @@ const state = {
   analyticsSelectedSeg: null, // { month, dir, catId, catName, catColor, fixedFilter, amount }
   analyticsTrend: {
     selectedCats: null, // null -> auto Top 5 most expensive categories
+    showTrend: true,
+    focusKey: null,
   },
   invFilters: {
     account_id: "",
@@ -1822,7 +1824,7 @@ async function renderAnalytics() {
       mode: "category",
     };
     state.analyticsSelectedSeg = null;
-    state.analyticsTrend = { selectedCats: null };
+    state.analyticsTrend = { selectedCats: null, showTrend: true, focusKey: null };
     renderAnalytics();
   });
 
@@ -2003,6 +2005,7 @@ async function renderAnalytics() {
           <div class="muted" style="font-size:0.8rem;">Suit la plage sélectionnée ci-dessus • Par défaut les 5 dépenses les plus coûteuses (clique sur une catégorie de dépense ou de revenu pour l'afficher/masquer)</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm ${state.analyticsTrend.showTrend ? "" : "btn-secondary"}" id="btn-trend-reg-toggle" title="Afficher/masquer la régression linéaire (auto pour 1-2 courbes, au survol pour 3+)">📐 Tendance</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-top5">Top 5 dépenses</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-add-inc">+ Revenus</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-trend-all">Toutes</button>
@@ -2196,16 +2199,33 @@ async function renderAnalytics() {
     loadSegmentPanel(state.analyticsSelectedSeg);
   }
 
+  // Precompute per-category linear regression slopes for pill micro-badges
+  const trendRegMap = new Map();
+  const buildSlopeMap = (dir, seriesObj) => {
+    const amtMap = new Map();
+    for (const bar of seriesObj?.bars || []) {
+      for (const seg of bar.segments || []) {
+        const k = `${bar.month}||${seg.name}`;
+        amtMap.set(k, (amtMap.get(k) || 0) + Number(seg.amount || 0));
+      }
+    }
+    for (const c of seriesObj?.categories || []) {
+      const pts = trendMonths.map((m) => ({ month: m, amount: amtMap.get(`${m}||${c.name}`) || 0 }));
+      trendRegMap.set(`${dir}::${c.name}`, computeLinearRegression(pts, true));
+    }
+  };
+  buildSlopeMap("expense", trendExpSeries);
+  buildSlopeMap("income", trendIncSeries);
+
   // Render & bind interactive category spending & income trend chart
-  const renderTrendWidget = () => {
+  const renderTrendChartOnly = () => {
     const chartBox = document.getElementById("an-trend-chart-wrap");
-    const pillsBox = document.getElementById("an-trend-cat-pills");
-    if (!chartBox || !pillsBox) return;
-
+    if (!chartBox) return;
     const sel = state.analyticsTrend.selectedCats || [];
-    const selSet = new Set(sel);
-    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendExpSeries, sel, trendIncSeries);
-
+    chartBox.innerHTML = renderCategoryTrendLineChart(trendMonths, trendExpSeries, sel, trendIncSeries, {
+      showTrend: state.analyticsTrend.showTrend,
+      focusKey: state.analyticsTrend.focusKey,
+    });
     chartBox.querySelectorAll(".an-trend-dot").forEach((dot) => {
       dot.addEventListener("click", () => {
         const cid = dot.dataset.catId;
@@ -2228,6 +2248,19 @@ async function renderAnalytics() {
         switchTab("transactions");
       });
     });
+  };
+
+  const renderTrendWidget = () => {
+    const pillsBox = document.getElementById("an-trend-cat-pills");
+    const regBtn = document.getElementById("btn-trend-reg-toggle");
+    if (regBtn) {
+      regBtn.className = `btn btn-sm ${state.analyticsTrend.showTrend ? "" : "btn-secondary"}`;
+    }
+    renderTrendChartOnly();
+    if (!pillsBox) return;
+
+    const sel = state.analyticsTrend.selectedCats || [];
+    const selSet = new Set(sel);
 
     const renderPillRow = (list, sign) =>
       list
@@ -2236,12 +2269,33 @@ async function renderAnalytics() {
           const bg = active ? hexToRgba(c.color, 0.2) : "var(--bg)";
           const border = active ? hexToRgba(c.color, 0.72) : "var(--border)";
           const borderStyle = c.dir === "income" ? "dashed" : "solid";
+          let microSlope = "";
+          if (active && state.analyticsTrend.showTrend) {
+            const reg = trendRegMap.get(c.key);
+            if (reg) {
+              const arrow = reg.slope > 1 ? "↗" : reg.slope < -1 ? "↘" : "→";
+              const sCls =
+                Math.abs(reg.slope) <= 1
+                  ? "muted"
+                  : c.dir === "expense"
+                  ? reg.slope > 0
+                    ? "negative"
+                    : "positive"
+                  : reg.slope > 0
+                  ? "positive"
+                  : "negative";
+              const rounded = Math.round(reg.slope);
+              microSlope = `<span class="${sCls}" style="font-size:0.72rem;font-weight:700;">${arrow}${Math.abs(rounded) > 0 ? ` ${rounded > 0 ? "+" : ""}${rounded}€/m` : ""}</span>`;
+            }
+          }
           return `
-            <button type="button" class="btn-trend-toggle" data-cat-key="${esc(c.key)}"
+            <button type="button" class="btn-trend-toggle" data-cat-key="${esc(c.key)}" data-active="${active ? "1" : "0"}"
+              title="${active && state.analyticsTrend.showTrend ? "Survoler pour afficher la droite de régression • Cliquer pour masquer" : "Cliquer pour afficher/masquer"}"
               style="cursor:pointer;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:${bg};border:1.5px ${borderStyle} ${border};color:var(--text);font-size:0.78rem;opacity:${active ? "1" : "0.58"};">
               <span class="dot" style="background:${esc(c.color)}"></span>
               <strong>${esc(c.name)}</strong>
               <span class="muted">${sign}${fmtEur(c.total)}</span>
+              ${microSlope}
             </button>`;
         })
         .join("");
@@ -2272,11 +2326,30 @@ async function renderAnalytics() {
         if (cur.has(ckey)) cur.delete(ckey);
         else cur.add(ckey);
         state.analyticsTrend.selectedCats = Array.from(cur);
+        state.analyticsTrend.focusKey = null;
         renderTrendWidget();
+      });
+      btn.addEventListener("mouseenter", () => {
+        if (btn.dataset.active === "1" && state.analyticsTrend.showTrend) {
+          state.analyticsTrend.focusKey = btn.dataset.catKey;
+          renderTrendChartOnly();
+        }
+      });
+      btn.addEventListener("mouseleave", () => {
+        if (state.analyticsTrend.focusKey) {
+          state.analyticsTrend.focusKey = null;
+          renderTrendChartOnly();
+        }
       });
     });
   };
   renderTrendWidget();
+
+  document.getElementById("btn-trend-reg-toggle")?.addEventListener("click", () => {
+    state.analyticsTrend.showTrend = !state.analyticsTrend.showTrend;
+    state.analyticsTrend.focusKey = null;
+    renderTrendWidget();
+  });
 
   document.getElementById("btn-trend-top5")?.addEventListener("click", () => {
     state.analyticsTrend.selectedCats = trendExpCats.slice(0, 5).map((c) => c.key);

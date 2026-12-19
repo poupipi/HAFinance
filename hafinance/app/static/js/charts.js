@@ -996,7 +996,51 @@ export function renderMarketRatesChart(ratesData, userLoanRate = null, fixedEndD
   `;
 }
 
-export function renderCategoryTrendLineChart(months, expensesSeries, selectedKeys = [], incomeSeries = null) {
+export function computeLinearRegression(pts, excludeCurrentMonth = true) {
+  if (!pts || pts.length < 2) return null;
+  const now = new Date();
+  const curMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  let used = pts;
+  let excludedCurrent = false;
+  if (excludeCurrentMonth && pts.length >= 3 && pts[pts.length - 1].month === curMonth) {
+    used = pts.slice(0, -1);
+    excludedCurrent = true;
+  }
+  const n = used.length;
+  if (n < 2) return null;
+
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < n; i++) {
+    sumX += i;
+    sumY += Number(used[i].amount || 0);
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = i - meanX;
+    num += dx * (Number(used[i].amount || 0) - meanY);
+    den += dx * dx;
+  }
+  if (den <= 0) return null;
+  const slope = num / den;
+  const intercept = meanY - slope * meanX;
+  const lastIdx = pts.length - 1;
+  return {
+    slope: Math.round(slope * 100) / 100,
+    intercept,
+    meanY: Math.round(meanY * 100) / 100,
+    yStart: Math.max(0, intercept),
+    yEnd: Math.max(0, intercept + slope * lastIdx),
+    usedCount: n,
+    excludedCurrent,
+  };
+}
+
+export function renderCategoryTrendLineChart(months, expensesSeries, selectedKeys = [], incomeSeries = null, opts = {}) {
+  const { showTrend = true, focusKey = null } = opts || {};
   const allMonths = months || [];
   const expCats = (expensesSeries?.categories || []).map((c) => ({ ...c, dir: "expense", key: `expense::${c.name}` }));
   const incCats = (incomeSeries?.categories || []).map((c) => ({ ...c, dir: "income", key: `income::${c.name}` }));
@@ -1030,12 +1074,23 @@ export function renderCategoryTrendLineChart(months, expensesSeries, selectedKey
       month: m,
       amount: Math.round((amountMap.get(`${cat.dir}||${m}||${cat.name}`) || 0) * 100) / 100,
     }));
-    return { ...cat, pts };
+    const reg = computeLinearRegression(pts, true);
+    return { ...cat, pts, reg };
   });
+
+  const activeFocus = focusKey && seriesData.some((s) => s.key === focusKey) ? focusKey : null;
+  const regTargets = showTrend
+    ? activeFocus
+      ? seriesData.filter((s) => s.key === activeFocus && s.reg)
+      : seriesData.length <= 2
+      ? seriesData.filter((s) => s.reg)
+      : []
+    : [];
 
   const maxVal = Math.max(
     1,
-    ...seriesData.flatMap((s) => s.pts.map((p) => p.amount))
+    ...seriesData.flatMap((s) => s.pts.map((p) => p.amount)),
+    ...regTargets.flatMap((s) => [s.reg.yStart, s.reg.yEnd])
   );
   const yMax = maxVal * 1.08;
 
@@ -1060,27 +1115,52 @@ export function renderCategoryTrendLineChart(months, expensesSeries, selectedKey
   }
 
   let paths = "";
+  let regLines = "";
   let dots = "";
   const hasIncomeCurve = seriesData.some((s) => s.dir === "income");
+
   seriesData.forEach((s) => {
     const col = s.color || "#3b82f6";
     const isInc = s.dir === "income";
+    const isDimmed = activeFocus && s.key !== activeFocus;
+    const isFocused = activeFocus && s.key === activeFocus;
+    const lineOp = isDimmed ? "0.2" : "1";
+    const sw = isFocused ? "3.0" : isInc ? "2.4" : "2.2";
     const dPath = s.pts
       .map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(p.amount).toFixed(1)}`)
       .join(" ");
-    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="${isInc ? "2.4" : "2.2"}" ${isInc ? 'stroke-dasharray="7 4"' : ""} stroke-linejoin="round" stroke-linecap="round" />`;
+    paths += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="${sw}" ${isInc ? 'stroke-dasharray="7 4"' : ""} stroke-linejoin="round" stroke-linecap="round" opacity="${lineOp}" />`;
 
     s.pts.forEach((p, i) => {
       const sign = isInc ? "+" : "-";
       const dirTxt = isInc ? "Revenu" : "Dépense";
       const tip = `${s.name} (${dirTxt}) • ${fmtMonth(p.month)} : ${sign}${fmtEur(p.amount)}`;
       dots += `
-        <circle class="an-trend-dot" cx="${xOf(i).toFixed(1)}" cy="${yOf(p.amount).toFixed(1)}" r="${p.amount > 0 ? "3.8" : "2.4"}"
-          fill="${col}" stroke="var(--card)" stroke-width="1.2" style="cursor:pointer;"
+        <circle class="an-trend-dot" cx="${xOf(i).toFixed(1)}" cy="${yOf(p.amount).toFixed(1)}" r="${p.amount > 0 ? (isFocused ? "4.3" : "3.7") : "2.3"}"
+          fill="${col}" stroke="var(--card)" stroke-width="1.2" opacity="${lineOp}" style="cursor:pointer;"
           data-month="${escSvg(p.month)}" data-cat-id="${s.category_id ?? ""}" data-dir="${s.dir}">
           <title>${escSvg(tip)}</title>
         </circle>`;
     });
+  });
+
+  // Draw clean linear regression overlay (only for 1-2 curves, or hovered category)
+  regTargets.forEach((s) => {
+    const col = s.color || "#3b82f6";
+    const r = s.reg;
+    const x1 = xOf(0);
+    const y1 = yOf(r.yStart);
+    const x2 = xOf(allMonths.length - 1);
+    const y2 = yOf(r.yEnd);
+    const arrow = r.slope > 1 ? "↗" : r.slope < -1 ? "↘" : "→";
+    const slopeTxt = `${arrow} ${r.slope >= 0 ? "+" : ""}${r.slope.toFixed(1)} €/m`;
+    regLines += `
+      <line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"
+        stroke="${col}" stroke-width="2" stroke-dasharray="4 3" opacity="0.88">
+        <title>${escSvg(`Régression linéaire ${s.name} : ${slopeTxt} (moy. ${fmtEur(r.meanY)}/mois)`)}</title>
+      </line>
+      <text x="${(x2 - 4).toFixed(1)}" y="${Math.max(padT + 11, y2 - 6).toFixed(1)}"
+        text-anchor="end" font-size="10.5" font-weight="700" fill="${col}">${escSvg(slopeTxt)}</text>`;
   });
 
   let xLabels = "";
@@ -1091,15 +1171,99 @@ export function renderCategoryTrendLineChart(months, expensesSeries, selectedKey
     }
   });
 
+  // Trend insight summary banner (smart per-focus / 1-2 curves / cumulative sum for 3+)
+  const fmtSlopeBadge = (slope, dir) => {
+    const arrow = slope > 1 ? "↗" : slope < -1 ? "↘" : "→";
+    const sign = slope >= 0 ? "+" : "";
+    const cls =
+      Math.abs(slope) <= 1
+        ? "muted"
+        : dir === "expense"
+        ? slope > 0
+          ? "negative"
+          : "positive"
+        : slope > 0
+        ? "positive"
+        : "negative";
+    return `<strong class="${cls}">${arrow} ${sign}${fmtEur(slope)}/mois</strong>`;
+  };
+
+  let trendBanner = "";
+  if (showTrend && allMonths.length >= 2) {
+    const anyExcluded = seriesData.some((s) => s.reg?.excludedCurrent);
+    const exclNote = anyExcluded ? " • hors mois en cours incomplet" : "";
+
+    if (regTargets.length) {
+      const itemsHtml = regTargets
+        .map(
+          (s) => `
+          <span style="display:inline-flex;align-items:center;gap:6px;">
+            <span class="dot" style="background:${escSvg(s.color)}"></span>
+            <strong>${escSvg(s.name)}</strong> : ${fmtSlopeBadge(s.reg.slope, s.dir)}
+            <span class="muted">(moy. ${fmtEur(s.reg.meanY)}/m)</span>
+          </span>`
+        )
+        .join(`<span class="muted">•</span>`);
+      trendBanner = `
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;padding:7px 10px;border-radius:9px;background:var(--bg);border:1px solid var(--border);font-size:0.81rem;">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span>📐 ${activeFocus ? "Focus" : "Tendance"} :</span>
+            ${itemsHtml}
+          </div>
+          <span class="muted" style="font-size:0.74rem;">Régression linéaire${exclNote}</span>
+        </div>`;
+    } else if (seriesData.length >= 3) {
+      // Cumulative sum trend of selected expenses (and/or incomes)
+      const expSelected = seriesData.filter((s) => s.dir === "expense");
+      const incSelected = seriesData.filter((s) => s.dir === "income");
+      const parts = [];
+      if (expSelected.length) {
+        const sumPts = allMonths.map((m, idx) => ({
+          month: m,
+          amount: expSelected.reduce((acc, s) => acc + s.pts[idx].amount, 0),
+        }));
+        const sumReg = computeLinearRegression(sumPts, true);
+        if (sumReg) {
+          parts.push(
+            `<span>Cumul ${expSelected.length} dépenses : ${fmtSlopeBadge(sumReg.slope, "expense")} <span class="muted">(moy. ${fmtEur(sumReg.meanY)}/m)</span></span>`
+          );
+        }
+      }
+      if (incSelected.length) {
+        const sumPts = allMonths.map((m, idx) => ({
+          month: m,
+          amount: incSelected.reduce((acc, s) => acc + s.pts[idx].amount, 0),
+        }));
+        const sumReg = computeLinearRegression(sumPts, true);
+        if (sumReg) {
+          parts.push(
+            `<span>Cumul ${incSelected.length} revenus : ${fmtSlopeBadge(sumReg.slope, "income")} <span class="muted">(moy. ${fmtEur(sumReg.meanY)}/m)</span></span>`
+          );
+        }
+      }
+      if (parts.length) {
+        trendBanner = `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;padding:7px 10px;border-radius:9px;background:var(--bg);border:1px solid var(--border);font-size:0.81rem;">
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+              <span>📐 ${parts.join(` <span class="muted">•</span> `)}</span>
+            </div>
+            <span class="muted" style="font-size:0.74rem;">Survole une pastille active pour isoler sa droite${exclNote}</span>
+          </div>`;
+      }
+    }
+  }
+
   return `
+    ${trendBanner}
     <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
       ${grid}
       ${paths}
+      ${regLines}
       ${dots}
       ${xLabels}
     </svg>
     <div class="muted" style="font-size:0.75rem;text-align:center;margin-top:4px;">
-      ${hasIncomeCurve ? "Ligne pleine = Dépenses • Ligne pointillée = Revenus • " : ""}💡 Survole un point pour le montant exact • Clique sur un point pour ouvrir les transactions
+      ${hasIncomeCurve ? "Ligne pleine = Dépenses • Ligne pointillée = Revenus • " : ""}💡 Survole un point pour le montant • Clique pour ouvrir les transactions
     </div>
   `;
 }
