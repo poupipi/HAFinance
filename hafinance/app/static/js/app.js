@@ -663,7 +663,7 @@ async function renderTransactions() {
             .map((c) => `<option value="${c.id}" ${c.id === t.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
             .join("");
           return `
-        <tr>
+        <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
           <td style="white-space:nowrap;">${esc(t.booking_date)}</td>
           <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
@@ -1023,12 +1023,213 @@ async function renderTransactions() {
   });
 
   document.querySelectorAll(".tx-cat-select").forEach((sel) => {
+    sel.addEventListener("click", (e) => e.stopPropagation());
     sel.addEventListener("change", async (e) => {
       const txId = e.target.dataset.txId;
       await api.updateTxCategory(txId, e.target.value);
       toast("Catégorie mise à jour.", "success");
     });
   });
+
+  document.querySelectorAll(".tx-clickable-row").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("select, button, input, a")) return;
+      openTransactionModal(Number(row.dataset.txId));
+    });
+  });
+}
+
+function flattenRawFields(obj, prefix = "", out = []) {
+  if (!obj || typeof obj !== "object") return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "amazon_match") continue;
+    const label = prefix ? `${prefix}.${k}` : k;
+    if (v === null || v === undefined || v === "") continue;
+    if (Array.isArray(v)) {
+      const joined = v
+        .map((it) => (typeof it === "object" ? JSON.stringify(it) : String(it)))
+        .filter(Boolean)
+        .join(" | ");
+      if (joined) out.push([label, joined]);
+    } else if (typeof v === "object") {
+      flattenRawFields(v, label, out);
+    } else {
+      out.push([label, String(v)]);
+    }
+  }
+  return out;
+}
+
+async function openTransactionModal(txId) {
+  document.getElementById("tx-detail-modal")?.remove();
+  const backdrop = document.createElement("div");
+  backdrop.id = "tx-detail-modal";
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div class="muted">Chargement des détails...</div>
+        <button class="btn btn-ghost btn-sm" id="btn-close-tx-modal" aria-label="Fermer">✕</button>
+      </div>
+    </div>`;
+  document.body.appendChild(backdrop);
+
+  const closeModal = () => {
+    backdrop.remove();
+    document.removeEventListener("keydown", onKeyDown);
+  };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") closeModal();
+  };
+  document.addEventListener("keydown", onKeyDown);
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) closeModal();
+  });
+  backdrop.querySelector("#btn-close-tx-modal")?.addEventListener("click", closeModal);
+
+  try {
+    const [tx, categories] = await Promise.all([
+      api.txDetail(txId),
+      state.categories?.length ? Promise.resolve(state.categories) : api.categories(),
+    ]);
+
+    const srcBadge =
+      tx.source === "enable_banking"
+        ? `<span class="badge badge-investment">Enable Banking</span>`
+        : tx.source === "finanzguru"
+        ? `<span class="badge badge-loan">Finanzguru</span>`
+        : `<span class="badge">CSV / Manuel</span>`;
+
+    const catOpts = categories
+      .map((c) => `<option value="${c.id}" ${c.id === tx.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+      .join("");
+
+    const amz = tx.amazon_match;
+    const amzHtml = amz
+      ? `
+      <div class="step-box" style="margin:0;border-color:rgba(245,158,11,0.45);">
+        <div class="step-title">📦 Commande Amazon associée</div>
+        <div style="font-size:0.83rem;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;">
+          ${amz.order_id ? `<span><strong>N° :</strong> <code>${esc(amz.order_id)}</code></span>` : ""}
+          ${amz.order_date ? `<span><strong>Date :</strong> ${esc(amz.order_date)}</span>` : ""}
+          ${amz.total !== undefined && amz.total !== null ? `<span><strong>Total :</strong> ${fmtEur(amz.total)}</span>` : ""}
+        </div>
+        ${
+          Array.isArray(amz.items) && amz.items.length
+            ? `<ul style="margin:0;padding-left:18px;font-size:0.84rem;display:flex;flex-direction:column;gap:4px;">
+                ${amz.items.map((it) => `<li>${esc(it)}</li>`).join("")}
+              </ul>`
+            : `<div class="muted" style="font-size:0.82rem;">Aucun détail d'article enregistré.</div>`
+        }
+      </div>`
+      : "";
+
+    const extraFields =
+      tx.raw_data && typeof tx.raw_data === "object" ? flattenRawFields(tx.raw_data) : [];
+    const extraHtml = extraFields.length
+      ? `
+      <div>
+        <div class="detail-label" style="margin-bottom:6px;">Données bancaires / import supplémentaires (${extraFields.length})</div>
+        <div class="table-wrap" style="max-height:220px;overflow-y:auto;">
+          <table style="font-size:0.79rem;">
+            <thead><tr><th>Champ</th><th>Valeur</th></tr></thead>
+            <tbody>
+              ${extraFields
+                .map(
+                  ([k, v]) =>
+                    `<tr><td><code>${esc(k)}</code></td><td style="word-break:break-word;">${esc(v)}</td></tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>`
+      : "";
+
+    const rawJsonHtml =
+      tx.raw_data !== null && tx.raw_data !== undefined
+        ? `
+      <details>
+        <summary style="cursor:pointer;font-size:0.82rem;color:var(--text-muted);font-weight:600;">
+          🔍 Voir le JSON brut complet
+        </summary>
+        <pre class="raw-json-pre">${esc(typeof tx.raw_data === "string" ? tx.raw_data : JSON.stringify(tx.raw_data, null, 2))}</pre>
+      </details>`
+        : "";
+
+    backdrop.querySelector(".modal-card").innerHTML = `
+      <div class="modal-header">
+        <div style="min-width:0;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 style="margin:0;font-size:1.08rem;word-break:break-word;">${esc(tx.counterparty || "Transaction sans tiers")}</h3>
+            ${srcBadge}
+            <span class="badge">${esc(tx.status || "BOOK")}</span>
+            ${tx.is_fixed ? `<span class="badge badge-savings">🔁 Fixe</span>` : `<span class="badge">⚡ Variable</span>`}
+          </div>
+          <div class="muted" style="font-size:0.8rem;margin-top:4px;">
+            Opération #${tx.id} • ${esc(tx.account_name)} (${esc(tx.institution)})
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;flex-shrink:0;">
+          <div class="${tx.amount >= 0 ? "positive" : "negative"}" style="font-size:1.25rem;font-weight:750;white-space:nowrap;">
+            ${tx.amount >= 0 ? "+" : ""}${fmtEur(tx.amount)}
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-close-tx-modal" aria-label="Fermer" style="font-size:1.05rem;">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="detail-item">
+          <div class="detail-label">Libellé complet</div>
+          <div class="detail-value" style="white-space:pre-wrap;">${esc(tx.description || "—")}</div>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-item">
+            <div class="detail-label">Date comptable / Date valeur</div>
+            <div class="detail-value">${esc(tx.booking_date)} ${tx.value_date && tx.value_date !== tx.booking_date ? `<span class="muted">(valeur : ${esc(tx.value_date)})</span>` : ""}</div>
+          </div>
+          <div class="detail-item">
+            <div class="detail-label">Catégorie</div>
+            <div class="detail-value">
+              <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;">${catOpts}</select>
+            </div>
+          </div>
+          <div class="detail-item">
+            <div class="detail-label">Compte & Banque</div>
+            <div class="detail-value">${esc(tx.account_name)} • ${esc(tx.institution)}${tx.account_iban ? `<br/><code style="font-size:0.76rem;">${esc(tx.account_iban)}</code>` : ""}</div>
+          </div>
+          <div class="detail-item">
+            <div class="detail-label">Récurrence / Coût fixe</div>
+            <div class="detail-value">${tx.is_fixed ? `🔁 <strong>${esc(tx.recurring_name || "Coût / revenu fixe")}</strong>` : `<span class="muted">Non rattaché à un abonnement</span>`}</div>
+          </div>
+          <div class="detail-item">
+            <div class="detail-label">ID externe banque</div>
+            <div class="detail-value"><code style="font-size:0.78rem;">${esc(tx.external_id || "—")}</code></div>
+          </div>
+          <div class="detail-item">
+            <div class="detail-label">Importé le / Hash dédup</div>
+            <div class="detail-value" style="font-size:0.8rem;">${esc((tx.created_at || "").replace("T", " ").slice(0, 19))} <span class="muted">• <code>${esc((tx.dedup_hash || "").slice(0, 12))}</code></span></div>
+          </div>
+        </div>
+
+        ${amzHtml}
+        ${extraHtml}
+        ${rawJsonHtml}
+      </div>
+    `;
+
+    backdrop.querySelector("#btn-close-tx-modal")?.addEventListener("click", closeModal);
+    backdrop.querySelector("#modal-tx-cat-select")?.addEventListener("change", async (e) => {
+      const newCatId = e.target.value;
+      await api.updateTxCategory(tx.id, newCatId);
+      const inlineSel = document.querySelector(`.tx-cat-select[data-tx-id="${tx.id}"]`);
+      if (inlineSel) inlineSel.value = newCatId;
+      toast("Catégorie mise à jour.", "success");
+    });
+  } catch (err) {
+    toast(err.message || "Impossible de charger les détails.", "error");
+    closeModal();
+  }
 }
 
 // ------------------------------------------------------------------

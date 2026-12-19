@@ -935,6 +935,17 @@ def test_recurring_mortgage_cross_source_and_fixed_filter(tmp_path: Path, monkey
         tx_fixed_after = client.get("/api/transactions?fixed_filter=fixed&direction=expense").json()
         assert tx_fixed_after["total"] == 5
 
+        # Verify GET /api/transactions/{tx_id} returns full details + fixed info + 404 on unknown
+        sample_id = tx_fixed_after["items"][0]["id"]
+        detail = client.get(f"/api/transactions/{sample_id}").json()
+        assert detail["id"] == sample_id
+        assert detail["is_fixed"] is True
+        assert detail["recurring_name"] == "Crédit maison ING"
+        assert "1111222233" in detail["description"]
+        assert detail["account_name"] == "DKB"
+        assert "dedup_hash" in detail
+        assert client.get("/api/transactions/999999").status_code == 404
+
 
 
 

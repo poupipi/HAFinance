@@ -93,6 +93,7 @@ export const api = {
   },
   updateTxCategory: (txId, categoryId) =>
     apiRequest(`api/transactions/${txId}`, { method: "PATCH", body: { category_id: Number(categoryId) } }),
+  txDetail: (txId) => apiRequest(`api/transactions/${txId}`),
   txExportCsvUrl: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {

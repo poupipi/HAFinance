@@ -1042,6 +1042,53 @@ def restore_duplicate_groups() -> dict[str, int]:
     return {"restored": DuplicateService(db).restore_dismissed()}
 
 
+@app.get("/api/transactions/{tx_id}")
+def get_transaction_detail(tx_id: int) -> dict[str, Any]:
+    with db.session() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                t.id, t.account_id, a.name AS account_name, a.institution,
+                a.iban AS account_iban, a.account_type,
+                t.external_id, t.dedup_hash, t.booking_date, t.value_date,
+                t.amount, t.currency, t.counterparty, t.description,
+                t.status, t.is_demo, t.raw_json, t.created_at,
+                t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
+                COALESCE(c.color, '#64748b') AS category_color,
+                COALESCE(c.kind, 'expense') AS category_kind
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE t.id = ?
+            """,
+            (tx_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Transaction introuvable")
+
+    tx = dict(row)
+    tx["source"] = detect_tx_source(tx)
+
+    fixed_map = RecurringService(db).classify_fixed_transactions([tx])
+    tx["is_fixed"] = tx["id"] in fixed_map
+    tx["recurring_name"] = fixed_map.get(tx["id"])
+
+    raw_data: Any = None
+    amazon_match: dict[str, Any] | None = None
+    if tx.get("raw_json"):
+        try:
+            raw_data = json.loads(tx["raw_json"])
+            if isinstance(raw_data, dict) and isinstance(raw_data.get("amazon_match"), dict):
+                amazon_match = raw_data["amazon_match"]
+        except Exception:
+            raw_data = tx["raw_json"]
+
+    tx["raw_data"] = raw_data
+    tx["amazon_match"] = amazon_match
+    tx.pop("raw_json", None)
+    return tx
+
+
 @app.patch("/api/transactions/{tx_id}")
 def update_transaction_category(tx_id: int, payload: TransactionCategoryPatch) -> dict[str, Any]:
     with db.session() as conn:
