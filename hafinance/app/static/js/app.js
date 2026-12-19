@@ -2203,30 +2203,7 @@ async function renderLoans() {
           </div>
         </div>
 
-        <div class="grid-2" style="margin-bottom:0;">
-          <div>
-            <h3 style="margin:0 0 8px;font-size:0.95rem;">Sondertilgungen & événements</h3>
-            ${eventsHtml}
-          </div>
-          <form class="form-loan-event step-box" data-loan-id="${loan.id}" style="margin-bottom:0;">
-            <div class="step-title">+ Ajouter une Sondertilgung / modification</div>
-            <div class="form-grid">
-              <div class="field"><label>Date</label><input type="date" name="event_date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
-              <div class="field"><label>Type</label>
-                <select name="event_type">
-                  <option value="sondertilgung">Sondertilgung (€)</option>
-                  <option value="payment_change">Nouvelle mensualité (€)</option>
-                  <option value="rate_change">Nouveau taux (%)</option>
-                </select>
-              </div>
-              <div class="field"><label>Montant / Valeur</label><input type="number" step="any" name="value" placeholder="5000" required /></div>
-              <div class="field"><label>Note</label><input name="notes" placeholder="Sondertilgung annuelle" /></div>
-            </div>
-            <button class="btn btn-sm" type="submit">Enregistrer</button>
-          </form>
-        </div>
-
-        <div class="step-box" style="margin:18px 0 0;border:1px solid var(--border);">
+        <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
           <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
             <div>
               <h3 style="margin:0;font-size:0.98rem;">🔗 Liaison bancaire & Détection automatique des paiements</h3>
@@ -2263,6 +2240,29 @@ async function renderLoans() {
           <div class="loan-detect-result" id="loan-detect-result-${loan.id}">
             <div class="muted" style="font-size:0.82rem;">Clique sur <strong>🔄 Enregistrer & Détecter</strong> pour rapprocher tes transactions bancaires réelles.</div>
           </div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 8px;font-size:0.95rem;">Événements enregistrés dans l'échéancier</h3>
+          ${eventsHtml}
+          <details style="margin-top:10px;">
+            <summary style="cursor:pointer;font-size:0.78rem;color:var(--text-muted);">⚙️ Ajout manuel (cas exceptionnel : changement de taux, compte non connecté…)</summary>
+            <form class="form-loan-event step-box" data-loan-id="${loan.id}" style="margin-top:8px;margin-bottom:0;">
+              <div class="form-grid">
+                <div class="field"><label>Date</label><input type="date" name="event_date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
+                <div class="field"><label>Type</label>
+                  <select name="event_type">
+                    <option value="sondertilgung">Sondertilgung (€)</option>
+                    <option value="payment_change">Nouvelle mensualité (€)</option>
+                    <option value="rate_change">Nouveau taux (%)</option>
+                  </select>
+                </div>
+                <div class="field"><label>Montant / Valeur</label><input type="number" step="any" name="value" placeholder="5000" required /></div>
+                <div class="field"><label>Note</label><input name="notes" placeholder="Sondertilgung / nouveau taux" /></div>
+              </div>
+              <button class="btn btn-sm" type="submit">Enregistrer</button>
+            </form>
+          </details>
         </div>
       </div>`;
     })
