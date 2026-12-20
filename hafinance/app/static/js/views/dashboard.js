@@ -33,7 +33,7 @@ export async function renderDashboard() {
   const realEstateRows = realEstateList
     .map(
       (re) => `
-      <div class="account-row">
+      <div class="account-row clickable dash-account-link" data-kind="real_estate" title="Ouvrir dans Immobilier & Crédit">
         <div>
           <div class="account-name">${esc(re.name)}</div>
           <div class="account-meta">
@@ -42,7 +42,7 @@ export async function renderDashboard() {
           </div>
         </div>
         <div class="num positive" style="font-weight:700;font-size:1rem;">
-          ${fmtEur(re.estimated_value)}
+          ${fmtEur(re.estimated_value)} <span class="muted" style="font-size:0.8rem;margin-left:2px;">→</span>
         </div>
       </div>`
     )
@@ -50,9 +50,15 @@ export async function renderDashboard() {
 
   const accountsHtml = data.accounts.length || realEstateList.length
     ? data.accounts
-        .map(
-          (a) => `
-      <div class="account-row">
+        .map((a) => {
+          const tip =
+            a.account_type === "investment"
+              ? "Voir ce compte dans Investissements"
+              : a.account_type === "loan"
+              ? "Voir ce crédit dans Immobilier & Crédit"
+              : "Voir les transactions de ce compte";
+          return `
+      <div class="account-row clickable dash-account-link" data-kind="${esc(a.account_type)}" data-account-id="${a.id}" title="${tip}">
         <div>
           <div class="account-name">${esc(a.name)}</div>
           <div class="account-meta">
@@ -61,10 +67,10 @@ export async function renderDashboard() {
           </div>
         </div>
         <div class="num ${a.balance < 0 ? "negative" : ""}" style="font-weight:700;font-size:1rem;">
-          ${fmtEur(a.balance)}
+          ${fmtEur(a.balance)} <span class="muted" style="font-size:0.8rem;margin-left:2px;">→</span>
         </div>
-      </div>`
-        )
+      </div>`;
+        })
         .join("") + realEstateRows
     : `<div class="muted" style="padding:18px 0;">
         Aucun compte configuré. Clique sur <strong>Charger données démo</strong> pour prévisualiser,
@@ -226,5 +232,24 @@ export async function renderDashboard() {
   document.getElementById("btn-dash-add-acc")?.addEventListener("click", () => switchTab("sync"));
   document.getElementById("kpi-dash-re")?.addEventListener("click", () => switchTab("loans"));
   document.getElementById("btn-dash-go-rec")?.addEventListener("click", () => switchTab("recurring"));
+
+  document.querySelectorAll(".dash-account-link").forEach((row) => {
+    row.addEventListener("click", () => {
+      const kind = row.dataset.kind;
+      const accId = row.dataset.accountId || "";
+      if (kind === "investment") {
+        state.invFilters.account_id = accId;
+        state.invFilters.security_id = "";
+        switchTab("investments");
+      } else if (kind === "loan" || kind === "real_estate") {
+        switchTab("loans");
+      } else {
+        state.txFilters.account_id = accId;
+        state.txFilters.offset = 0;
+        state.txViewMode = "list";
+        switchTab("transactions");
+      }
+    });
+  });
 }
 
