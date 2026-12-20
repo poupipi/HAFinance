@@ -309,15 +309,17 @@ def test_amazon_csv_parser_and_reconciliation(tmp_path: Path, monkeypatch: pytes
 
     gdpr_csv = (
         "Website,Order ID,Order Date,Purchase Order Number,Currency,Unit Price,Unit Price Tax,"
-        "Shipping Charge,Total Discounts,Total Owed,Shipment Item Subtotal,Quantity,Order Status,Product Name\n"
-        "Amazon.de,304-1111111-2222222,2026-11-10T10:15:00Z,,EUR,18.99,0,0,0,18.99,18.99,1,Closed,Lavazza Kaffee Bohnen 1kg\n"
-        "Amazon.de,304-1111111-2222222,2026-11-10T10:15:00Z,,EUR,11.01,0,0,0,11.01,11.01,1,Closed,Pampers Baby-Dry Windeln\n"
-        "Amazon.de,304-3333333-4444444,2026-11-14T14:00:00Z,,EUR,49.90,0,0,0,49.90,49.90,1,Closed,LEGO Technic Rennwagen\n"
-        "Amazon.de,304-5555555-6666666,2026-11-16T09:00:00Z,,EUR,15.00,0,0,0,15.00,15.00,1,Cancelled,Canceled Item\n"
+        "Shipping Charge,Total Discounts,Total Owed,Shipment Item Subtotal,Quantity,Order Status,ASIN,Product Name\n"
+        "Amazon.de,304-1111111-2222222,2026-11-10T10:15:00Z,,EUR,18.99,0,0,0,18.99,18.99,1,Closed,B001LAVAZZ,Lavazza Kaffee Bohnen 1kg\n"
+        "Amazon.de,304-1111111-2222222,2026-11-10T10:15:00Z,,EUR,11.01,0,0,0,11.01,11.01,1,Closed,,Pampers Baby-Dry Windeln\n"
+        "Amazon.de,304-3333333-4444444,2026-11-14T14:00:00Z,,EUR,49.90,0,0,0,49.90,49.90,1,Closed,B09LEGOTEC,LEGO Technic Rennwagen\n"
+        "Amazon.de,304-5555555-6666666,2026-11-16T09:00:00Z,,EUR,15.00,0,0,0,15.00,15.00,1,Cancelled,B00CANCEL1,Canceled Item\n"
     ).encode("utf-8")
 
     parsed = parse_amazon_csv(gdpr_csv)
     assert len(parsed) == 3  # Cancelled order skipped
+    assert parsed[0]["asin"] == "B001LAVAZZ"
+    assert parsed[0]["website"] == "amazon.de"
 
     test_db = Database(tmp_path / "amz_test.db")
     test_db.init_db()
@@ -362,6 +364,16 @@ def test_amazon_csv_parser_and_reconciliation(tmp_path: Path, monkeypatch: pytes
         assert by_amt[-30.0]["category_name"] == "Courses & Alimentation"
         assert "LEGO Technic" in by_amt[-49.9]["description"]
         assert by_amt[-49.9]["category_name"] == "Loisirs & Voyages"
+
+        # Transaction detail exposes clickable Amazon order URL & product URLs (/dp/<ASIN> or search fallback)
+        det30 = client.get(f"/api/transactions/{by_amt[-30.0]['id']}").json()
+        amz30 = det30["amazon_match"]
+        assert amz30["order_url"] == "https://www.amazon.de/gp/your-account/order-details?orderID=304-1111111-2222222"
+        assert len(amz30["item_links"]) == 2
+        assert amz30["item_links"][0]["url"] == "https://www.amazon.de/dp/B001LAVAZZ"
+        assert amz30["item_links"][0]["is_direct"] is True
+        assert amz30["item_links"][1]["url"].startswith("https://www.amazon.de/s?k=")
+        assert amz30["item_links"][1]["is_direct"] is False
 
         # Test account merge & delete
         acc2 = client.post("/api/accounts", json={"name": "DKB Doublon", "institution": "DKB", "account_type": "checking"}).json()

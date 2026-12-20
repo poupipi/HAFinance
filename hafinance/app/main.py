@@ -1277,6 +1277,88 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
         "fg_buchungs_id": fg_buchungs_id or None,
     }
     tx["raw_data"] = raw_data
+
+    # Enrich amazon_match with direct product & order links (using ASIN from amazon_orders if available, else Amazon search link)
+    from app.importers.amazon_csv import (
+        AMAZON_ORDER_ID_RE,
+        build_amazon_order_url,
+        build_amazon_product_url,
+        normalize_amazon_website,
+    )
+
+    with db.session() as conn:
+        linked_amz = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT order_id, order_date, product_name, COALESCE(asin, '') AS asin, COALESCE(website, 'amazon.de') AS website, item_total "
+                "FROM amazon_orders WHERE matched_transaction_id = ? ORDER BY id ASC",
+                (tx_id,),
+            ).fetchall()
+        ]
+
+    if linked_amz:
+        base_amz = dict(amazon_match) if isinstance(amazon_match, dict) else {}
+        website = normalize_amazon_website(linked_amz[0].get("website") or base_amz.get("website"))
+        oid = linked_amz[0].get("order_id") or base_amz.get("order_id")
+        base_amz["order_id"] = oid
+        base_amz["order_date"] = linked_amz[0].get("order_date") or base_amz.get("order_date")
+        base_amz["website"] = website
+        base_amz["order_url"] = build_amazon_order_url(oid, website)
+        base_amz["items"] = [it["product_name"] for it in linked_amz]
+        base_amz["item_links"] = [
+            {
+                "name": it["product_name"],
+                "asin": (it.get("asin") or "").strip().upper() or None,
+                "url": build_amazon_product_url(it["product_name"], it.get("asin"), website),
+                "is_direct": bool((it.get("asin") or "").strip()),
+            }
+            for it in linked_amz
+        ]
+        amazon_match = base_amz
+    elif isinstance(amazon_match, dict):
+        base_amz = dict(amazon_match)
+        website = normalize_amazon_website(base_amz.get("website"))
+        base_amz["website"] = website
+        base_amz["order_url"] = build_amazon_order_url(base_amz.get("order_id"), website)
+        raw_details = base_amz.get("item_details") if isinstance(base_amz.get("item_details"), list) else None
+        if raw_details:
+            base_amz["item_links"] = [
+                {
+                    "name": d.get("name", ""),
+                    "asin": d.get("asin") or None,
+                    "url": d.get("url") or build_amazon_product_url(d.get("name", ""), d.get("asin"), website),
+                    "is_direct": bool(d.get("asin")),
+                }
+                for d in raw_details
+                if d.get("name")
+            ]
+        elif isinstance(base_amz.get("items"), list):
+            base_amz["item_links"] = [
+                {
+                    "name": str(nm),
+                    "asin": None,
+                    "url": build_amazon_product_url(str(nm), None, website),
+                    "is_direct": False,
+                }
+                for nm in base_amz["items"]
+                if nm
+            ]
+        amazon_match = base_amz
+    else:
+        # Even without CSV reconciliation, detect Amazon order ID inside bank description for a 1-click order link
+        hay = f"{tx.get('counterparty') or ''} {tx.get('description') or ''}"
+        if "amazon" in hay.lower() or "amzn" in hay.lower():
+            m_oid = AMAZON_ORDER_ID_RE.search(hay)
+            if m_oid:
+                oid = m_oid.group(1)
+                amazon_match = {
+                    "order_id": oid,
+                    "website": "amazon.de",
+                    "order_url": build_amazon_order_url(oid, "amazon.de"),
+                    "items": [],
+                    "item_links": [],
+                }
+
     tx["amazon_match"] = amazon_match
     tx.pop("raw_json", None)
     return tx

@@ -200,6 +200,8 @@ CREATE TABLE IF NOT EXISTS amazon_orders (
     order_id TEXT NOT NULL,
     order_date TEXT NOT NULL,
     product_name TEXT NOT NULL,
+    asin TEXT DEFAULT '',
+    website TEXT DEFAULT 'amazon.de',
     quantity REAL NOT NULL DEFAULT 1.0,
     item_total REAL NOT NULL DEFAULT 0.0,
     currency TEXT NOT NULL DEFAULT 'EUR',
@@ -312,6 +314,11 @@ class Database:
             tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
             if "notes" not in tx_cols:
                 conn.execute("ALTER TABLE transactions ADD COLUMN notes TEXT DEFAULT ''")
+            amz_cols = {r["name"] for r in conn.execute("PRAGMA table_info(amazon_orders)").fetchall()}
+            if "asin" not in amz_cols:
+                conn.execute("ALTER TABLE amazon_orders ADD COLUMN asin TEXT DEFAULT ''")
+            if "website" not in amz_cols:
+                conn.execute("ALTER TABLE amazon_orders ADD COLUMN website TEXT DEFAULT 'amazon.de'")
             for name, kind, color, icon in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, ?)",

@@ -19,6 +19,7 @@ import re
 from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import quote_plus
 
 from app.database import Database, db as default_db, make_hash, utc_now_iso
 from app.importers.ing_pdf import parse_german_number
@@ -26,6 +27,32 @@ from app.importers.sg_cto import _decode_bytes, _normalize_header
 from app.services.categorizer import CategorizerService
 
 AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
+AMAZON_ASIN_RE = re.compile(r"\b([A-Z0-9]{10})\b")
+
+
+def normalize_amazon_website(raw: str | None) -> str:
+    s = (raw or "").strip().lower()
+    s = re.sub(r"^https?://", "", s).split("/")[0]
+    s = re.sub(r"^www\.", "", s)
+    if s.startswith("amazon.") and len(s) <= 20:
+        return s
+    return "amazon.de"
+
+
+def build_amazon_product_url(product_name: str, asin: str | None = None, website: str | None = None) -> str:
+    dom = normalize_amazon_website(website)
+    clean_asin = (asin or "").strip().upper()
+    if clean_asin and re.fullmatch(r"[A-Z0-9]{10}", clean_asin):
+        return f"https://www.{dom}/dp/{clean_asin}"
+    return f"https://www.{dom}/s?k={quote_plus((product_name or '').strip()[:120])}"
+
+
+def build_amazon_order_url(order_id: str | None, website: str | None = None) -> str | None:
+    oid = (order_id or "").strip()
+    if not oid or oid.startswith("AMZ-"):
+        return None
+    dom = normalize_amazon_website(website)
+    return f"https://www.{dom}/gp/your-account/order-details?orderID={quote_plus(oid)}"
 
 # Product keyword heuristics (DE / FR / EN) -> prioritized candidate HAFinance category names
 AMAZON_PRODUCT_CATEGORY_HINTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
@@ -198,6 +225,16 @@ def parse_amazon_csv(raw_bytes: bytes) -> list[dict[str, Any]]:
         amount_raw = pick("total_owed", "item_total", "shipment_item_subtotal", "total", "unit_price", "price")
         item_total = _parse_amazon_amount(amount_raw)
         currency = (pick("currency", "wahrung", "devise") or "EUR").upper()[:3]
+        website = normalize_amazon_website(pick("website", "domain", "marketplace", "site"))
+
+        asin = pick("asin", "product_asin", "item_asin").upper()
+        if not asin:
+            raw_url = pick("product_url", "item_url", "url", "link")
+            m_dp = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", raw_url, re.IGNORECASE)
+            if m_dp:
+                asin = m_dp.group(1).upper()
+        if asin and not re.fullmatch(r"[A-Z0-9]{10}", asin):
+            asin = ""
 
         if not order_id:
             order_id = f"AMZ-{order_date}-{len(items) + 1}"
@@ -207,6 +244,8 @@ def parse_amazon_csv(raw_bytes: bytes) -> list[dict[str, Any]]:
                 "order_id": order_id.strip(),
                 "order_date": order_date,
                 "product_name": re.sub(r"\s+", " ", product_name).strip()[:220],
+                "asin": asin,
+                "website": website,
                 "quantity": round(qty, 3),
                 "item_total": item_total,
                 "currency": currency,
@@ -254,13 +293,15 @@ def import_and_reconcile_amazon_csv(
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO amazon_orders
-                    (order_id, order_date, product_name, quantity, item_total, currency, dedup_hash, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (order_id, order_date, product_name, asin, website, quantity, item_total, currency, dedup_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item["order_id"],
                     item["order_date"],
                     item["product_name"],
+                    item.get("asin", ""),
+                    item.get("website", "amazon.de"),
                     item["quantity"],
                     item["item_total"],
                     item["currency"],
@@ -272,6 +313,17 @@ def import_and_reconcile_amazon_csv(
                 imported += 1
             else:
                 skipped += 1
+                # Enrich existing amazon_orders row in-place with ASIN / website when re-importing CSV
+                if item.get("asin") or item.get("website"):
+                    conn.execute(
+                        """
+                        UPDATE amazon_orders
+                        SET asin = CASE WHEN COALESCE(asin, '') = '' THEN ? ELSE asin END,
+                            website = CASE WHEN COALESCE(website, '') = '' THEN ? ELSE website END
+                        WHERE dedup_hash = ?
+                        """,
+                        (item.get("asin", ""), item.get("website", "amazon.de"), h),
+                    )
 
     rec = reconcile_amazon_orders(d)
     msg = (
@@ -372,10 +424,21 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
             except Exception:
                 raw_obj = {}
             raw_obj.setdefault("original_description", tx["description"])
+            website = normalize_amazon_website(matched_items[0].get("website"))
             raw_obj["amazon_match"] = {
                 "order_id": order_id,
+                "order_date": matched_items[0].get("order_date"),
+                "website": website,
                 "method": method,
                 "items": names,
+                "item_details": [
+                    {
+                        "name": it["product_name"],
+                        "asin": (it.get("asin") or "").strip().upper() or None,
+                        "url": build_amazon_product_url(it["product_name"], it.get("asin"), website),
+                    }
+                    for it in matched_items
+                ],
             }
 
             # Determine best category from enriched product names

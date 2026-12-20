@@ -67,21 +67,56 @@ export async function openTransactionModal(txId) {
     const catOpts = renderGroupedCategoryOptions(categories, tx.category_id);
 
     const amz = tx.amazon_match;
+    const amzItemLinks = Array.isArray(amz?.item_links) && amz.item_links.length
+      ? amz.item_links
+      : Array.isArray(amz?.items)
+      ? amz.items.map((nm) => ({
+          name: nm,
+          asin: null,
+          url: `https://www.${amz.website || "amazon.de"}/s?k=${encodeURIComponent(nm)}`,
+          is_direct: false,
+        }))
+      : [];
     const amzHtml = amz
       ? `
       <div class="step-box" style="margin:0;border-color:rgba(245,158,11,0.45);">
-        <div class="step-title">📦 Commande Amazon associée</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <div class="step-title" style="margin:0;">📦 Commande Amazon associée</div>
+          ${
+            amz.order_url
+              ? `<a class="btn btn-secondary btn-sm" href="${esc(amz.order_url)}" target="_blank" rel="noopener noreferrer" style="padding:2px 9px;font-size:0.76rem;">Voir la commande sur ${esc(amz.website || "amazon.de")} ↗</a>`
+              : ""
+          }
+        </div>
         <div style="font-size:0.83rem;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;">
-          ${amz.order_id ? `<span><strong>N° :</strong> <code>${esc(amz.order_id)}</code></span>` : ""}
+          ${
+            amz.order_id
+              ? `<span><strong>N° :</strong> ${
+                  amz.order_url
+                    ? `<a href="${esc(amz.order_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:underline;"><code>${esc(amz.order_id)}</code></a>`
+                    : `<code>${esc(amz.order_id)}</code>`
+                }</span>`
+              : ""
+          }
           ${amz.order_date ? `<span><strong>Date :</strong> ${esc(fmtDate(amz.order_date))}</span>` : ""}
           ${amz.total !== undefined && amz.total !== null ? `<span><strong>Total :</strong> ${fmtEur(amz.total)}</span>` : ""}
         </div>
         ${
-          Array.isArray(amz.items) && amz.items.length
-            ? `<ul style="margin:0;padding-left:18px;font-size:0.84rem;display:flex;flex-direction:column;gap:4px;">
-                ${amz.items.map((it) => `<li>${esc(it)}</li>`).join("")}
+          amzItemLinks.length
+            ? `<ul style="margin:0;padding-left:18px;font-size:0.84rem;display:flex;flex-direction:column;gap:5px;">
+                ${amzItemLinks
+                  .map(
+                    (it) => `
+                  <li>
+                    <a href="${esc(it.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:500;" title="${it.is_direct ? `Ouvrir la fiche produit directe (ASIN ${esc(it.asin)})` : "Rechercher ce produit sur Amazon"}">
+                      ${esc(it.name)} <span style="font-size:0.76rem;opacity:0.85;">↗</span>
+                    </a>
+                    ${it.asin ? `<span class="badge" style="margin-left:5px;font-size:0.68rem;">${esc(it.asin)}</span>` : ""}
+                  </li>`
+                  )
+                  .join("")}
               </ul>`
-            : `<div class="muted" style="font-size:0.82rem;">Aucun détail d'article enregistré.</div>`
+            : `<div class="muted" style="font-size:0.82rem;">Aucun détail d'article enregistré (importe ton CSV Amazon dans Synchro & Imports).</div>`
         }
       </div>`
       : "";
