@@ -13,6 +13,8 @@ and distinguishing-keyword extraction.
 
 from __future__ import annotations
 
+import calendar
+import json
 import re
 import statistics
 from collections import Counter, defaultdict
@@ -102,6 +104,60 @@ def normalize_merchant_key(counterparty: str, description: str = "") -> str:
 
 def compute_monthly_equivalent(amount: float, frequency: str) -> float:
     return round(abs(amount) * FREQUENCY_FACTORS.get(frequency, 1.0), 2)
+
+
+def _add_months_cal(d: date, months: int) -> date:
+    y = d.year + (d.month - 1 + months) // 12
+    m = (d.month - 1 + months) % 12 + 1
+    last = calendar.monthrange(y, m)[1]
+    return date(y, m, min(d.day, last))
+
+
+def infer_frequency_from_dates(dates: list[date]) -> tuple[str | None, str]:
+    """Infer cadence strictly from selected transaction dates (±4 days for monthly/quarterly/yearly, ±2 days for weekly)."""
+    if len(dates) < 2:
+        return None, "Une seule opération sélectionnée : précise la fréquence manuellement."
+    ordered = sorted(dates)
+    pairs = list(zip(ordered, ordered[1:]))
+
+    if all(abs((d2 - d1).days - 7) <= 2 for d1, d2 in pairs):
+        return "weekly", "Fréquence hebdomadaire détectée automatiquement (±2 jours)."
+    if all(abs((d2 - _add_months_cal(d1, 1)).days) <= 4 for d1, d2 in pairs):
+        return "monthly", "Fréquence mensuelle détectée automatiquement (±4 jours)."
+    if all(abs((d2 - _add_months_cal(d1, 3)).days) <= 4 for d1, d2 in pairs):
+        return "quarterly", "Fréquence trimestrielle détectée automatiquement (±4 jours)."
+    if all(abs((d2 - _add_months_cal(d1, 12)).days) <= 4 for d1, d2 in pairs):
+        return "yearly", "Fréquence annuelle détectée automatiquement (±4 jours)."
+
+    gaps = [f"{(d2 - d1).days} j" for d1, d2 in pairs[:4]]
+    return (
+        None,
+        f"Périodicité non reconnue automatiquement (écarts : {', '.join(gaps)} ; tolérance ±4 j) : précise la fréquence manuellement.",
+    )
+
+
+def _extract_tx_mandate_id(raw_json_str: str | None, description: str = "") -> str:
+    if raw_json_str:
+        try:
+            obj = json.loads(raw_json_str)
+            if isinstance(obj, dict):
+                m = str(obj.get("mandate_id") or obj.get("mandatsreferenz") or "").strip()
+                if m:
+                    return m
+        except Exception:
+            pass
+    if description:
+        m_re = re.search(r"(?:MREF\+|Mandatsreferenz\s*[:=]?\s*)([A-Za-z0-9./:+_-]{3,50})", description, re.IGNORECASE)
+        if m_re:
+            return m_re.group(1).strip()
+    return ""
+
+
+def _normalize_recipient_strict(counterparty: str) -> str:
+    """Normalize recipient/counterparty for strict same-counterparty check."""
+    s = _fold_text(counterparty or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def cluster_by_amount(items: list[dict[str, Any]], tolerance_pct: float = 0.15) -> list[list[dict[str, Any]]]:
@@ -246,7 +302,7 @@ class RecurringService:
 
     def _load_debit_transactions(self, since_date: str | None = None) -> list[dict[str, Any]]:
         query = """
-            SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+            SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description, t.raw_json,
                    t.category_id, COALESCE(c.kind, 'expense') AS cat_kind,
                    a.name AS account_name
             FROM transactions t
@@ -254,6 +310,26 @@ class RecurringService:
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.amount < 0
               AND COALESCE(c.kind, 'expense') != 'transfer'
+        """
+        params: list[Any] = []
+        if since_date:
+            query += " AND t.booking_date >= ?"
+            params.append(since_date)
+        query += " ORDER BY t.booking_date ASC"
+        with self.db.session() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def _load_credit_transactions(self, since_date: str | None = None) -> list[dict[str, Any]]:
+        query = """
+            SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description, t.raw_json,
+                   t.category_id, COALESCE(c.kind, 'income') AS cat_kind,
+                   a.name AS account_name
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE t.amount > 0
+              AND COALESCE(c.kind, 'income') != 'transfer'
         """
         params: list[Any] = []
         if since_date:
@@ -341,41 +417,61 @@ class RecurringService:
                 continue
             grouped[key].append(tx)
 
-        # Refresh live stats on confirmed items (using full debit history so tariff increases
-        # and earlier installments are all visible!)
+        # Refresh live stats on confirmed items (using full debit & credit history)
         all_debit_txs = self._load_debit_transactions(since_date=None) if yearly_cutoff_str else txs
-        grouped_all: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        all_credit_txs = self._load_credit_transactions(since_date=None)
+        grouped_all_debit: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for tx in all_debit_txs:
             k_all = normalize_merchant_key(tx["counterparty"], tx["description"])
             if len(k_all) >= 3:
-                grouped_all[k_all].append(tx)
+                grouped_all_debit[k_all].append(tx)
+        grouped_all_credit: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for tx in all_credit_txs:
+            k_all = normalize_merchant_key(tx["counterparty"], tx["description"])
+            if len(k_all) >= 3:
+                grouped_all_credit[k_all].append(tx)
 
-        confirmed_base_counts: Counter[str] = Counter()
+        confirmed_base_counts: Counter[tuple[str, str]] = Counter()
         for it in saved_rows:
             if it["status"] == "confirmed":
                 bp, _ = parse_match_pattern(it["match_pattern"])
                 if bp:
-                    confirmed_base_counts[normalize_merchant_key(bp) or bp] += 1
+                    d_dir = it.get("direction") or "expense"
+                    confirmed_base_counts[(d_dir, normalize_merchant_key(bp) or bp)] += 1
 
         confirmed: list[dict[str, Any]] = []
+        confirmed_incomes: list[dict[str, Any]] = []
         archived: list[dict[str, Any]] = []
         ignored: list[dict[str, Any]] = []
         for item in saved_rows:
             if item["status"] == "ignored":
                 ignored.append(item)
                 continue
+            item_dir = item.get("direction") or "expense"
+            item["direction"] = item_dir
+            pool_txs = all_credit_txs if item_dir == "income" else all_debit_txs
+            pool_grouped = grouped_all_credit if item_dir == "income" else grouped_all_debit
+
             base_pat, target_amt = parse_match_pattern(item["match_pattern"])
             norm_pat = normalize_merchant_key(base_pat) or base_pat
-            has_sibling = confirmed_base_counts.get(norm_pat, 0) > 1
+            has_sibling = confirmed_base_counts.get((item_dir, norm_pat), 0) > 1
             item_cat_id = item.get("category_id")
 
-            candidates = list(grouped_all.get(norm_pat, []))
-            if not candidates:
-                bp_fold = _fold_text(base_pat)
+            # Optional mandate-based pattern: "mref:<mandate_id>"
+            if base_pat.startswith("mref:"):
+                mref_target = base_pat[5:].strip().lower()
                 candidates = [
-                    t for t in all_debit_txs
-                    if bp_fold in _fold_text(f"{t['counterparty']} {t['description']}")
+                    t for t in pool_txs
+                    if _extract_tx_mandate_id(t.get("raw_json"), t.get("description") or "").lower() == mref_target
                 ]
+            else:
+                candidates = list(pool_grouped.get(norm_pat, []))
+                if not candidates:
+                    bp_fold = _fold_text(base_pat)
+                    candidates = [
+                        t for t in pool_txs
+                        if bp_fold in _fold_text(f"{t['counterparty']} {t['description']}")
+                    ]
             if target_amt is not None:
                 matched = [
                     t for t in candidates
@@ -410,7 +506,10 @@ class RecurringService:
                 item["transactions"] = []
                 item["is_overdue"] = False
             if item.get("is_active", 1):
-                confirmed.append(item)
+                if item_dir == "income":
+                    confirmed_incomes.append(item)
+                else:
+                    confirmed.append(item)
             else:
                 archived.append(item)
 
@@ -584,19 +683,25 @@ class RecurringService:
 
         monthly_total = round(sum(float(c["monthly_equivalent"] or 0.0) for c in confirmed if c.get("is_active", 1)), 2)
         yearly_total = round(monthly_total * 12.0, 2)
+        income_monthly_total = round(sum(float(c["monthly_equivalent"] or 0.0) for c in confirmed_incomes if c.get("is_active", 1)), 2)
+        income_yearly_total = round(income_monthly_total * 12.0, 2)
 
         return {
             "confirmed": confirmed,
+            "confirmed_incomes": confirmed_incomes,
             "archived": archived,
             "proposals": proposals[:50],
             "expired_proposals": expired_proposals[:30],
             "ignored": ignored,
             "summary": {
                 "confirmed_count": len(confirmed),
+                "income_confirmed_count": len(confirmed_incomes),
                 "proposals_count": len(proposals),
                 "expired_count": len(expired_proposals) + len(archived),
                 "monthly_total": monthly_total,
                 "yearly_total": yearly_total,
+                "income_monthly_total": income_monthly_total,
+                "income_yearly_total": income_yearly_total,
                 "lookback_months": lookback_months,
             },
         }
@@ -618,53 +723,82 @@ class RecurringService:
         with self.db.session() as conn:
             row = conn.execute(
                 "SELECT COALESCE(SUM(monthly_equivalent), 0) AS total "
-                "FROM recurring_items WHERE status = 'confirmed' AND is_active = 1"
+                "FROM recurring_items WHERE status = 'confirmed' AND is_active = 1 AND COALESCE(direction, 'expense') = 'expense'"
             ).fetchone()
         return round(float(row["total"] or 0.0), 2)
 
-    def classify_fixed_transactions(self, tx_rows: list[dict[str, Any]]) -> dict[int, str]:
+    def classify_fixed_transactions(
+        self,
+        tx_rows: list[dict[str, Any]],
+        include_heuristic_income: bool = True,
+    ) -> dict[int, str]:
         """Map transaction IDs -> fixed contract/income label.
 
         - Debits (< 0): matched against confirmed recurring_items (active or archived),
-          with normalized merchant keys and tariff-increase tolerance when no sibling
-          contract shares the same merchant.
-        - Credits (> 0): matched as fixed income using DB-wide recurring income history
-          (>= 2 distinct months with consistent amount, or regular salary/benefit keywords),
-          excluding internal transfers and merchant refunds/returns.
+          with normalized merchant keys, optional SEPA mandate_id (mref:), and
+          tariff-increase tolerance when no sibling contract shares the same merchant.
+        - Credits (> 0): matched against confirmed income recurring_items; when
+          include_heuristic_income=True, also falls back to DB-wide recurring income
+          history (>= 2 distinct months with consistent amount, or regular salary/benefit
+          keywords), excluding internal transfers and merchant refunds/returns.
         """
         fixed_map: dict[int, str] = {}
+        if not tx_rows:
+            return fixed_map
+
         with self.db.session() as conn:
             confirmed_items = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT name, match_pattern, expected_amount, category_id FROM recurring_items WHERE status = 'confirmed'"
+                    "SELECT name, match_pattern, expected_amount, category_id, COALESCE(direction, 'expense') AS direction "
+                    "FROM recurring_items WHERE status = 'confirmed'"
                 ).fetchall()
             ]
-            # Compute recurring income keys across full DB so single-month filters stay accurate
-            all_pos_rows = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
-                           COALESCE(c.kind, 'expense') AS cat_kind,
-                           COALESCE(c.name, '') AS cat_name
-                    FROM transactions t
-                    LEFT JOIN categories c ON t.category_id = c.id
-                    WHERE t.amount > 0
-                      AND COALESCE(c.kind, 'expense') != 'transfer'
-                    """
-                ).fetchall()
-            ]
+            all_pos_rows: list[dict[str, Any]] = []
+            if include_heuristic_income:
+                # Compute recurring income keys across full DB so single-month filters stay accurate
+                all_pos_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description,
+                               COALESCE(c.kind, 'expense') AS cat_kind,
+                               COALESCE(c.name, '') AS cat_name
+                        FROM transactions t
+                        LEFT JOIN categories c ON t.category_id = c.id
+                        WHERE t.amount > 0
+                          AND COALESCE(c.kind, 'expense') != 'transfer'
+                        """
+                    ).fetchall()
+                ]
 
-        parsed_items: list[tuple[str, str, str, float | None, int | None]] = []
-        base_counts: Counter[str] = Counter()
-        for item in confirmed_items:
-            base_pat, target_amt = parse_match_pattern(item["match_pattern"])
-            if base_pat:
-                norm_pat = normalize_merchant_key(base_pat) or base_pat
-                bp_fold = _fold_text(base_pat)
-                parsed_items.append((item["name"], bp_fold, norm_pat, target_amt, item.get("category_id")))
-                base_counts[norm_pat] += 1
+            parsed_items: list[tuple[str, str, str, str, float | None, int | None]] = []
+            base_counts: Counter[tuple[str, str]] = Counter()
+            has_mref_pattern = False
+            for item in confirmed_items:
+                base_pat, target_amt = parse_match_pattern(item["match_pattern"])
+                if base_pat:
+                    d_dir = item.get("direction") or "expense"
+                    if base_pat.startswith("mref:"):
+                        norm_pat = base_pat
+                        has_mref_pattern = True
+                    else:
+                        norm_pat = normalize_merchant_key(base_pat) or base_pat
+                    bp_fold = _fold_text(base_pat)
+                    parsed_items.append((d_dir, item["name"], bp_fold, norm_pat, target_amt, item.get("category_id")))
+                    base_counts[(d_dir, norm_pat)] += 1
+
+            raw_json_by_id: dict[int, str] = {}
+            if has_mref_pattern:
+                missing_ids = [int(tx["id"]) for tx in tx_rows if "raw_json" not in tx and tx.get("id") is not None]
+                for i in range(0, len(missing_ids), 400):
+                    chunk = missing_ids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    for r in conn.execute(
+                        f"SELECT id, raw_json FROM transactions WHERE id IN ({ph})",
+                        chunk,
+                    ).fetchall():
+                        raw_json_by_id[int(r["id"])] = r["raw_json"] or ""
 
         salary_re = re.compile(
             r"gehalt|lohn|salaire|entgelt|kindergeld|elterngeld|bayerngeld|familienkasse|rente|pension|besoldung",
@@ -672,26 +806,26 @@ class RecurringService:
         )
         refund_cat_re = re.compile(r"remboursement|retour|refund", re.IGNORECASE)
 
-        # Identify recurring positive income keys DB-wide
-        income_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for pr in all_pos_rows:
-            if refund_cat_re.search(pr.get("cat_name") or ""):
-                continue
-            nk = normalize_merchant_key(pr.get("counterparty") or "", pr.get("description") or "")
-            if len(nk) >= 3:
-                income_by_key[nk].append(pr)
-
         recurring_income_keys: dict[str, str] = {}
-        for key, items in income_by_key.items():
-            months = {str(it["booking_date"])[:7] for it in items}
-            if len(months) >= 2:
-                amts = [float(it["amount"]) for it in items]
-                med = statistics.median(amts)
-                if med > 0:
-                    consistent = sum(1 for a in amts if abs(a - med) / med <= 0.30)
-                    if consistent >= 2:
-                        sample_cp = (items[-1].get("counterparty") or key)[:30]
-                        recurring_income_keys[key] = f"Revenu régulier ({sample_cp})"
+        if include_heuristic_income and all_pos_rows:
+            income_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for pr in all_pos_rows:
+                if refund_cat_re.search(pr.get("cat_name") or ""):
+                    continue
+                nk = normalize_merchant_key(pr.get("counterparty") or "", pr.get("description") or "")
+                if len(nk) >= 3:
+                    income_by_key[nk].append(pr)
+
+            for key, items in income_by_key.items():
+                months = {str(it["booking_date"])[:7] for it in items}
+                if len(months) >= 2:
+                    amts = [float(it["amount"]) for it in items]
+                    med = statistics.median(amts)
+                    if med > 0:
+                        consistent = sum(1 for a in amts if abs(a - med) / med <= 0.30)
+                        if consistent >= 2:
+                            sample_cp = (items[-1].get("counterparty") or key)[:30]
+                            recurring_income_keys[key] = f"Revenu régulier ({sample_cp})"
 
         for tx in tx_rows:
             tid = tx["id"]
@@ -706,34 +840,298 @@ class RecurringService:
             if cat_kind == "transfer":
                 continue
 
-            if amt < 0:
+            raw_json_val = tx["raw_json"] if "raw_json" in tx else raw_json_by_id.get(int(tid), "")
+
+            def _matches_saved_item(item_dir: str) -> str | None:
                 abs_amt = abs(amt)
                 tx_cat_id = tx.get("category_id")
-                for name, bp_fold, norm_pat, target_amt, item_cat_id in parsed_items:
-                    is_match = (
-                        norm_pat == norm_key
-                        or (len(norm_pat) >= 3 and norm_pat in norm_key)
-                        or (len(bp_fold) >= 3 and bp_fold in combined_fold)
-                    )
+                tx_mref = _extract_tx_mandate_id(raw_json_val, desc).lower() if has_mref_pattern else ""
+                for d_dir, name, bp_fold, norm_pat, target_amt, item_cat_id in parsed_items:
+                    if d_dir != item_dir:
+                        continue
+                    if norm_pat.startswith("mref:"):
+                        is_match = bool(tx_mref and tx_mref == norm_pat[5:].strip().lower())
+                    else:
+                        is_match = (
+                            norm_pat == norm_key
+                            or (len(norm_pat) >= 3 and norm_pat in norm_key)
+                            or (len(bp_fold) >= 3 and bp_fold in combined_fold)
+                        )
                     if not is_match:
                         continue
-                    has_sibling = base_counts[norm_pat] > 1
+                    has_sibling = base_counts[(d_dir, norm_pat)] > 1
                     if (
                         target_amt is None
                         or abs(abs_amt - target_amt) <= max(2.0, target_amt * 0.25)
                         or (not has_sibling and item_cat_id is not None and tx_cat_id == item_cat_id)
                     ):
-                        fixed_map[tid] = name
-                        break
+                        return name
+                return None
+
+            if amt < 0:
+                hit = _matches_saved_item("expense")
+                if hit:
+                    fixed_map[tid] = hit
             elif amt > 0:
-                if refund_cat_re.search(cat_name):
-                    continue
-                if salary_re.search(combined_fold):
-                    fixed_map[tid] = "Revenu régulier"
-                elif norm_key in recurring_income_keys:
-                    fixed_map[tid] = recurring_income_keys[norm_key]
+                hit = _matches_saved_item("income")
+                if hit:
+                    fixed_map[tid] = hit
+                elif include_heuristic_income and not refund_cat_re.search(cat_name):
+                    if salary_re.search(combined_fold):
+                        fixed_map[tid] = "Revenu régulier"
+                    elif norm_key in recurring_income_keys:
+                        fixed_map[tid] = recurring_income_keys[norm_key]
 
         return fixed_map
+
+    def analyze_transactions_for_recurring(self, tx_ids: list[int]) -> dict[str, Any]:
+        """Validate a set of transactions for manual recurring item creation & infer cadence."""
+        unique_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for raw_id in tx_ids or []:
+            try:
+                tid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if tid > 0 and tid not in seen_ids:
+                seen_ids.add(tid)
+                unique_ids.append(tid)
+
+        if not unique_ids:
+            return {
+                "valid": False,
+                "error": "Sélectionne au moins une transaction.",
+                "tx_ids": [],
+                "transactions": [],
+            }
+
+        ph = ",".join("?" for _ in unique_ids)
+        with self.db.session() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT
+                        t.id, t.account_id, t.booking_date, t.amount,
+                        t.counterparty, t.description, t.category_id, t.raw_json,
+                        a.name AS account_name,
+                        COALESCE(c.name, 'Non catégorisé') AS category_name,
+                        COALESCE(c.kind, 'expense') AS category_kind
+                    FROM transactions t
+                    JOIN accounts a ON t.account_id = a.id
+                    LEFT JOIN categories c ON t.category_id = c.id
+                    WHERE t.id IN ({ph})
+                    ORDER BY t.booking_date ASC, t.id ASC
+                    """,
+                    unique_ids,
+                ).fetchall()
+            ]
+            cat_rows = [dict(r) for r in conn.execute("SELECT id, name, kind, color FROM categories").fetchall()]
+
+        if len(rows) != len(unique_ids):
+            return {
+                "valid": False,
+                "error": "Une ou plusieurs transactions sélectionnées sont introuvables.",
+                "tx_ids": unique_ids,
+                "transactions": [],
+            }
+
+        tx_summaries = [
+            {
+                "id": r["id"],
+                "booking_date": r["booking_date"],
+                "amount": float(r["amount"]),
+                "counterparty": r.get("counterparty") or "",
+                "description": r.get("description") or "",
+                "account_name": r.get("account_name") or "",
+                "category_id": r.get("category_id"),
+                "category_name": r.get("category_name") or "Non catégorisé",
+            }
+            for r in rows
+        ]
+
+        # 1. Must NOT already belong to a confirmed recurring item
+        confirmed_map = self.classify_fixed_transactions(rows, include_heuristic_income=False)
+        already_linked = sorted({confirmed_map[r["id"]] for r in rows if r["id"] in confirmed_map})
+        if already_linked:
+            return {
+                "valid": False,
+                "error": f"Au moins une transaction fait déjà partie d'un abonnement existant ({', '.join(already_linked[:3])}).",
+                "tx_ids": unique_ids,
+                "transactions": tx_summaries,
+            }
+
+        # 2. Same direction (all expenses or all incomes, non-zero)
+        amts = [float(r["amount"]) for r in rows]
+        if any(a == 0 for a in amts):
+            return {
+                "valid": False,
+                "error": "Impossible de créer un abonnement avec une transaction de montant nul.",
+                "tx_ids": unique_ids,
+                "transactions": tx_summaries,
+            }
+        has_neg = any(a < 0 for a in amts)
+        has_pos = any(a > 0 for a in amts)
+        if has_neg and has_pos:
+            return {
+                "valid": False,
+                "error": "Toutes les transactions sélectionnées doivent être dans le même sens (toutes dépenses ou tous revenus).",
+                "tx_ids": unique_ids,
+                "transactions": tx_summaries,
+            }
+        direction = "expense" if has_neg else "income"
+
+        # 3. Same recipient / counterparty (strict check)
+        norm_cps = [_normalize_recipient_strict(r.get("counterparty") or "") for r in rows]
+        if any(not cp for cp in norm_cps):
+            return {
+                "valid": False,
+                "error": "Le destinataire / émetteur est vide sur au moins une transaction sélectionnée.",
+                "direction": direction,
+                "tx_ids": unique_ids,
+                "transactions": tx_summaries,
+            }
+        if len(set(norm_cps)) > 1:
+            distinct_raw: list[str] = []
+            seen_cp: set[str] = set()
+            for r in rows:
+                nc = _normalize_recipient_strict(r.get("counterparty") or "")
+                if nc not in seen_cp:
+                    seen_cp.add(nc)
+                    distinct_raw.append((r.get("counterparty") or "").strip())
+            return {
+                "valid": False,
+                "error": f"Le destinataire doit être identique pour chaque transaction (trouvés : {', '.join(distinct_raw[:3])}).",
+                "direction": direction,
+                "tx_ids": unique_ids,
+                "transactions": tx_summaries,
+            }
+
+        # 4. Consistent amounts within ±10%
+        abs_amts = [abs(a) for a in amts]
+        med_amt = round(float(statistics.median(abs_amts)), 2)
+        if len(abs_amts) == 2:
+            avg_amt = (abs_amts[0] + abs_amts[1]) / 2.0
+            rel_diff = abs(abs_amts[0] - abs_amts[1]) / avg_amt if avg_amt > 0 else 1.0
+            amt_ok = rel_diff <= 0.10 + 1e-6
+            max_dev_pct = round(rel_diff * 100.0, 1)
+        else:
+            deviations = [abs(a - med_amt) / med_amt for a in abs_amts] if med_amt > 0 else [1.0]
+            max_dev = max(deviations)
+            amt_ok = max_dev <= 0.10 + 1e-6
+            max_dev_pct = round(max_dev * 100.0, 1)
+
+        if not amt_ok:
+            return {
+                "valid": False,
+                "error": (
+                    f"Les montants doivent être similaires à ±10 % près "
+                    f"(min : {min(abs_amts):.2f} €, max : {max(abs_amts):.2f} €, écart : {max_dev_pct:.1f} %)."
+                ),
+                "direction": direction,
+                "counterparty": (rows[-1].get("counterparty") or "").strip(),
+                "expected_amount": med_amt,
+                "tx_ids": unique_ids,
+                "transactions": tx_summaries,
+            }
+
+        # 5. Infer frequency from dates (±4 days for monthly/quarterly/yearly, ±2 days for weekly)
+        tx_dates = [date.fromisoformat(str(r["booking_date"])[:10]) for r in rows]
+        detected_freq, freq_msg = infer_frequency_from_dates(tx_dates)
+
+        # 6. Build match pattern (prefer Mandatsreferenz if present and identical across all selected rows)
+        mandates = [_extract_tx_mandate_id(r.get("raw_json"), r.get("description") or "") for r in rows]
+        common_mref = mandates[0] if (mandates[0] and all(m == mandates[0] for m in mandates)) else ""
+        latest = rows[-1]
+        latest_cp = (latest.get("counterparty") or "").strip()
+        latest_desc = (latest.get("description") or "").strip()
+        if common_mref:
+            match_pattern = f"mref:{common_mref.lower()}::{med_amt:.2f}"
+        else:
+            mkey = normalize_merchant_key(latest_cp, latest_desc) or norm_cps[0]
+            match_pattern = f"{mkey}::{med_amt:.2f}"
+
+        # 7. Suggest category
+        uncat_id = next((c["id"] for c in cat_rows if c["name"] == "Non catégorisé"), None)
+        cat_name_to_id = {c["name"]: c["id"] for c in cat_rows}
+        non_uncat = [r["category_id"] for r in rows if r.get("category_id") and r["category_id"] != uncat_id]
+        if non_uncat:
+            sugg_cat_id = Counter(non_uncat).most_common(1)[0][0]
+        elif direction == "income":
+            sugg_cat_id = cat_name_to_id.get("Revenus & Salaires") or next(
+                (c["id"] for c in cat_rows if c.get("kind") == "income"),
+                uncat_id,
+            )
+        else:
+            sugg_cat_id = suggest_recurring_category(
+                latest_cp,
+                latest_desc,
+                [r.get("category_id") for r in rows],
+                uncat_id,
+                cat_name_to_id,
+                CategorizerService(self.db),
+            )
+
+        return {
+            "valid": True,
+            "error": None,
+            "direction": direction,
+            "counterparty": latest_cp,
+            "suggested_name": latest_cp[:60],
+            "match_pattern": match_pattern,
+            "mandate_id": common_mref or None,
+            "expected_amount": med_amt,
+            "detected_frequency": detected_freq,
+            "frequency_auto": detected_freq is not None,
+            "frequency_message": freq_msg,
+            "suggested_category_id": sugg_cat_id,
+            "last_date": max(tx_dates).isoformat(),
+            "occurrences": len(rows),
+            "tx_ids": [r["id"] for r in rows],
+            "transactions": list(reversed(tx_summaries)),
+        }
+
+    def create_from_transactions(
+        self,
+        tx_ids: list[int],
+        name: str | None = None,
+        frequency: str | None = None,
+        category_id: int | None = None,
+        create_rule: bool = True,
+        apply_category: bool = True,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Create a confirmed recurring expense or income from selected transactions."""
+        analysis = self.analyze_transactions_for_recurring(tx_ids)
+        if not analysis.get("valid"):
+            raise ValueError(analysis.get("error") or "Sélection invalide pour créer un abonnement.")
+
+        eff_freq = (frequency or analysis.get("detected_frequency") or "").strip().lower()
+        if eff_freq not in FREQUENCY_FACTORS:
+            raise ValueError(
+                analysis.get("frequency_message")
+                or "Impossible de déterminer la fréquence automatiquement : précise-la manuellement."
+            )
+
+        eff_name = (name or analysis.get("suggested_name") or "").strip()
+        if not eff_name:
+            raise ValueError("Le nom de l'abonnement est requis.")
+
+        eff_cat_id = category_id if category_id is not None else analysis.get("suggested_category_id")
+        return self.confirm_item(
+            name=eff_name,
+            match_pattern=analysis["match_pattern"],
+            frequency=eff_freq,
+            expected_amount=float(analysis["expected_amount"]),
+            category_id=eff_cat_id,
+            last_date=analysis.get("last_date"),
+            occurrences=int(analysis.get("occurrences") or len(analysis["tx_ids"])),
+            tx_ids=analysis["tx_ids"],
+            apply_category=apply_category,
+            create_rule=create_rule,
+            notes=notes,
+            direction=analysis["direction"],
+        )
 
     def confirm_item(
         self,
@@ -748,9 +1146,11 @@ class RecurringService:
         apply_category: bool = True,
         create_rule: bool = True,
         notes: str = "",
+        direction: str = "expense",
     ) -> dict[str, Any]:
         pat = match_pattern.strip().lower()
         base_pat, _ = parse_match_pattern(pat)
+        item_dir = direction if direction in ("expense", "income") else "expense"
         monthly_eq = compute_monthly_equivalent(expected_amount, frequency)
         next_date = None
         if last_date:
@@ -769,11 +1169,12 @@ class RecurringService:
             conn.execute(
                 """
                 INSERT INTO recurring_items
-                    (name, match_pattern, frequency, expected_amount, monthly_equivalent,
+                    (name, match_pattern, direction, frequency, expected_amount, monthly_equivalent,
                      category_id, status, last_date, next_expected_date, occurrences, is_active, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(match_pattern) DO UPDATE SET
                     name = excluded.name,
+                    direction = excluded.direction,
                     frequency = excluded.frequency,
                     expected_amount = excluded.expected_amount,
                     monthly_equivalent = excluded.monthly_equivalent,
@@ -788,6 +1189,7 @@ class RecurringService:
                 (
                     name.strip(),
                     pat,
+                    item_dir,
                     frequency,
                     round(abs(expected_amount), 2),
                     monthly_eq,
@@ -817,7 +1219,7 @@ class RecurringService:
                     )
                     categorized_tx += cur.rowcount
 
-            if create_rule and category_id and len(base_pat) >= 3:
+            if create_rule and category_id and len(base_pat) >= 3 and not base_pat.startswith("mref:"):
                 exists = conn.execute(
                     "SELECT id FROM categorization_rules WHERE LOWER(pattern) = ?",
                     (base_pat,),

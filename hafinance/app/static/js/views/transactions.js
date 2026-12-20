@@ -2,6 +2,7 @@ import { api } from "../api.js";
 import { fmtDate, fmtEur, fmtMonth, renderDonutChart } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 import { openTransactionModal } from "./tx_modal.js";
+import { openCreateRecurringModal } from "./recurring_modal.js";
 
 export async function renderTransactions() {
   const root = document.getElementById("view-root");
@@ -149,7 +150,7 @@ export async function renderTransactions() {
           return `
         <tr class="tx-clickable-row" data-tx-id="${t.id}" title="Cliquer pour voir tous les détails">
           <td style="width:32px;padding-right:4px;">
-            <input type="checkbox" class="tx-bulk-chk" data-tx-id="${t.id}" style="width:auto;cursor:pointer;" aria-label="Sélectionner l'opération ${t.id}" />
+            <input type="checkbox" class="tx-bulk-chk" data-tx-id="${t.id}" data-counterparty="${esc(t.counterparty || "")}" data-is-recurring="${t.is_recurring_item ? "1" : "0"}" style="width:auto;cursor:pointer;" aria-label="Sélectionner l'opération ${t.id}" />
           </td>
           <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
           <td>
@@ -313,6 +314,7 @@ export async function renderTransactions() {
           ${bulkCatOpts}
         </select>
         <button type="button" class="btn btn-sm" id="btn-tx-bulk-apply">✓ Appliquer en masse</button>
+        <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-tx-bulk-recurring">🔁 Créer un abonnement</button>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-tx-bulk-clear">Annuler</button>
       </div>
     </div>
@@ -794,8 +796,19 @@ export async function renderTransactions() {
   const bulkBar = document.getElementById("tx-bulk-bar");
   const bulkCountEl = document.getElementById("tx-bulk-count");
   const bulkAllChk = document.getElementById("tx-bulk-all");
+  const bulkRecBtn = document.getElementById("btn-tx-bulk-recurring");
   const bulkChks = Array.from(document.querySelectorAll(".tx-bulk-chk"));
   let lastBulkIdx = -1;
+
+  const normCounterparty = (raw) =>
+    String(raw || "")
+      .toLowerCase()
+      .replace(/ä/g, "ae")
+      .replace(/ö/g, "oe")
+      .replace(/ü/g, "ue")
+      .replace(/ß/g, "ss")
+      .replace(/\s+/g, " ")
+      .trim();
 
   const syncBulkBar = () => {
     const checked = bulkChks.filter((c) => c.checked);
@@ -805,7 +818,22 @@ export async function renderTransactions() {
       bulkAllChk.checked = bulkChks.length > 0 && checked.length === bulkChks.length;
       bulkAllChk.indeterminate = checked.length > 0 && checked.length < bulkChks.length;
     }
+    if (bulkRecBtn) {
+      const noExistingRec = checked.length >= 1 && checked.every((c) => c.dataset.isRecurring === "0");
+      const cps = checked.map((c) => normCounterparty(c.dataset.counterparty));
+      const sameCp = cps.length >= 1 && cps.every(Boolean) && new Set(cps).size === 1;
+      bulkRecBtn.classList.toggle("hidden", !(noExistingRec && sameCp));
+    }
   };
+
+  bulkRecBtn?.addEventListener("click", () => {
+    const ids = bulkChks.filter((c) => c.checked).map((c) => Number(c.dataset.txId));
+    if (!ids.length) return;
+    openCreateRecurringModal({
+      initialTxIds: ids,
+      onCreated: () => renderTransactions(),
+    });
+  });
 
   bulkAllChk?.addEventListener("change", () => {
     bulkChks.forEach((c) => {

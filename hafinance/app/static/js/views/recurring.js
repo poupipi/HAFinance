@@ -2,11 +2,13 @@ import { api } from "../api.js";
 import { fmtDate, fmtEur } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 import { openTransactionModal } from "./tx_modal.js";
+import { openCreateRecurringModal } from "./recurring_modal.js";
 
 export async function renderRecurring() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = `
+    <button class="btn btn-sm" id="btn-rec-add-manual">+ Ajouter un abonnement</button>
     <select id="rec-months-select" style="width:auto;min-width:190px;padding:6px 10px;">
       <option value="12" ${state.recurringMonths === 12 ? "selected" : ""}>12 derniers mois (actifs)</option>
       <option value="24" ${state.recurringMonths === 24 ? "selected" : ""}>24 derniers mois</option>
@@ -14,6 +16,12 @@ export async function renderRecurring() {
     </select>
     <button class="btn btn-secondary btn-sm" id="btn-rec-refresh">↻ Re-détecter</button>
     <button class="btn btn-danger btn-sm" id="btn-rec-reset" title="Remettre à zéro pour re-détecter proprement">↺ Réinitialiser</button>`;
+  document.getElementById("btn-rec-add-manual")?.addEventListener("click", () => {
+    openCreateRecurringModal({
+      initialTxIds: [],
+      onCreated: () => renderRecurring(),
+    });
+  });
   document.getElementById("rec-months-select")?.addEventListener("change", (e) => {
     state.recurringMonths = Number(e.target.value);
     renderRecurring();
@@ -45,7 +53,7 @@ export async function renderRecurring() {
                 <td><span class="badge">${esc(t.account_name || "—")}</span></td>
                 <td>${esc(t.counterparty || "—")}</td>
                 <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description || "—")}</td>
-                <td class="num negative" style="font-weight:600;">${fmtEur(t.amount)}</td>
+                <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:600;">${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}</td>
               </tr>`
               )
               .join("")}
@@ -98,14 +106,16 @@ export async function renderRecurring() {
         .join("")
     : `<tr><td colspan="5" class="muted" style="text-align:center;padding:22px;">Aucune nouvelle dépense récurrente en attente de confirmation.</td></tr>`;
 
-  const freqSectionsSpec = [
-    { key: "monthly", icon: "📅", title: "Dépenses mensuelles", unit: "/mois", badgeCls: "badge-checking" },
-    { key: "quarterly", icon: "📆", title: "Dépenses trimestrielles", unit: "/trim.", badgeCls: "badge-investment" },
-    { key: "yearly", icon: "🗓️", title: "Dépenses annuelles", unit: "/an", badgeCls: "badge-savings" },
-    { key: "weekly", icon: "⏱️", title: "Dépenses hebdomadaires", unit: "/sem.", badgeCls: "badge-loan" },
+  const freqSectionsSpec = (isIncome) => [
+    { key: "monthly", icon: "📅", title: isIncome ? "Revenus mensuels" : "Dépenses mensuelles", unit: "/mois", badgeCls: isIncome ? "badge-savings" : "badge-checking" },
+    { key: "quarterly", icon: "📆", title: isIncome ? "Revenus trimestriels" : "Dépenses trimestrielles", unit: "/trim.", badgeCls: "badge-investment" },
+    { key: "yearly", icon: "🗓️", title: isIncome ? "Revenus annuels" : "Dépenses annuelles", unit: "/an", badgeCls: "badge-savings" },
+    { key: "weekly", icon: "⏱️", title: isIncome ? "Revenus hebdomadaires" : "Dépenses hebdomadaires", unit: "/sem.", badgeCls: "badge-loan" },
   ];
 
-  const renderConfirmedRow = (r, isMonthly) => {
+  const renderConfirmedRow = (r, isMonthly, isIncome) => {
+    const sign = isIncome ? "+" : "-";
+    const amtCls = isIncome ? "positive" : "negative";
     const secondColVal = isMonthly
       ? `${fmtEur(Number(r.monthly_equivalent || 0) * 12)}/an`
       : `${fmtEur(r.monthly_equivalent)}/mois`;
@@ -114,7 +124,7 @@ export async function renderRecurring() {
         <td>
           <div style="font-weight:600;">
             ${esc(r.name)}
-            ${r.is_overdue ? `<span class="badge badge-loan" style="margin-left:6px;">⚠️ Plus de débit récent</span>` : ""}
+            ${r.is_overdue ? `<span class="badge badge-loan" style="margin-left:6px;">⚠️ ${isIncome ? "Plus de versement récent" : "Plus de débit récent"}</span>` : ""}
           </div>
           <div class="muted" style="font-size:0.76rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span>Motif : <code>${esc(r.match_pattern)}</code> • ${r.occurrences || 0} op.</span>
@@ -123,7 +133,7 @@ export async function renderRecurring() {
         </td>
         <td><span class="dot" style="background:${esc(r.category_color)}"></span> ${esc(r.category_name)}</td>
         <td style="white-space:nowrap;">${esc(fmtDate(r.next_expected_date))}</td>
-        <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
+        <td class="num ${amtCls}" style="font-weight:700;">${sign}${fmtEur(r.expected_amount)}</td>
         <td class="num muted">${secondColVal}</td>
         <td class="num" style="white-space:nowrap;">
           <button class="btn btn-secondary btn-sm btn-rec-edit" data-id="${r.id}" data-name="${esc(r.name)}" data-pattern="${esc(r.match_pattern)}" title="Modifier le motif de détection (ex: numéro de contrat)">✏️</button>
@@ -136,29 +146,31 @@ export async function renderRecurring() {
       </tr>`;
   };
 
-  const confirmedTablesHtml = data.confirmed.length
-    ? freqSectionsSpec
-        .map((spec) => {
-          const group = data.confirmed
-            .filter((r) => r.frequency === spec.key)
-            .sort((a, b) => Number(b.expected_amount || 0) - Number(a.expected_amount || 0));
-          if (!group.length) return "";
-          const isMonthly = spec.key === "monthly";
-          const sumPeriod = group.reduce((acc, r) => acc + Number(r.expected_amount || 0), 0);
-          const sumMonthly = group.reduce((acc, r) => acc + Number(r.monthly_equivalent || 0), 0);
-          const sumYearly = sumMonthly * 12;
-          const summaryPill = isMonthly
-            ? `<strong class="negative">-${fmtEur(sumPeriod)}/mois</strong> <span class="muted" style="font-size:0.8rem;">(${fmtEur(sumYearly)}/an)</span>`
-            : `<strong class="negative">-${fmtEur(sumPeriod)}${spec.unit}</strong> <span class="muted" style="font-size:0.8rem;">(lissé : ${fmtEur(sumMonthly)}/mois • ${fmtEur(sumYearly)}/an)</span>`;
+  const renderConfirmedTables = (items, isIncome) => {
+    const sign = isIncome ? "+" : "-";
+    const amtCls = isIncome ? "positive" : "negative";
+    return freqSectionsSpec(isIncome)
+      .map((spec) => {
+        const group = items
+          .filter((r) => r.frequency === spec.key)
+          .sort((a, b) => Number(b.expected_amount || 0) - Number(a.expected_amount || 0));
+        if (!group.length) return "";
+        const isMonthly = spec.key === "monthly";
+        const sumPeriod = group.reduce((acc, r) => acc + Number(r.expected_amount || 0), 0);
+        const sumMonthly = group.reduce((acc, r) => acc + Number(r.monthly_equivalent || 0), 0);
+        const sumYearly = sumMonthly * 12;
+        const summaryPill = isMonthly
+          ? `<strong class="${amtCls}">${sign}${fmtEur(sumPeriod)}/mois</strong> <span class="muted" style="font-size:0.8rem;">(${fmtEur(sumYearly)}/an)</span>`
+          : `<strong class="${amtCls}">${sign}${fmtEur(sumPeriod)}${spec.unit}</strong> <span class="muted" style="font-size:0.8rem;">(lissé : ${fmtEur(sumMonthly)}/mois • ${fmtEur(sumYearly)}/an)</span>`;
 
-          return `
+        return `
         <div class="card rec-freq-card" data-freq="${spec.key}" style="margin-bottom:16px;">
           <details open>
             <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;user-select:none;">
               <div style="display:flex;align-items:center;gap:8px;">
                 <span class="rec-chev muted" style="font-size:0.85rem;">▾</span>
                 <strong style="font-size:1.05rem;">${spec.icon} ${spec.title}</strong>
-                <span class="badge ${spec.badgeCls}">${group.length} contrat(s)</span>
+                <span class="badge ${spec.badgeCls}">${group.length} ${isIncome ? "source(s)" : "contrat(s)"}</span>
               </div>
               <div class="num">${summaryPill}</div>
             </summary>
@@ -166,7 +178,7 @@ export async function renderRecurring() {
               <table>
                 <thead>
                   <tr>
-                    <th>Abonnement / Contrat</th>
+                    <th>${isIncome ? "Revenu fixe / Source" : "Abonnement / Contrat"}</th>
                     <th>Catégorie</th>
                     <th>Prochaine échéance</th>
                     <th class="num">Montant (${spec.unit.slice(1)})</th>
@@ -174,11 +186,11 @@ export async function renderRecurring() {
                     <th></th>
                   </tr>
                 </thead>
-                <tbody>${group.map((r) => renderConfirmedRow(r, isMonthly)).join("")}</tbody>
+                <tbody>${group.map((r) => renderConfirmedRow(r, isMonthly, isIncome)).join("")}</tbody>
                 <tfoot>
                   <tr style="font-weight:700;border-top:2px solid var(--border);">
                     <td colspan="3">Total ${spec.title.toLowerCase()} (${group.length})</td>
-                    <td class="num negative">-${fmtEur(sumPeriod)}</td>
+                    <td class="num ${amtCls}">${sign}${fmtEur(sumPeriod)}</td>
                     <td class="num muted">${isMonthly ? `${fmtEur(sumYearly)}/an` : `${fmtEur(sumMonthly)}/mois`}</td>
                     <td></td>
                   </tr>
@@ -187,11 +199,20 @@ export async function renderRecurring() {
             </div>
           </details>
         </div>`;
-        })
-        .join("")
+      })
+      .join("");
+  };
+
+  const confirmedIncomes = data.confirmed_incomes || [];
+  const confirmedIncomeTablesHtml = confirmedIncomes.length
+    ? renderConfirmedTables(confirmedIncomes, true)
+    : "";
+
+  const confirmedTablesHtml = data.confirmed.length
+    ? renderConfirmedTables(data.confirmed, false)
     : `<div class="card" style="margin-bottom:20px;">
         <div class="section-header"><h2>✓ Mes dépenses récurrentes confirmées (0)</h2></div>
-        <div class="muted" style="text-align:center;padding:22px;">Confirme tes premières dépenses récurrentes ci-dessus pour calculer ton budget fixe par fréquence.</div>
+        <div class="muted" style="text-align:center;padding:22px;">Confirme tes premières dépenses récurrentes ci-dessus ou clique sur « + Ajouter un abonnement ».</div>
       </div>`;
 
   const expiredList = data.expired_proposals || [];
@@ -217,7 +238,7 @@ export async function renderRecurring() {
                     <td><strong>${esc(a.name)}</strong> <span class="badge">${freqLabel(a.frequency)}</span></td>
                     <td><span class="badge">Archivé</span></td>
                     <td>${esc(fmtDate(a.last_date))}</td>
-                    <td class="num muted">-${fmtEur(a.expected_amount)}</td>
+                    <td class="num muted">${a.direction === "income" ? "+" : "-"}${fmtEur(a.expected_amount)}</td>
                     <td class="num">
                       <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${a.id}" data-active="true">↺ Réactiver</button>
                       <button class="btn btn-danger btn-sm btn-rec-del" data-id="${a.id}">×</button>
@@ -272,13 +293,21 @@ export async function renderRecurring() {
       <div class="card kpi-card">
         <div class="kpi-label">Charges fixes mensuelles (confirmées)</div>
         <div class="kpi-value negative">-${fmtEur(s.monthly_total)}</div>
-        <div class="kpi-sub">Équivalent mensuel lissé (hebdo + mensuel + trim. + annuel)</div>
+        <div class="kpi-sub">${fmtEur(s.yearly_total)}/an • ${s.confirmed_count} abonnement(s)</div>
       </div>
-      <div class="card kpi-card">
-        <div class="kpi-label">Total annuel estimé</div>
-        <div class="kpi-value">-${fmtEur(s.yearly_total)}</div>
-        <div class="kpi-sub">Sur 12 mois</div>
-      </div>
+      ${
+        s.income_confirmed_count > 0
+          ? `<div class="card kpi-card">
+              <div class="kpi-label">Revenus fixes mensuels (confirmés)</div>
+              <div class="kpi-value positive">+${fmtEur(s.income_monthly_total || 0)}</div>
+              <div class="kpi-sub">+${fmtEur(s.income_yearly_total || 0)}/an • ${s.income_confirmed_count} source(s)</div>
+            </div>`
+          : `<div class="card kpi-card">
+              <div class="kpi-label">Total annuel estimé</div>
+              <div class="kpi-value">-${fmtEur(s.yearly_total)}</div>
+              <div class="kpi-sub">Sur 12 mois</div>
+            </div>`
+      }
       <div class="card kpi-card">
         <div class="kpi-label">Abonnements confirmés</div>
         <div class="kpi-value positive">${s.confirmed_count}</div>
@@ -303,6 +332,8 @@ export async function renderRecurring() {
         </table>
       </div>
     </div>
+
+    ${confirmedIncomeTablesHtml}
 
     ${confirmedTablesHtml}
 

@@ -182,6 +182,13 @@ export const api = {
   aiApply: (items) => apiRequest("api/ai/categorize/apply", { method: "POST", body: { items } }),
 
   recurring: (months = 12) => apiRequest(`api/recurring?months=${months}`),
+  recurringPreviewFromTx: (txIds) =>
+    apiRequest("api/recurring/from-transactions/preview", {
+      method: "POST",
+      body: { tx_ids: txIds.map(Number) },
+    }),
+  recurringCreateFromTx: (payload) =>
+    apiRequest("api/recurring/from-transactions", { method: "POST", body: payload }),
   recurringConfirm: (payload) => apiRequest("api/recurring/confirm", { method: "POST", body: payload }),
   recurringIgnore: (payload) => apiRequest("api/recurring/ignore", { method: "POST", body: payload }),
   recurringDelete: (id) => apiRequest(`api/recurring/${id}`, { method: "DELETE" }),

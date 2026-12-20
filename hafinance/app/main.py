@@ -679,10 +679,13 @@ def list_transactions(
             ).fetchall()
         ]
 
-    fixed_map = RecurringService(db).classify_fixed_transactions(all_rows)
+    rec_svc = RecurringService(db)
+    fixed_map = rec_svc.classify_fixed_transactions(all_rows)
+    confirmed_rec_map = rec_svc.classify_fixed_transactions(all_rows, include_heuristic_income=False)
     for r in all_rows:
         r["is_fixed"] = r["id"] in fixed_map
-        r["recurring_name"] = fixed_map.get(r["id"])
+        r["is_recurring_item"] = r["id"] in confirmed_rec_map
+        r["recurring_name"] = confirmed_rec_map.get(r["id"]) or fixed_map.get(r["id"])
 
     if fixed_filter == "fixed":
         filtered_rows = [r for r in all_rows if r["is_fixed"]]

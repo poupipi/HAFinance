@@ -24,6 +24,21 @@ class RecurringConfirmPayload(BaseModel):
     apply_category: bool = True
     create_rule: bool = True
     notes: str = ""
+    direction: str = Field("expense", pattern="^(expense|income)$")
+
+
+class RecurringFromTxPreviewPayload(BaseModel):
+    tx_ids: list[int] = Field(default_factory=list)
+
+
+class RecurringFromTxCreatePayload(BaseModel):
+    tx_ids: list[int] = Field(..., min_length=1)
+    name: str | None = None
+    frequency: str | None = Field(None, pattern="^(weekly|monthly|quarterly|yearly)$")
+    category_id: int | None = None
+    create_rule: bool = True
+    apply_category: bool = True
+    notes: str = ""
 
 
 class RecurringIgnorePayload(BaseModel):
@@ -34,11 +49,32 @@ class RecurringIgnorePayload(BaseModel):
 
 
 # ------------------------------------------------------------------
-# Recurring Expenses (Weekly / Monthly / Quarterly / Yearly + Confirm)
+# Recurring Expenses & Incomes (Weekly / Monthly / Quarterly / Yearly)
 # ------------------------------------------------------------------
 @router.get("/api/recurring")
 def get_recurring(months: int = Query(12, ge=0, le=120)) -> dict[str, Any]:
     return RecurringService(get_db()).get_overview(lookback_months=months)
+
+
+@router.post("/api/recurring/from-transactions/preview")
+def preview_recurring_from_transactions(payload: RecurringFromTxPreviewPayload) -> dict[str, Any]:
+    return RecurringService(get_db()).analyze_transactions_for_recurring(payload.tx_ids)
+
+
+@router.post("/api/recurring/from-transactions")
+def create_recurring_from_transactions(payload: RecurringFromTxCreatePayload) -> dict[str, Any]:
+    try:
+        return RecurringService(get_db()).create_from_transactions(
+            tx_ids=payload.tx_ids,
+            name=payload.name,
+            frequency=payload.frequency,
+            category_id=payload.category_id,
+            create_rule=payload.create_rule,
+            apply_category=payload.apply_category,
+            notes=payload.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/recurring/reset")

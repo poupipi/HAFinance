@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS recurring_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     match_pattern TEXT NOT NULL UNIQUE,
+    direction TEXT NOT NULL DEFAULT 'expense' CHECK(direction IN ('expense', 'income')),
     frequency TEXT NOT NULL CHECK(frequency IN ('weekly', 'monthly', 'quarterly', 'yearly')),
     expected_amount REAL NOT NULL DEFAULT 0.0,
     monthly_equivalent REAL NOT NULL DEFAULT 0.0,
@@ -319,6 +320,9 @@ class Database:
                 conn.execute("ALTER TABLE amazon_orders ADD COLUMN asin TEXT DEFAULT ''")
             if "website" not in amz_cols:
                 conn.execute("ALTER TABLE amazon_orders ADD COLUMN website TEXT DEFAULT 'amazon.de'")
+            rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(recurring_items)").fetchall()}
+            if "direction" not in rec_cols:
+                conn.execute("ALTER TABLE recurring_items ADD COLUMN direction TEXT NOT NULL DEFAULT 'expense'")
             for name, kind, color, icon in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, ?)",

@@ -2059,6 +2059,153 @@ def test_ha_notifier_publishes_per_account_and_forecast_sensors(tmp_path: Path, 
     assert posted["sensor.hafinance_account_ing_direkt_depot"]["state"] == 32500.0
 
 
+def test_manual_recurring_from_transactions_validation_and_incomes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    import app.main as main_mod
+    import app.routers as routers_mod
+    from app.services.recurring import infer_frequency_from_dates
+    from datetime import date
+
+    # Unit check on date cadence inference (±4 days monthly/quarterly/yearly, ±2 days weekly)
+    assert infer_frequency_from_dates([date(2026, 2, 28), date(2026, 3, 30)])[0] == "monthly"
+    assert infer_frequency_from_dates([date(2026, 1, 15), date(2026, 2, 18)])[0] == "monthly"
+    assert infer_frequency_from_dates([date(2026, 1, 15), date(2026, 2, 22)])[0] is None
+    assert infer_frequency_from_dates([date(2026, 1, 10), date(2026, 4, 12)])[0] == "quarterly"
+    assert infer_frequency_from_dates([date(2025, 6, 1), date(2026, 6, 4)])[0] == "yearly"
+    assert infer_frequency_from_dates([date(2026, 5, 1), date(2026, 5, 8)])[0] == "weekly"
+    assert infer_frequency_from_dates([date(2026, 5, 1)])[0] is None
+
+    test_db = Database(tmp_path / "manual_rec.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(routers_mod, "_db_override", test_db, raising=False)
+
+    with test_db.session() as conn:
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 2500.0, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        uncat_id = cats["Non catégorisé"]
+
+        def add_tx(dh: str, dt: str, amt: float, cp: str, desc: str, raw: dict | None = None) -> int:
+            return conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, raw_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc_id, dh, dt, amt, cp, desc, uncat_id, json.dumps(raw) if raw else None),
+            ).lastrowid
+
+        # 2 monthly expense transactions (±4 days, ±10% amount: 100€ and 108€, same Mandatsreferenz)
+        m1 = add_tx("m1", "2026-09-15", -100.0, "Allianz Versicherung", "Police Auto", {"mandate_id": "MREF-AUTO-01"})
+        m2 = add_tx("m2", "2026-10-17", -108.0, "Allianz Versicherung", "Police Auto", {"mandate_id": "MREF-AUTO-01"})
+
+        # Different recipient
+        other_cp = add_tx("o1", "2026-11-15", -100.0, "HUK Coburg", "Police Auto")
+
+        # Same recipient but amount deviation > 10% (100€ vs 125€)
+        big_dev = add_tx("b1", "2026-11-15", -125.0, "Allianz Versicherung", "Police Habitation", {"mandate_id": "MREF-HAB-02"})
+
+        # Irregular dates (45 days apart) with same counterparty & amount -> requires manual frequency
+        ir1 = add_tx("ir1", "2026-07-01", -39.90, "Fitness Studio", "Cotisation")
+        ir2 = add_tx("ir2", "2026-08-15", -39.90, "Fitness Studio", "Cotisation")
+
+        # Single transaction -> requires manual frequency
+        single_tx = add_tx("s1", "2026-10-05", -14.99, "Cloud Storage", "Abonnement annuel")
+
+        # 2 quarterly income transactions (+250€)
+        inc1 = add_tx("inc1", "2026-07-10", 250.0, "Familienkasse", "Kindergeld Q3")
+        inc2 = add_tx("inc2", "2026-10-12", 250.0, "Familienkasse", "Kindergeld Q4")
+
+    with TestClient(main_mod.app) as client:
+        # 1. Invalid: different counterparties
+        r_cp = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [m1, other_cp]})
+        assert r_cp.status_code == 200
+        assert r_cp.json()["valid"] is False
+        assert "destinataire" in r_cp.json()["error"].lower()
+        assert client.post("/api/recurring/from-transactions", json={"tx_ids": [m1, other_cp], "frequency": "monthly"}).status_code == 400
+
+        # 2. Invalid: amount deviation > 10%
+        r_amt = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [m1, big_dev]})
+        assert r_amt.status_code == 200
+        assert r_amt.json()["valid"] is False
+        assert "10 %" in r_amt.json()["error"]
+        assert client.post("/api/recurring/from-transactions", json={"tx_ids": [m1, big_dev], "frequency": "monthly"}).status_code == 400
+
+        # 3. Invalid: mixed direction (expense + income)
+        r_mix = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [m1, inc1]})
+        assert r_mix.json()["valid"] is False
+
+        # 4. Valid monthly expense with ±4d & ±10% + Mandatsreferenz auto-detection
+        p_ok = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [m1, m2]}).json()
+        assert p_ok["valid"] is True
+        assert p_ok["direction"] == "expense"
+        assert p_ok["detected_frequency"] == "monthly"
+        assert p_ok["frequency_auto"] is True
+        assert p_ok["mandate_id"] == "MREF-AUTO-01"
+        assert p_ok["match_pattern"].startswith("mref:mref-auto-01::")
+
+        c_ok = client.post("/api/recurring/from-transactions", json={"tx_ids": [m1, m2], "name": "Allianz Auto"})
+        assert c_ok.status_code == 200
+        assert c_ok.json()["item"]["frequency"] == "monthly"
+        assert c_ok.json()["item"]["direction"] == "expense"
+
+        # 5. Re-selecting an already-linked transaction MUST fail validation!
+        p_dup = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [m1]}).json()
+        assert p_dup["valid"] is False
+        assert "déjà" in p_dup["error"].lower()
+        assert client.post("/api/recurring/from-transactions", json={"tx_ids": [m1], "frequency": "monthly"}).status_code == 400
+
+        # Verify /api/transactions exposes is_recurring_item=True for m1/m2 and False for big_dev (different mandate!)
+        tx_list = client.get("/api/transactions?limit=50").json()["items"]
+        tx_by_id = {t["id"]: t for t in tx_list}
+        assert tx_by_id[m1]["is_recurring_item"] is True
+        assert tx_by_id[m2]["is_recurring_item"] is True
+        assert tx_by_id[big_dev]["is_recurring_item"] is False
+
+        # 6. Irregular dates -> detected_frequency is None -> 400 without manual frequency, 200 with manual frequency
+        p_ir = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [ir1, ir2]}).json()
+        assert p_ir["valid"] is True
+        assert p_ir["detected_frequency"] is None
+        assert p_ir["frequency_auto"] is False
+        assert client.post("/api/recurring/from-transactions", json={"tx_ids": [ir1, ir2]}).status_code == 400
+        c_ir = client.post("/api/recurring/from-transactions", json={"tx_ids": [ir1, ir2], "frequency": "monthly"})
+        assert c_ir.status_code == 200
+        assert c_ir.json()["item"]["frequency"] == "monthly"
+
+        # 7. Single transaction -> requires manual frequency, succeeds when provided
+        p_s = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [single_tx]}).json()
+        assert p_s["valid"] is True
+        assert p_s["detected_frequency"] is None
+        assert client.post("/api/recurring/from-transactions", json={"tx_ids": [single_tx]}).status_code == 400
+        c_s = client.post("/api/recurring/from-transactions", json={"tx_ids": [single_tx], "frequency": "yearly"})
+        assert c_s.status_code == 200
+        assert c_s.json()["item"]["frequency"] == "yearly"
+
+        # 8. Quarterly recurring INCOME -> auto-detects quarterly, appears in confirmed_incomes & summary
+        p_inc = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [inc1, inc2]}).json()
+        assert p_inc["valid"] is True
+        assert p_inc["direction"] == "income"
+        assert p_inc["detected_frequency"] == "quarterly"
+        c_inc = client.post("/api/recurring/from-transactions", json={"tx_ids": [inc1, inc2], "name": "Kindergeld"})
+        assert c_inc.status_code == 200
+        assert c_inc.json()["item"]["direction"] == "income"
+
+        ov = client.get("/api/recurring?months=12").json()
+        assert len(ov["confirmed_incomes"]) == 1
+        assert ov["confirmed_incomes"][0]["name"] == "Kindergeld"
+        assert ov["confirmed_incomes"][0]["frequency"] == "quarterly"
+        assert ov["summary"]["income_confirmed_count"] == 1
+        assert ov["summary"]["income_monthly_total"] == pytest.approx(250.0 / 3.0, abs=0.02)
+        # Confirmed expenses remain strictly expenses (Allianz Auto, Fitness Studio, Cloud Storage)
+        assert ov["summary"]["confirmed_count"] == 3
+        # Now inc1/inc2 are marked as formal recurring items and cannot be re-added
+        tx_list2 = client.get("/api/transactions?limit=50").json()["items"]
+        tx_by_id2 = {t["id"]: t for t in tx_list2}
+        assert tx_by_id2[inc1]["is_recurring_item"] is True
+        assert client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [inc1]}).json()["valid"] is False
+
+
+
 
 
 
