@@ -764,6 +764,17 @@ body.light .loan-tx-row.is-highlighted {
   background-color: rgba(59, 130, 246, 0.1);
 }
 
+.rec-freq-card details > summary::-webkit-details-marker {
+  display: none;
+}
+.rec-freq-card details > summary .rec-chev {
+  display: inline-block;
+  transition: transform 0.16s ease;
+}
+.rec-freq-card details:not([open]) > summary .rec-chev {
+  transform: rotate(-90deg);
+}
+
 @media (max-width: 920px) {
   .sidebar { display: none; }
   .mobile-nav { display: flex; }

@@ -110,7 +110,7 @@ export async function renderRecurring() {
       : `${fmtEur(r.monthly_equivalent)}/mois`;
     return `
       <tr class="rec-conf-row" data-freq="${esc(r.frequency)}">
-        <td>
+        <td style="padding-left:20px;">
           <div style="font-weight:600;">
             ${esc(r.name)}
             ${r.is_overdue ? `<span class="badge badge-loan" style="margin-left:6px;">⚠️ Plus de débit récent</span>` : ""}
@@ -120,7 +120,6 @@ export async function renderRecurring() {
             <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="conf-tx-${r.id}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(r.transactions || []).length})</button>
           </div>
         </td>
-        <td><span class="dot" style="background:${esc(r.category_color)}"></span> ${esc(r.category_name)}</td>
         <td style="white-space:nowrap;">${esc(fmtDate(r.next_expected_date))}</td>
         <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
         <td class="num muted">${secondColVal}</td>
@@ -131,16 +130,14 @@ export async function renderRecurring() {
         </td>
       </tr>
       <tr id="conf-tx-${r.id}" class="hidden rec-conf-detail" data-freq="${esc(r.frequency)}">
-        <td colspan="6" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
+        <td colspan="5" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
       </tr>`;
   };
 
   const confirmedTablesHtml = data.confirmed.length
     ? freqSectionsSpec
         .map((spec) => {
-          const group = data.confirmed
-            .filter((r) => r.frequency === spec.key)
-            .sort((a, b) => Number(b.expected_amount || 0) - Number(a.expected_amount || 0));
+          const group = data.confirmed.filter((r) => r.frequency === spec.key);
           if (!group.length) return "";
           const isMonthly = spec.key === "monthly";
           const sumPeriod = group.reduce((acc, r) => acc + Number(r.expected_amount || 0), 0);
@@ -149,38 +146,78 @@ export async function renderRecurring() {
           const summaryPill = isMonthly
             ? `<strong class="negative">-${fmtEur(sumPeriod)}/mois</strong> <span class="muted" style="font-size:0.8rem;">(${fmtEur(sumYearly)}/an)</span>`
             : `<strong class="negative">-${fmtEur(sumPeriod)}${spec.unit}</strong> <span class="muted" style="font-size:0.8rem;">(lissé : ${fmtEur(sumMonthly)}/mois • ${fmtEur(sumYearly)}/an)</span>`;
+
+          // Group items inside this frequency table by category (sorted by category subtotal desc)
+          const byCatMap = new Map();
+          for (const r of group) {
+            const cname = r.category_name || "Non catégorisé";
+            const ccolor = r.category_color || "#64748b";
+            if (!byCatMap.has(cname)) {
+              byCatMap.set(cname, { name: cname, color: ccolor, items: [], sumPeriod: 0, sumMonthly: 0 });
+            }
+            const bucket = byCatMap.get(cname);
+            bucket.items.push(r);
+            bucket.sumPeriod += Number(r.expected_amount || 0);
+            bucket.sumMonthly += Number(r.monthly_equivalent || 0);
+          }
+          const catBuckets = Array.from(byCatMap.values()).sort((a, b) => b.sumPeriod - a.sumPeriod);
+
+          const groupedBodyHtml = catBuckets
+            .map((b) => {
+              b.items.sort((a, x) => Number(x.expected_amount || 0) - Number(a.expected_amount || 0));
+              const catSecond = isMonthly
+                ? `${fmtEur(b.sumMonthly * 12)}/an`
+                : `${fmtEur(b.sumMonthly)}/mois`;
+              const catHeaderRow = `
+                <tr style="background:${hexToRgba(b.color, 0.11)};">
+                  <td colspan="2" style="border-left:3px solid ${esc(b.color)};font-weight:700;padding-top:7px;padding-bottom:7px;">
+                    <span class="dot" style="background:${esc(b.color)};margin-right:6px;"></span>
+                    ${esc(b.name)}
+                    <span class="badge" style="margin-left:6px;font-weight:500;">${b.items.length}</span>
+                  </td>
+                  <td class="num negative" style="font-weight:700;">-${fmtEur(b.sumPeriod)}</td>
+                  <td class="num muted" style="font-weight:600;">${catSecond}</td>
+                  <td></td>
+                </tr>`;
+              return catHeaderRow + b.items.map((r) => renderConfirmedRow(r, isMonthly)).join("");
+            })
+            .join("");
+
           return `
         <div class="card rec-freq-card" data-freq="${spec.key}" style="margin-bottom:16px;">
-          <div class="section-header" style="flex-wrap:wrap;gap:8px;">
-            <h2 style="display:flex;align-items:center;gap:8px;">
-              <span>${spec.icon} ${spec.title}</span>
-              <span class="badge ${spec.badgeCls}">${group.length}</span>
-            </h2>
-            <div class="num">${summaryPill}</div>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Abonnement / Contrat</th>
-                  <th>Catégorie</th>
-                  <th>Prochaine échéance</th>
-                  <th class="num">Montant (${spec.unit.slice(1)})</th>
-                  <th class="num">${isMonthly ? "Total/an" : "Lissé/mois"}</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>${group.map((r) => renderConfirmedRow(r, isMonthly)).join("")}</tbody>
-              <tfoot>
-                <tr style="font-weight:700;border-top:2px solid var(--border);">
-                  <td colspan="3">Total ${spec.title.toLowerCase()} (${group.length})</td>
-                  <td class="num negative">-${fmtEur(sumPeriod)}</td>
-                  <td class="num muted">${isMonthly ? `${fmtEur(sumYearly)}/an` : `${fmtEur(sumMonthly)}/mois`}</td>
-                  <td></td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
+          <details open>
+            <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;user-select:none;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="rec-chev muted" style="font-size:0.85rem;">▾</span>
+                <strong style="font-size:1.05rem;">${spec.icon} ${spec.title}</strong>
+                <span class="badge ${spec.badgeCls}">${group.length} contrat(s)</span>
+                <span class="muted" style="font-size:0.78rem;">• ${catBuckets.length} catégorie(s)</span>
+              </div>
+              <div class="num">${summaryPill}</div>
+            </summary>
+            <div class="table-wrap" style="margin-top:12px;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Catégorie / Abonnement</th>
+                    <th>Prochaine échéance</th>
+                    <th class="num">Montant (${spec.unit.slice(1)})</th>
+                    <th class="num">${isMonthly ? "Total/an" : "Lissé/mois"}</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>${groupedBodyHtml}</tbody>
+                <tfoot>
+                  <tr style="font-weight:700;border-top:2px solid var(--border);">
+                    <td colspan="2">Total ${spec.title.toLowerCase()} (${group.length})</td>
+                    <td class="num negative">-${fmtEur(sumPeriod)}</td>
+                    <td class="num muted">${isMonthly ? `${fmtEur(sumYearly)}/an` : `${fmtEur(sumMonthly)}/mois`}</td>
+                    <td></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </details>
         </div>`;
         })
         .join("")
