@@ -168,6 +168,7 @@ def compute_amortization_schedule(
         "monthly_payment": round(payment, 2),
         "current_rate": round(rate, 4),
         "yearly_summary": list(yearly.values()),
+        "past_payments": [r for r in schedule if r["is_past"]],
         "next_payments": [r for r in schedule if not r["is_past"]][:12],
     }
 
@@ -497,9 +498,11 @@ class LoanService:
             if tid in direct_matched_ids or contract_hit:
                 matched_rows.append(r)
 
-        # Classify each matched transaction and extract Zinsen / Tilgung
+        # Classify each matched transaction and extract Zinsen / Tilgung + running remaining balance
         detected_items: list[dict[str, Any]] = []
         base_monthly = float(loan["monthly_payment"])
+        running_bal = float(loan["initial_principal"])
+        annual_rate = float(loan["annual_interest_rate"])
 
         for r in matched_rows:
             desc = str(r["description"] or "")
@@ -516,6 +519,7 @@ class LoanService:
                 kind = "installment"
                 interest = zinsen
                 principal = tilgung
+                running_bal = round(max(0.0, running_bal - tilgung), 2)
             elif zinsen is not None and tilgung is None and abs(zinsen - amt) <= 1.0:
                 kind = "interest_only"
                 interest = amt
@@ -524,14 +528,19 @@ class LoanService:
                 kind = "sondertilgung"
                 interest = 0.0
                 principal = amt
+                running_bal = round(max(0.0, running_bal - amt), 2)
             elif abs(amt - base_monthly) <= max(2.0, base_monthly * 0.02):
                 kind = "installment"
                 interest = None
                 principal = None
+                est_int = round(running_bal * (annual_rate / 100.0) / 12.0, 2)
+                est_prin = max(0.0, round(amt - est_int, 2))
+                running_bal = round(max(0.0, running_bal - est_prin), 2)
             else:
                 kind = "sondertilgung"
                 interest = 0.0
                 principal = amt
+                running_bal = round(max(0.0, running_bal - amt), 2)
 
             detected_items.append(
                 {
@@ -544,6 +553,7 @@ class LoanService:
                     "kind": kind,
                     "interest": interest,
                     "principal": principal,
+                    "remaining_balance": running_bal,
                     "matched_by_iban": bool(loan_iban_clean and loan_iban_clean in tx_ibans_map.get(int(r["id"]), set())),
                 }
             )

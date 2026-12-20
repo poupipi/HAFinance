@@ -897,7 +897,108 @@ export function renderSecurityPriceChart(histData, opts = {}) {
   `;
 }
 
-export function renderLoanComparisonChart(simData) {
+const LOAN_TIER_COLORS = ["#3b82f6", "#8b5cf6", "#06b6d4", "#ec4899", "#f59e0b", "#f97316"];
+
+export function enrichLoanExecutedTransactions(matchedTxs = [], fallbackPastPayments = []) {
+  let raw = [];
+  if (Array.isArray(matchedTxs) && matchedTxs.length) {
+    raw = matchedTxs.map((t, idx) => ({
+      tx_key: t.tx_id ? `tx-${t.tx_id}` : `det-${idx}-${t.booking_date}`,
+      tx_id: t.tx_id ?? null,
+      date: String(t.booking_date || "").slice(0, 10),
+      kind: t.kind || "installment",
+      account_name: t.account_name || "Banque",
+      amount: Number(t.amount || 0),
+      interest: t.interest !== null && t.interest !== undefined ? Number(t.interest) : null,
+      principal: t.principal !== null && t.principal !== undefined ? Number(t.principal) : null,
+      remaining_balance: t.remaining_balance !== null && t.remaining_balance !== undefined ? Number(t.remaining_balance) : null,
+      description: t.description || "",
+      source: "bank",
+    }));
+  } else if (Array.isArray(fallbackPastPayments) && fallbackPastPayments.length) {
+    fallbackPastPayments.forEach((p, idx) => {
+      const st = Number(p.sondertilgung || 0);
+      if (st > 0) {
+        raw.push({
+          tx_key: `sched-st-${idx}-${p.date}`,
+          tx_id: null,
+          date: String(p.date || "").slice(0, 10),
+          kind: "sondertilgung",
+          account_name: "Échéancier",
+          amount: st,
+          interest: 0,
+          principal: st,
+          remaining_balance: Number(p.remaining_balance || 0) + Number(p.principal || 0),
+          description: "Sondertilgung (échéancier)",
+          source: "schedule",
+        });
+      }
+      raw.push({
+        tx_key: `sched-${idx}-${p.date}`,
+        tx_id: null,
+        date: String(p.date || "").slice(0, 10),
+        kind: "installment",
+        account_name: "Échéancier",
+        amount: Number(p.payment || 0),
+        interest: Number(p.interest || 0),
+        principal: Number(p.principal || 0),
+        remaining_balance: Number(p.remaining_balance || 0),
+        description: `Échéance #${p.month}`,
+        source: "schedule",
+      });
+    });
+  }
+
+  raw.sort((a, b) => a.date.localeCompare(b.date));
+
+  // Assign distinct colors per monthly installment amount tier (change >= 0.50 € -> next color)
+  const tiers = [];
+  let prevTierIdx = -1;
+  const items = raw.map((it) => {
+    if (it.kind === "sondertilgung") {
+      return {
+        ...it,
+        color: "#10b981",
+        radius: 7.2,
+        payment_changed: false,
+        tier_index: null,
+      };
+    }
+    if (it.kind === "interest_only") {
+      return {
+        ...it,
+        color: "#94a3b8",
+        radius: 3.6,
+        payment_changed: false,
+        tier_index: null,
+      };
+    }
+    let tierIdx = tiers.findIndex((tr) => Math.abs(tr.amount - it.amount) < 0.5);
+    if (tierIdx === -1) {
+      tierIdx = tiers.length;
+      tiers.push({
+        amount: it.amount,
+        color: LOAN_TIER_COLORS[tierIdx % LOAN_TIER_COLORS.length],
+        count: 0,
+      });
+    }
+    tiers[tierIdx].count += 1;
+    const paymentChanged = prevTierIdx !== -1 && tierIdx !== prevTierIdx;
+    prevTierIdx = tierIdx;
+    return {
+      ...it,
+      color: tiers[tierIdx].color,
+      radius: 4.3,
+      payment_changed: paymentChanged,
+      tier_index: tierIdx,
+    };
+  });
+
+  return { items, tiers };
+}
+
+export function renderLoanComparisonChart(simData, executedItems = [], opts = {}) {
+  const { loanId = "", tiers = [] } = opts || {};
   const baseYearly = simData?.baseline?.yearly_summary || [];
   const simYearly = simData?.simulated?.yearly_summary || [];
   if (!baseYearly.length) return "";
@@ -914,17 +1015,18 @@ export function renderLoanComparisonChart(simData) {
   const firstYr = Number(allYears[0]);
   const lastYr = Number(allYears[allYears.length - 1]);
   const startFrac = simData.start_date ? isoToFracYear(simData.start_date) : firstYr;
+  const txFracs = (executedItems || []).map((it) => isoToFracYear(it.date)).filter((f) => f !== null);
   const basePayoffFrac = simData.baseline?.payoff_date ? isoToFracYear(simData.baseline.payoff_date) : lastYr + 1;
   const simPayoffFrac = simData.simulated?.payoff_date ? isoToFracYear(simData.simulated.payoff_date) : lastYr + 1;
-  const minYr = Math.min(startFrac ?? firstYr, firstYr);
+  const minYr = Math.min(startFrac ?? firstYr, firstYr, ...(txFracs.length ? [Math.min(...txFracs)] : []));
   const maxYr = Math.max(basePayoffFrac ?? lastYr + 1, simPayoffFrac ?? lastYr + 1, minYr + 1);
 
   const yearCount = Math.ceil(maxYr) - Math.floor(minYr) + 1;
   const w = 780;
-  const h = yearCount > 24 ? 250 : 238;
+  const h = yearCount > 24 ? 260 : 248;
   const padL = 70;
   const padR = 18;
-  const padT = 22;
+  const padT = 24;
   const padB = yearCount > 24 ? 38 : 30;
   const cw = w - padL - padR;
   const ch = h - padT - padB;
@@ -980,32 +1082,104 @@ export function renderLoanComparisonChart(simData) {
     const diff = Math.max(0, bp.v - sp.v);
     const tip = `${sp.label} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)}${diff > 0 ? ` (écart : -${fmtEur(diff)})` : ""}`;
     dots += `
-      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="3.0" fill="#10b981" stroke="var(--card)" stroke-width="1">
+      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="2.3" fill="#10b981" stroke="var(--card)" stroke-width="0.9" opacity="0.65">
         <title>${escSvg(tip)}</title>
       </circle>`;
   });
 
+  // Helper to estimate Y balance on baseline curve if remaining_balance is missing
+  const interpBalance = (frac) => {
+    const pts = basePts.map((p, idx) => ({
+      f: idx === 0 && startFrac !== null ? startFrac : Number(p.yr) + 1,
+      v: p.v,
+    }));
+    for (let i = 1; i < pts.length; i++) {
+      if (frac <= pts[i].f) {
+        const span = Math.max(1e-6, pts[i].f - pts[i - 1].f);
+        const t = Math.max(0, Math.min(1, (frac - pts[i - 1].f) / span));
+        return pts[i - 1].v + (pts[i].v - pts[i - 1].v) * t;
+      }
+    }
+    return pts[pts.length - 1]?.v ?? initBal;
+  };
+
+  // Draw executed transaction points (normal monthly dots first, larger green Sondertilgung dots on top)
+  const orderedTx = [
+    ...(executedItems || []).filter((it) => it.kind !== "sondertilgung"),
+    ...(executedItems || []).filter((it) => it.kind === "sondertilgung"),
+  ];
+  let txDots = "";
+  orderedTx.forEach((it) => {
+    const frac = isoToFracYear(it.date);
+    if (frac === null) return;
+    const bal = it.remaining_balance !== null && it.remaining_balance !== undefined ? it.remaining_balance : interpBalance(frac);
+    const px = xOfYr(frac);
+    const py = yOf(bal);
+    const isSt = it.kind === "sondertilgung";
+    const kindTxt = isSt
+      ? "Sondertilgung"
+      : it.kind === "interest_only"
+      ? "Intérêts intercalaires"
+      : it.payment_changed
+      ? "Mensualité (nouveau palier)"
+      : "Mensualité";
+    const detailParts = [`${fmtDate(it.date)} • ${kindTxt} : ${fmtEur(it.amount)}`];
+    if (it.interest !== null || it.principal !== null) {
+      detailParts.push(`Zinsen ${it.interest !== null ? fmtEur(it.interest) : "—"} / Tilgung ${it.principal !== null ? fmtEur(it.principal) : "—"}`);
+    }
+    detailParts.push(`Capital restant : ${fmtEur(bal)}`);
+    const shortCallout = `${fmtDate(it.date)} • ${fmtEur(it.amount)}`;
+    txDots += `
+      <g class="loan-tx-point"
+        data-loan-id="${escSvg(loanId)}"
+        data-tx-key="${escSvg(it.tx_key)}"
+        data-x="${px.toFixed(1)}"
+        data-y="${py.toFixed(1)}"
+        data-color="${escSvg(it.color)}"
+        data-r="${it.radius}"
+        data-callout="${escSvg(shortCallout)}">
+        <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="9" fill="transparent" />
+        <circle class="loan-tx-dot" cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${it.radius}"
+          fill="${escSvg(it.color)}" stroke="${isSt ? "#ffffff" : "var(--card)"}" stroke-width="${isSt ? "1.8" : "1.2"}" />
+        <title>${escSvg(detailParts.join("\n") + "\nCliquer pour mettre en valeur dans la table")}</title>
+      </g>`;
+  });
+
+  const hasSt = (executedItems || []).some((it) => it.kind === "sondertilgung");
+  const hasIntOnly = (executedItems || []).some((it) => it.kind === "interest_only");
+  const tierLegendHtml = (tiers || [])
+    .map(
+      (tr) =>
+        `<span><span class="dot" style="background:${escSvg(tr.color)};width:8px;height:8px;"></span> Mensualité ${fmtEur(tr.amount)}</span>`
+    )
+    .join("");
+
   return `
-    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+    <svg class="loan-sim-svg" data-loan-id="${escSvg(loanId)}" viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
       <defs>
-        <linearGradient id="loanSimGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#10b981" stop-opacity="0.30" />
+        <linearGradient id="loanSimGrad-${escSvg(loanId || "0")}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#10b981" stop-opacity="0.28" />
           <stop offset="100%" stop-color="#10b981" stop-opacity="0.02" />
         </linearGradient>
       </defs>
       ${vGrid}
       ${grid}
       ${fixedMarker}
-      <path d="${simArea}" fill="url(#loanSimGrad)" />
+      <path d="${simArea}" fill="url(#loanSimGrad-${escSvg(loanId || "0")})" />
       <path d="${baseLine}" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="6 4" />
-      <path d="${simLine}" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round" />
+      <path d="${simLine}" fill="none" stroke="#10b981" stroke-width="2.3" stroke-linejoin="round" />
       ${todayMark.svg}
       ${dots}
+      ${txDots}
+      <g class="loan-tx-active-layer" pointer-events="none"></g>
       ${xLabels}
     </svg>
-    <div style="display:flex;gap:16px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;">
-      <span><span class="dot" style="background:#64748b"></span> Scénario actuel (pointillés)</span>
-      <span><span class="dot" style="background:#10b981"></span> Scénario simulé (Sondertilgung / mensualité)</span>
+    <div style="display:flex;gap:14px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;align-items:center;">
+      <span><span class="dot" style="background:#64748b"></span> Scénario actuel</span>
+      <span><span class="dot" style="background:#10b981"></span> Scénario simulé</span>
+      ${tierLegendHtml}
+      ${hasSt ? `<span><span class="dot" style="background:#10b981;width:12px;height:12px;border:1.5px solid #fff;"></span> <strong>Sondertilgung</strong></span>` : ""}
+      ${hasIntOnly ? `<span><span class="dot" style="background:#94a3b8;width:8px;height:8px;"></span> Intérêts intercalaires</span>` : ""}
       ${todayMark.label ? `<span><span class="dot" style="background:#ec4899"></span> Aujourd'hui (${todayMark.label})</span>` : ""}
       ${feFrac !== null ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}
     </div>

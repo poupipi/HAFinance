@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { fmtDate, fmtDateTime, fmtEur, renderAmortizationChart, renderLoanComparisonChart, renderMarketRatesChart } from "../charts.js";
+import { enrichLoanExecutedTransactions, fmtDate, fmtDateTime, fmtEur, renderLoanComparisonChart, renderMarketRatesChart } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 import { openTransactionModal } from "./tx_modal.js";
 
@@ -117,16 +117,6 @@ export async function renderLoans() {
         </div>
 
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.progress_pct)}%"></div></div>
-
-        <div style="margin:18px 0;">
-          <h3 style="margin:0 0 8px;font-size:0.95rem;">Courbe d'amortissement du capital restant dû</h3>
-          ${renderAmortizationChart(c.yearly_summary, {
-            startDate: loan.start_date,
-            initialPrincipal: loan.initial_principal,
-            payoffDate: c.payoff_date,
-            fixedRateEndDate: loan.fixed_rate_end_date,
-          })}
-        </div>
 
         <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
           <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
@@ -479,6 +469,260 @@ export async function renderLoans() {
     doRefreshRates(document.getElementById("btn-refresh-rates"));
   }
 
+  // Per-loan interactive state linking simulator chart points <-> executed transactions table
+  const loanUiState = new Map();
+  const getLoanUi = (loanId) => {
+    const key = String(loanId);
+    if (!loanUiState.has(key)) {
+      loanUiState.set(key, { sim: null, matchedTxs: null, selectedKey: null });
+    }
+    return loanUiState.get(key);
+  };
+
+  const applyLoanTxHighlight = (loanId, txKey, { scrollTable = false } = {}) => {
+    const st = getLoanUi(loanId);
+    st.selectedKey = txKey || null;
+    const container = document.getElementById(`loan-sim-result-${loanId}`);
+    if (!container) return;
+
+    // 1. Highlight matching table row
+    let matchedRow = null;
+    container.querySelectorAll(".loan-tx-row").forEach((tr) => {
+      const isMatch = Boolean(st.selectedKey && tr.dataset.txKey === st.selectedKey);
+      tr.classList.toggle("is-highlighted", isMatch);
+      if (isMatch) matchedRow = tr;
+    });
+    if (scrollTable && matchedRow) {
+      matchedRow.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    // 2. Highlight matching point on SVG via top active layer (halo + enlarged dot + callout pill)
+    const svg = container.querySelector(".loan-sim-svg");
+    const activeLayer = svg?.querySelector(".loan-tx-active-layer");
+    if (!svg || !activeLayer) return;
+    activeLayer.innerHTML = "";
+    if (!st.selectedKey) return;
+
+    const ptEl = Array.from(svg.querySelectorAll(".loan-tx-point")).find(
+      (g) => g.dataset.txKey === st.selectedKey
+    );
+    if (!ptEl) return;
+
+    const px = Number(ptEl.dataset.x);
+    const py = Number(ptEl.dataset.y);
+    const baseR = Number(ptEl.dataset.r || 4.3);
+    const col = ptEl.dataset.color || "#3b82f6";
+    const callout = ptEl.dataset.callout || "";
+
+    const ns = "http://www.w3.org/2000/svg";
+    const mk = (tag, attrs) => {
+      const el = document.createElementNS(ns, tag);
+      Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+      return el;
+    };
+
+    // Soft outer halo + crisp highlighted dot
+    activeLayer.appendChild(mk("circle", { cx: px, cy: py, r: baseR + 6.5, fill: col, opacity: "0.26" }));
+    activeLayer.appendChild(mk("circle", { cx: px, cy: py, r: baseR + 2.5, fill: col, stroke: "#ffffff", "stroke-width": "2.4" }));
+
+    // Compact callout badge positioned cleanly inside SVG bounds (viewBox width = 780)
+    if (callout) {
+      const boxW = Math.max(118, callout.length * 6.4 + 18);
+      const boxH = 22;
+      let bx = px - boxW / 2;
+      bx = Math.max(72, Math.min(760 - boxW, bx));
+      const placeBelow = py < 56;
+      const by = placeBelow ? py + baseR + 10 : py - baseR - boxH - 10;
+
+      activeLayer.appendChild(
+        mk("rect", {
+          x: bx.toFixed(1),
+          y: by.toFixed(1),
+          width: boxW.toFixed(1),
+          height: boxH,
+          rx: 6,
+          fill: "var(--bg-elevated, #0f172a)",
+          stroke: col,
+          "stroke-width": "1.6",
+        })
+      );
+      const txt = mk("text", {
+        x: (bx + boxW / 2).toFixed(1),
+        y: (by + 14.5).toFixed(1),
+        "text-anchor": "middle",
+        "font-size": "10.5",
+        "font-weight": "700",
+        fill: "var(--text, #f1f5f9)",
+      });
+      txt.textContent = callout;
+      activeLayer.appendChild(txt);
+    }
+  };
+
+  const renderLoanSimAndHistory = (loanId) => {
+    const out = document.getElementById(`loan-sim-result-${loanId}`);
+    const st = getLoanUi(loanId);
+    if (!out || !st.sim) return;
+    const sim = st.sim;
+    const cmp = sim.comparison;
+    const base = sim.baseline;
+    const res = sim.simulated;
+    const yrsSaved = Math.floor(cmp.months_saved / 12);
+    const mosSaved = cmp.months_saved % 12;
+    const savedTimeTxt =
+      cmp.months_saved > 0
+        ? `-${yrsSaved > 0 ? `${yrsSaved} an${yrsSaved > 1 ? "s" : ""} ` : ""}${mosSaved} mois`
+        : "Identique";
+
+    const fixedBox =
+      base.balance_at_fixed_end !== null && res.balance_at_fixed_end !== null
+        ? `<div class="step-box">
+            <div class="kpi-label">Restschuld fin taux fixe (${esc(fmtDate(sim.fixed_rate_end_date))})</div>
+            <div style="font-size:1.15rem;font-weight:700;" class="positive">${fmtEur(res.balance_at_fixed_end)}</div>
+            <div class="muted" style="font-size:0.75rem;">vs ${fmtEur(base.balance_at_fixed_end)} (${cmp.fixed_end_balance_diff > 0 ? `-${fmtEur(cmp.fixed_end_balance_diff)}` : "0 €"})</div>
+          </div>`
+        : "";
+
+    const refiNote =
+      Math.abs(cmp.refinance_rate_impact_eur || 0) >= 1
+        ? `<div class="muted" style="font-size:0.8rem;margin-bottom:8px;">
+            📌 <strong>Impact taux après fin taux fixe (${sim.params.post_fixed_rate}%) :</strong> sans Sondertilgung, un taux à ${sim.params.post_fixed_rate}% changerait ton coût total de
+            <strong class="${cmp.refinance_rate_impact_eur > 0 ? "negative" : "positive"}">${cmp.refinance_rate_impact_eur > 0 ? "+" : ""}${fmtEur(cmp.refinance_rate_impact_eur)}</strong>.
+          </div>`
+        : "";
+
+    const capWarn = sim.params.was_capped
+      ? `<div class="badge badge-loan" style="margin-bottom:8px;">Plafonné au max contrat (${fmtEur(sim.params.max_annual_sondertilgung)}/an)</div>`
+      : "";
+
+    const { items: execItems, tiers } = enrichLoanExecutedTransactions(
+      st.matchedTxs && st.matchedTxs.length ? st.matchedTxs : [],
+      base.past_payments || []
+    );
+
+    const txKindBadge = (it) => {
+      if (it.kind === "sondertilgung") return `<span class="badge badge-savings">⚡ Sondertilgung</span>`;
+      if (it.kind === "interest_only") return `<span class="badge badge-loan">Intérêts intercalaires</span>`;
+      return `<span class="badge">Mensualité</span>${it.payment_changed ? ` <span class="badge" style="border:1px solid ${esc(it.color)};color:${esc(it.color)};">↗ Changement</span>` : ""}`;
+    };
+
+    const historyTableHtml = execItems.length
+      ? `
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+        <div class="section-header" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <div>
+            <strong style="font-size:0.9rem;">📋 Transactions déjà effectuées (${execItems.length})</strong>
+            <span class="muted" style="font-size:0.76rem;margin-left:6px;">
+              ${execItems[0].source === "bank" ? "Relevés bancaires rapprochés" : "Échéancier théorique"} • Clique sur une ligne ou un point du graphe pour les mettre en correspondance
+            </span>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:300px;overflow-y:auto;">
+          <table style="font-size:0.81rem;">
+            <thead>
+              <tr>
+                <th style="width:24px;"></th>
+                <th>Date</th>
+                <th>Type</th>
+                <th>Source</th>
+                <th class="num">Montant</th>
+                <th class="num">Intérêts</th>
+                <th class="num">Capital</th>
+                <th class="num">Restant dû</th>
+                <th style="width:34px;"></th>
+              </tr>
+            </thead>
+            <tbody>
+              ${execItems
+                .slice()
+                .reverse()
+                .map((it) => {
+                  const isSt = it.kind === "sondertilgung";
+                  const dotSize = isSt ? 12 : 8;
+                  return `
+                <tr class="loan-tx-row" data-loan-id="${esc(loanId)}" data-tx-key="${esc(it.tx_key)}" style="--loan-hl-color:${esc(it.color)};" title="Cliquer pour mettre en valeur ce point sur le graphique">
+                  <td style="text-align:center;">
+                    <span class="dot" style="display:inline-block;width:${dotSize}px;height:${dotSize}px;background:${esc(it.color)};${isSt ? "border:1.5px solid #fff;" : ""}"></span>
+                  </td>
+                  <td style="white-space:nowrap;font-weight:600;">${esc(fmtDate(it.date))}</td>
+                  <td>${txKindBadge(it)}</td>
+                  <td class="muted">${esc(it.account_name)}</td>
+                  <td class="num" style="font-weight:700;">${fmtEur(it.amount)}</td>
+                  <td class="num muted">${it.interest !== null ? fmtEur(it.interest) : "—"}</td>
+                  <td class="num positive">${it.principal !== null ? fmtEur(it.principal) : "—"}</td>
+                  <td class="num">${it.remaining_balance !== null ? fmtEur(it.remaining_balance) : "—"}</td>
+                  <td class="num">
+                    ${
+                      it.tx_id
+                        ? `<button type="button" class="btn btn-ghost btn-sm btn-loan-tx-detail" data-tx-id="${it.tx_id}" style="padding:2px 6px;font-size:0.75rem;" title="Voir le détail de la transaction bancaire">🔍</button>`
+                        : ""
+                    }
+                  </td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>`
+      : `<div class="muted" style="font-size:0.8rem;margin-top:12px;">Aucune transaction déjà effectuée sur ce prêt pour le moment.</div>`;
+
+    out.innerHTML = `
+      ${capWarn}
+      ${refiNote}
+      <div class="kpi-grid" style="margin-bottom:12px;">
+        <div class="step-box">
+          <div class="kpi-label">Intérêts économisés</div>
+          <div style="font-size:1.25rem;font-weight:700;" class="positive">${cmp.interest_saved > 0 ? "+" : ""}${fmtEur(cmp.interest_saved)}</div>
+          <div class="muted" style="font-size:0.75rem;">Coût total : ${fmtEur(res.total_interest)} vs ${fmtEur(base.total_interest)}</div>
+        </div>
+        <div class="step-box">
+          <div class="kpi-label">Durée gagnée</div>
+          <div style="font-size:1.25rem;font-weight:700;" class="positive">${savedTimeTxt}</div>
+          <div class="muted" style="font-size:0.75rem;">Fin simulée : <strong>${esc(fmtDate(res.payoff_date))}</strong> (vs ${esc(fmtDate(base.payoff_date))})</div>
+        </div>
+        ${fixedBox}
+        <div class="step-box">
+          <div class="kpi-label">Sondertilgungen simulées</div>
+          <div style="font-size:1.15rem;font-weight:700;">${fmtEur(cmp.extra_sondertilgung_total)}</div>
+          <div class="muted" style="font-size:0.75rem;">1 € versé économise <strong>${cmp.interest_saved_per_euro.toFixed(2)} €</strong> d'intérêts • ≈ ${cmp.equivalent_gross_savings_pct}% brut garanti</div>
+        </div>
+      </div>
+      ${renderLoanComparisonChart(sim, execItems, { loanId, tiers })}
+      ${historyTableHtml}
+    `;
+
+    // Bind bidirectional click listeners: SVG point <-> table row
+    out.querySelectorAll(".loan-tx-point").forEach((pt) => {
+      pt.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const k = pt.dataset.txKey;
+        const nextKey = st.selectedKey === k ? null : k;
+        applyLoanTxHighlight(loanId, nextKey, { scrollTable: true });
+      });
+    });
+
+    out.querySelectorAll(".loan-tx-row").forEach((tr) => {
+      tr.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const k = tr.dataset.txKey;
+        const nextKey = st.selectedKey === k ? null : k;
+        applyLoanTxHighlight(loanId, nextKey, { scrollTable: false });
+      });
+    });
+
+    out.querySelectorAll(".btn-loan-tx-detail").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openTransactionModal(Number(btn.dataset.txId));
+      });
+    });
+
+    if (st.selectedKey) {
+      applyLoanTxHighlight(loanId, st.selectedKey, { scrollTable: false });
+    }
+  };
+
   // Interactive per-loan Sondertilgung simulator runner
   const runLoanSim = async (form) => {
     const loanId = form.dataset.loanId;
@@ -496,57 +740,9 @@ export async function renderLoans() {
     };
     try {
       const sim = await api.simulateLoan(loanId, payload);
-      const cmp = sim.comparison;
-      const base = sim.baseline;
-      const res = sim.simulated;
-      const yrsSaved = Math.floor(cmp.months_saved / 12);
-      const mosSaved = cmp.months_saved % 12;
-      const savedTimeTxt = cmp.months_saved > 0 ? `-${yrsSaved > 0 ? `${yrsSaved} an${yrsSaved > 1 ? "s" : ""} ` : ""}${mosSaved} mois` : "Identique";
-
-      const fixedBox =
-        base.balance_at_fixed_end !== null && res.balance_at_fixed_end !== null
-          ? `<div class="step-box">
-              <div class="kpi-label">Restschuld fin taux fixe (${esc(fmtDate(sim.fixed_rate_end_date))})</div>
-              <div style="font-size:1.15rem;font-weight:700;" class="positive">${fmtEur(res.balance_at_fixed_end)}</div>
-              <div class="muted" style="font-size:0.75rem;">vs ${fmtEur(base.balance_at_fixed_end)} (${cmp.fixed_end_balance_diff > 0 ? `-${fmtEur(cmp.fixed_end_balance_diff)}` : "0 €"})</div>
-            </div>`
-          : "";
-
-      const refiNote =
-        Math.abs(cmp.refinance_rate_impact_eur || 0) >= 1
-          ? `<div class="muted" style="font-size:0.8rem;margin-bottom:8px;">
-              📌 <strong>Impact taux après fin taux fixe (${sim.params.post_fixed_rate}%) :</strong> sans Sondertilgung, un taux à ${sim.params.post_fixed_rate}% changerait ton coût total de
-              <strong class="${cmp.refinance_rate_impact_eur > 0 ? "negative" : "positive"}">${cmp.refinance_rate_impact_eur > 0 ? "+" : ""}${fmtEur(cmp.refinance_rate_impact_eur)}</strong>.
-            </div>`
-          : "";
-
-      const capWarn = sim.params.was_capped
-        ? `<div class="badge badge-loan" style="margin-bottom:8px;">Plafonné au max contrat (${fmtEur(sim.params.max_annual_sondertilgung)}/an)</div>`
-        : "";
-
-      out.innerHTML = `
-        ${capWarn}
-        ${refiNote}
-        <div class="kpi-grid" style="margin-bottom:12px;">
-          <div class="step-box">
-            <div class="kpi-label">Intérêts économisés</div>
-            <div style="font-size:1.25rem;font-weight:700;" class="positive">${cmp.interest_saved > 0 ? "+" : ""}${fmtEur(cmp.interest_saved)}</div>
-            <div class="muted" style="font-size:0.75rem;">Coût total : ${fmtEur(res.total_interest)} vs ${fmtEur(base.total_interest)}</div>
-          </div>
-          <div class="step-box">
-            <div class="kpi-label">Durée gagnée</div>
-            <div style="font-size:1.25rem;font-weight:700;" class="positive">${savedTimeTxt}</div>
-            <div class="muted" style="font-size:0.75rem;">Fin simulée : <strong>${esc(fmtDate(res.payoff_date))}</strong> (vs ${esc(fmtDate(base.payoff_date))})</div>
-          </div>
-          ${fixedBox}
-          <div class="step-box">
-            <div class="kpi-label">Sondertilgungen simulées</div>
-            <div style="font-size:1.15rem;font-weight:700;">${fmtEur(cmp.extra_sondertilgung_total)}</div>
-            <div class="muted" style="font-size:0.75rem;">1 € versé économise <strong>${cmp.interest_saved_per_euro.toFixed(2)} €</strong> d'intérêts • ≈ ${cmp.equivalent_gross_savings_pct}% brut garanti</div>
-          </div>
-        </div>
-        ${renderLoanComparisonChart(sim)}
-      `;
+      const st = getLoanUi(loanId);
+      st.sim = sim;
+      renderLoanSimAndHistory(loanId);
     } catch (err) {
       out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
     }
@@ -587,6 +783,12 @@ export async function renderLoans() {
       const txs = data.matched_transactions || [];
       const props = data.proposed_events || [];
 
+      const st = getLoanUi(loanId);
+      st.matchedTxs = txs;
+      if (st.sim) {
+        renderLoanSimAndHistory(loanId);
+      }
+
       if (!txs.length) {
         out.innerHTML = `<div class="muted" style="font-size:0.83rem;">Aucune transaction bancaire trouvée avec ces critères. Renseigne l'IBAN du crédit ou le numéro de contrat (ex. les 10 chiffres figurant dans tes libellés ING) puis clique sur <strong>🔄 Enregistrer & Détecter</strong>.</div>`;
         return;
@@ -603,13 +805,6 @@ export async function renderLoans() {
       const discoveredTxt = data.discovered_contracts?.length
         ? `<span class="badge" style="margin-left:6px;">Contrat(s) détecté(s) : ${esc(data.discovered_contracts.join(", "))}</span>`
         : "";
-
-      const kindLabel = (k) =>
-        ({
-          installment: `<span class="badge">Mensualité</span>`,
-          sondertilgung: `<span class="badge badge-savings">⚡ Sondertilgung</span>`,
-          interest_only: `<span class="badge badge-loan">Intérêts intercalaires</span>`,
-        }[k] || k);
 
       const propsHtml = props.length
         ? `
@@ -657,35 +852,6 @@ export async function renderLoans() {
           </div>
         </div>
         ${propsHtml}
-        <details>
-          <summary style="cursor:pointer;font-size:0.82rem;font-weight:600;color:var(--text-muted);">
-            📋 Voir les ${txs.length} transactions bancaires rapprochées
-          </summary>
-          <div class="table-wrap" style="max-height:260px;overflow-y:auto;margin-top:8px;">
-            <table style="font-size:0.8rem;">
-              <thead>
-                <tr><th>Date</th><th>Type</th><th>Compte</th><th class="num">Montant</th><th class="num">Zinsen</th><th class="num">Tilgung</th></tr>
-              </thead>
-              <tbody>
-                ${txs
-                  .slice()
-                  .reverse()
-                  .map(
-                    (t) => `
-                  <tr class="tx-clickable-row loan-det-tx-row" data-tx-id="${t.tx_id}" title="Cliquer pour voir le détail de la transaction">
-                    <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
-                    <td>${kindLabel(t.kind)}</td>
-                    <td>${esc(t.account_name)}</td>
-                    <td class="num" style="font-weight:600;">${fmtEur(t.amount)}</td>
-                    <td class="num muted">${t.interest !== null ? fmtEur(t.interest) : "—"}</td>
-                    <td class="num positive">${t.principal !== null ? fmtEur(t.principal) : "—"}</td>
-                  </tr>`
-                  )
-                  .join("")}
-              </tbody>
-            </table>
-          </div>
-        </details>
       `;
 
       out.querySelector(".btn-apply-loan-detected")?.addEventListener("click", async () => {
@@ -700,10 +866,6 @@ export async function renderLoans() {
         toast(`${res.added} événement(s) ajouté(s) à l'échéancier !`, "success");
         renderLoans();
       });
-
-      out.querySelectorAll(".loan-det-tx-row").forEach((tr) =>
-        tr.addEventListener("click", () => openTransactionModal(Number(tr.dataset.txId)))
-      );
     } catch (err) {
       out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
     }

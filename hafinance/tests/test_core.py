@@ -1552,6 +1552,17 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
         assert rec["real_principal_paid"] == pytest.approx(7697.36, rel=1e-5)
         assert rec["real_remaining_balance"] == pytest.approx(467302.64, rel=1e-5)
 
+        # Running remaining_balance per executed transaction for interactive chart plotting
+        mt = det["matched_transactions"]
+        assert mt[0]["remaining_balance"] == pytest.approx(475000.0, rel=1e-5)
+        assert mt[1]["remaining_balance"] == pytest.approx(474307.29, rel=1e-5)
+        assert mt[-1]["remaining_balance"] == pytest.approx(467302.64, rel=1e-5)
+
+        # Simulation endpoint also exposes baseline.past_payments fallback
+        sim = client.post(f"/api/loans/{loan['id']}/simulate", json={"annual_sondertilgung": 5000}).json()
+        assert "past_payments" in sim["baseline"]
+        assert isinstance(sim["baseline"]["past_payments"], list)
+
         # Should propose 2 missing events: Sondertilgung (3000) + payment_change (2525.42)
         prop_types = sorted(p["event_type"] for p in det["proposed_events"])
         assert prop_types == ["payment_change", "sondertilgung"]

@@ -727,6 +727,30 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   display: none;
 }
 
+.loan-tx-point {
+  cursor: pointer;
+}
+.loan-tx-point .loan-tx-dot {
+  transition: r 0.14s ease, filter 0.14s ease, stroke-width 0.14s ease;
+}
+.loan-tx-point:hover .loan-tx-dot {
+  filter: brightness(1.22);
+}
+.loan-tx-row {
+  cursor: pointer;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+.loan-tx-row:hover {
+  background-color: rgba(59, 130, 246, 0.08);
+}
+.loan-tx-row.is-highlighted {
+  background-color: rgba(59, 130, 246, 0.18);
+  box-shadow: inset 4px 0 0 var(--loan-hl-color, var(--primary));
+}
+body.light .loan-tx-row.is-highlighted {
+  background-color: rgba(59, 130, 246, 0.12);
+}
+
 @media (max-width: 920px) {
   .sidebar { display: none; }
   .mobile-nav { display: flex; }
