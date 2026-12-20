@@ -1985,6 +1985,14 @@ def test_finanzguru_enrich_iban_and_clean_vertrag_in_place(tmp_path: Path, monke
         assert d_eb["sepa_references"]["creditor_id"] == "DE98ZZZ00000012345"
         assert d_eb["sepa_references"]["end_to_end_id"] == "EON-2026-11"
 
+        # Dedicated mobile interface routes (/m -> 307 m/, /m/ -> mobile HTML)
+        r_m_redir = client.get("/m", follow_redirects=False)
+        assert r_m_redir.status_code == 307
+        r_m = client.get("/m/")
+        assert r_m.status_code == 200
+        assert "HAFinance Mobile" in r_m.text
+        assert client.get("/static/mobile/mobile.js").status_code == 200
+
 
 
 

@@ -11,7 +11,7 @@ from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -235,6 +235,16 @@ class RuleCreate(BaseModel):
 @app.get("/", response_class=FileResponse)
 def serve_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/m")
+def redirect_mobile_slash() -> RedirectResponse:
+    return RedirectResponse(url="m/", status_code=307)
+
+
+@app.get("/m/", response_class=FileResponse)
+def serve_mobile_index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "mobile" / "index.html")
 
 
 @app.get("/manifest.json", response_class=FileResponse)

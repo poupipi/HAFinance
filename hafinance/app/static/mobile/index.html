@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <title>HAFinance Mobile</title>
+  <link rel="manifest" href="../manifest.json" />
+  <link rel="icon" href="../static/icon.svg" type="image/svg+xml" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="stylesheet" href="../static/mobile/mobile.css?v=1.1.0" />
+</head>
+<body>
+  <header class="m-header">
+    <div class="m-brand">
+      <div class="m-logo">HF</div>
+      <div>
+        <div class="m-title" id="m-page-title">Comptes</div>
+        <div class="m-sub" id="m-page-sub">Patrimoine souverain</div>
+      </div>
+    </div>
+    <div class="m-header-actions">
+      <button type="button" class="m-icon-btn" id="m-btn-sync" title="Synchroniser DKB" aria-label="Synchroniser DKB">↻</button>
+      <button type="button" class="m-icon-btn" id="m-btn-theme" title="Changer de thème" aria-label="Changer de thème">◐</button>
+      <a class="m-icon-btn" href="../" title="Ouvrir la vue complète (Desktop)" aria-label="Mode Desktop">🖥️</a>
+    </div>
+  </header>
+
+  <div id="m-toast-container" class="m-toast-container"></div>
+
+  <main id="m-root" class="m-main">
+    <div class="m-loading">Chargement de HAFinance...</div>
+  </main>
+
+  <div id="m-sheet-root"></div>
+
+  <nav class="m-tabbar" id="m-tabbar" role="tablist">
+    <button type="button" class="m-tab active" data-tab="accounts" role="tab">
+      <span class="m-tab-ico">🏠</span>
+      <span>Comptes</span>
+    </button>
+    <button type="button" class="m-tab" data-tab="transactions" role="tab">
+      <span class="m-tab-ico">💳</span>
+      <span>Opérations</span>
+    </button>
+    <button type="button" class="m-tab" data-tab="investments" role="tab">
+      <span class="m-tab-ico">📈</span>
+      <span>Actions</span>
+    </button>
+    <button type="button" class="m-tab" data-tab="more" role="tab">
+      <span class="m-tab-ico">⋯</span>
+      <span>Plus</span>
+    </button>
+  </nav>
+
+  <script type="module" src="../static/mobile/mobile.js?v=1.1.0"></script>
+</body>
+</html>

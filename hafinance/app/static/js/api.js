@@ -6,6 +6,13 @@
 
 function apiUrl(path) {
   const clean = path.replace(/^\/+/, "");
+  const u = new URL(window.location.href);
+  if (/\/m\/?$/.test(u.pathname)) {
+    u.pathname = u.pathname.replace(/\/m\/?$/, "/");
+    u.search = "";
+    u.hash = "";
+    return new URL(clean, u.toString()).toString();
+  }
   return new URL(clean, window.location.href).toString();
 }
 
