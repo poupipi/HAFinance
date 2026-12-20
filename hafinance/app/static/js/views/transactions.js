@@ -152,27 +152,27 @@ export async function renderTransactions() {
             <input type="checkbox" class="tx-bulk-chk" data-tx-id="${t.id}" style="width:auto;cursor:pointer;" aria-label="Sélectionner l'opération ${t.id}" />
           </td>
           <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
-          <td><span class="badge">${esc(t.account_name)}</span></td>
           <td>
-            <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <span>${esc(t.counterparty || "—")}</span>
-              ${t.is_fixed ? `<span class="badge badge-savings" title="${esc(t.recurring_name || "Coût fixe / Abonnement")}">🔁 Fixe</span>` : ""}
+            <div style="font-weight:600;display:flex;align-items:center;gap:5px;">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:440px;">${esc(t.counterparty || "—")}</span>
+              ${t.is_fixed ? `<span title="${esc(t.recurring_name || "Coût fixe / Abonnement")}" style="font-size:0.8rem;opacity:0.88;flex-shrink:0;">🔁</span>` : ""}
             </div>
-            <div class="muted" style="font-size:0.78rem;max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(t.description)}</div>
-            ${t.notes ? `<div style="font-size:0.76rem;color:var(--primary, #60a5fa);margin-top:2px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(t.notes)}">📝 ${esc(t.notes)}</div>` : ""}
+            <div class="muted" style="font-size:0.77rem;max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.description)}</div>
+            ${t.notes ? `<div style="font-size:0.75rem;color:var(--primary, #60a5fa);margin-top:2px;max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(t.notes)}">📝 ${esc(t.notes)}</div>` : ""}
           </td>
-          <td>
-            <select class="tx-cat-select" data-tx-id="${t.id}" style="min-width:165px;padding:5px 8px;${categorySelectStyle(rowCat)}">
+          <td style="width:205px;">
+            <div class="muted" style="font-size:0.73rem;margin-bottom:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:195px;">${esc(t.account_name)}</div>
+            <select class="tx-cat-select" data-tx-id="${t.id}" style="width:100%;min-width:165px;padding:4px 7px;font-size:0.8rem;${categorySelectStyle(rowCat)}">
               ${selectOpts}
             </select>
           </td>
-          <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:700;">
+          <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:700;white-space:nowrap;">
             ${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}
           </td>
         </tr>`;
         })
         .join("")
-    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:28px;">Aucune transaction trouvée.</td></tr>`;
+    : `<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">Aucune transaction trouvée.</td></tr>`;
 
   const donutData = byCat.map((c) => ({ name: c.name, total: c.total_abs, color: c.color }));
   const catViewHtml = byCat.length
@@ -333,7 +333,7 @@ export async function renderTransactions() {
             <th style="width:32px;padding-right:4px;">
               <input type="checkbox" id="tx-bulk-all" title="Tout sélectionner sur cette page" style="width:auto;cursor:pointer;" />
             </th>
-            <th>Date</th><th>Compte</th><th>Tiers & Libellé</th><th>Catégorie</th><th class="num">Montant</th>
+            <th>Date</th><th>Tiers & Libellé</th><th>Compte / Catégorie</th><th class="num">Montant</th>
           </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>

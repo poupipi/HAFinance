@@ -377,24 +377,21 @@ async function renderTransactionsView(root) {
         const col = t.category_color || "#64748b";
         const pillBg = hexToRgba(col, 0.14);
         const pillBorder = hexToRgba(col, 0.42);
+        const fixedIcon = t.is_fixed ? ` <span title="Coût / revenu fixe" style="font-size:0.78rem;opacity:0.9;">🔁</span>` : "";
         return `
         <div class="m-tx-card" data-tx-id="${t.id}">
           <div class="m-row-main">
-            <div class="m-row-title">${esc(t.counterparty || "—")}</div>
-            <div class="m-tx-desc">${esc(t.description || "")}</div>
+            <div class="m-row-title">${esc(t.counterparty || "—")}${fixedIcon}</div>
+            <div class="m-tx-desc">${fmtDate(t.booking_date)}${t.description ? ` • ${esc(t.description)}` : ""}</div>
             ${t.notes ? `<div class="m-tx-note">📝 ${esc(t.notes)}</div>` : ""}
-            <div class="m-row-meta" style="margin-top:6px;">
-              <span>${fmtDate(t.booking_date)}</span>
-              <span class="m-cat-pill" style="background:${pillBg};border-color:${pillBorder};">
-                <span class="dot" style="background:${esc(col)};width:7px;height:7px;"></span>
-                ${esc(t.category_name)}
-              </span>
-              ${t.is_fixed ? `<span class="m-badge m-badge-savings">🔁 Fixe</span>` : ""}
-            </div>
           </div>
-          <div class="m-row-right">
+          <div class="m-tx-right">
             <div class="m-amount ${t.amount >= 0 ? "positive" : "negative"}">${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}</div>
-            <div class="muted" style="font-size:0.69rem;margin-top:3px;">${esc(t.account_name)}</div>
+            <div class="m-tx-acc">${esc(t.account_name)}</div>
+            <span class="m-cat-pill" style="background:${pillBg};border-color:${pillBorder};">
+              <span class="dot" style="background:${esc(col)};width:6px;height:6px;"></span>
+              <span class="m-cat-pill-txt">${esc(t.category_name)}</span>
+            </span>
           </div>
         </div>`;
       })

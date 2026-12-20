@@ -415,14 +415,14 @@ html, body {
 
 .m-tx-card {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 12px 13px;
-  margin-bottom: 9px;
+  border-radius: 13px;
+  padding: 9px 11px;
+  margin-bottom: 7px;
   cursor: pointer;
 }
 
@@ -431,19 +431,37 @@ html, body {
 }
 
 .m-tx-desc {
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   color: var(--text-muted);
   margin-top: 2px;
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .m-tx-note {
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   color: #60a5fa;
-  margin-top: 3px;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-tx-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  max-width: 44%;
+  font-variant-numeric: tabular-nums;
+}
+
+.m-tx-acc {
+  font-size: 0.69rem;
+  color: var(--text-muted);
+  max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -452,12 +470,19 @@ html, body {
 .m-cat-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
+  gap: 4px;
+  padding: 1px 7px;
   border-radius: 999px;
-  font-size: 0.7rem;
+  font-size: 0.67rem;
   font-weight: 600;
   border: 1px solid var(--border);
+  max-width: 145px;
+}
+
+.m-cat-pill-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Holdings cards */
