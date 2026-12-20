@@ -1874,15 +1874,23 @@ def _enrich_finanzguru_xlsx_bytes(
         ).fetchall()
 
         by_acc_key: dict[tuple[int, str, str], list[dict[str, Any]]] = _dd(list)
+        by_acc_amt: dict[tuple[int, str], list[dict[str, Any]]] = _dd(list)
         by_global_key: dict[tuple[str, str], list[dict[str, Any]]] = _dd(list)
+        by_global_amt: dict[str, list[dict[str, Any]]] = _dd(list)
         db_by_id: dict[int, dict[str, Any]] = {}
         for r in all_db_txs:
             d = dict(r)
+            bd = str(d["booking_date"])[:10]
+            try:
+                d["_dt"] = datetime.strptime(bd, "%Y-%m-%d").date()
+            except ValueError:
+                d["_dt"] = None
             db_by_id[d["id"]] = d
             amt_s = f"{float(d['amount']):.2f}"
-            bd = str(d["booking_date"])[:10]
             by_acc_key[(int(d["account_id"]), bd, amt_s)].append(d)
+            by_acc_amt[(int(d["account_id"]), amt_s)].append(d)
             by_global_key[(bd, amt_s)].append(d)
+            by_global_amt[amt_s].append(d)
             vd = str(d.get("value_date") or "")[:10]
             if vd and vd != bd:
                 by_acc_key[(int(d["account_id"]), vd, amt_s)].append(d)
@@ -1905,35 +1913,54 @@ def _enrich_finanzguru_xlsx_bytes(
             amt_s = f"{float(tx['amount']):.2f}"
             tx_cp_low = (tx.get("counterparty") or "").strip().lower()
             tx_desc_low = (tx.get("description") or "").strip().lower()
+            try:
+                tx_dt = datetime.strptime(str(tx["booking_date"])[:10], "%Y-%m-%d").date()
+            except ValueError:
+                tx_dt = None
 
-            # Level 1: exact (account_id, booking_date/value_date, amount)
+            def _cp_matches(c: dict[str, Any]) -> bool:
+                c_cp = (c.get("counterparty") or "").strip().lower()
+                if not tx_cp_low or not c_cp:
+                    return False
+                return tx_cp_low == c_cp or tx_cp_low in c_cp or c_cp in tx_cp_low
+
+            # Level 1a: exact (account_id, booking_date/value_date, amount)
             cands: list[dict[str, Any]] = []
             if target_account_id is not None:
                 cands = [c for c in by_acc_key.get((target_account_id, tx["booking_date"], amt_s), []) if c["id"] not in consumed_ids]
                 if not cands and tx.get("value_date") and tx["value_date"] != tx["booking_date"]:
                     cands = [c for c in by_acc_key.get((target_account_id, tx["value_date"], amt_s), []) if c["id"] not in consumed_ids]
 
-            # Level 2: cross-account fallback by (booking_date, amount) when account was renamed/merged or had no IBAN
+            # Level 1b: same account + same amount within ±3 days (handles Finanzguru vs DKB booking date shifts)
+            if not cands and target_account_id is not None and tx_dt is not None:
+                near = [
+                    c for c in by_acc_amt.get((target_account_id, amt_s), [])
+                    if c["id"] not in consumed_ids and c.get("_dt") is not None and abs((c["_dt"] - tx_dt).days) <= 3
+                ]
+                if near:
+                    cp_near = [c for c in near if _cp_matches(c)]
+                    cands = cp_near if cp_near else (near if len(near) == 1 else [])
+
+            # Level 2a: cross-account fallback by exact (booking_date, amount)
             if not cands:
                 global_cands = [c for c in by_global_key.get((tx["booking_date"], amt_s), []) if c["id"] not in consumed_ids]
                 if not global_cands and tx.get("value_date") and tx["value_date"] != tx["booking_date"]:
                     global_cands = [c for c in by_global_key.get((tx["value_date"], amt_s), []) if c["id"] not in consumed_ids]
                 if global_cands:
-                    # Keep global candidates that match counterparty OR when unique on that date+amount
-                    cp_filtered = [
-                        c for c in global_cands
-                        if tx_cp_low
-                        and (c.get("counterparty") or "").strip().lower()
-                        and (
-                            tx_cp_low == (c.get("counterparty") or "").strip().lower()
-                            or tx_cp_low in (c.get("counterparty") or "").strip().lower()
-                            or (c.get("counterparty") or "").strip().lower() in tx_cp_low
-                        )
-                    ]
+                    cp_filtered = [c for c in global_cands if _cp_matches(c)]
                     if cp_filtered:
                         cands = cp_filtered
                     elif len(global_cands) == 1:
                         cands = global_cands
+
+            # Level 2b: cross-account fallback within ±3 days with counterparty match
+            if not cands and tx_dt is not None:
+                near_g = [
+                    c for c in by_global_amt.get(amt_s, [])
+                    if c["id"] not in consumed_ids and c.get("_dt") is not None and abs((c["_dt"] - tx_dt).days) <= 3 and _cp_matches(c)
+                ]
+                if near_g:
+                    cands = near_g
 
             if not cands:
                 unmatched_rows += 1

@@ -153,18 +153,31 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
             currency = str(pick("waehrung", "wahrung", "currency", "devise") or "EUR").strip().upper()[:3]
 
             # Account identification (Referenzkonto vs Gegenkonto/Begünstigter)
+            # In real Finanzguru exports, column 'Referenzkonto' holds the source IBAN (DE...)
+            # and 'Name Referenzkonto' holds the human account name!
             account_iban = _clean_iban(
                 pick(
                     "iban_referenzkonto",
                     "referenzkonto_iban",
                     "konto_iban",
-                    exclude=("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf"),
+                    exclude=("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf", "glaeubiger", "creditor"),
                 )
             )
+            if not account_iban:
+                ref_raw = _clean_iban(row_map.get("referenzkonto"))
+                if _looks_like_iban(ref_raw):
+                    account_iban = ref_raw
+
             account_name = str(
-                pick("name_referenzkonto", "referenzkonto", "kontoname", "konto", exclude=("iban", "stand", "gegen", "nummer"))
+                pick("name_referenzkonto", "kontoname", exclude=("iban", "stand", "gegen", "nummer"))
                 or ""
             ).strip()
+            if not account_name:
+                cand_name = str(
+                    pick("referenzkonto", "konto", exclude=("iban", "stand", "gegen", "nummer")) or ""
+                ).strip()
+                if not _looks_like_iban(_clean_iban(cand_name)):
+                    account_name = cand_name
 
             counterparty = str(
                 pick(
@@ -177,7 +190,7 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     "empfanger",
                     "counterparty",
                     "name",
-                    exclude=("referenzkonto", "konto", "iban", "bic"),
+                    exclude=("referenzkonto", "konto", "iban", "bic", "glaeubiger", "creditor"),
                 )
                 or ""
             ).strip()
@@ -192,21 +205,43 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     "iban_empfaenger",
                     "iban_empfanger",
                     "gegenkonto",
-                    exclude=("referenzkonto",),
+                    exclude=("referenzkonto", "glaeubiger", "creditor"),
                 )
             )
             # Fallback 1: any column containing "iban" that is NOT the reference account IBAN
             if not counterparty_iban:
                 for k, v in row_map.items():
-                    if "iban" in k and "referenzkonto" not in k and "konto_iban" not in k and v is not None:
+                    if (
+                        "iban" in k
+                        and "referenzkonto" not in k
+                        and "konto_iban" not in k
+                        and "glaeubiger" not in k
+                        and "creditor" not in k
+                        and v is not None
+                    ):
                         cand = _clean_iban(v)
                         if cand and cand != account_iban:
                             counterparty_iban = cand
                             break
-            # Fallback 2: any non-reference/non-description cell whose value is a valid IBAN
+            # Fallback 2: any non-reference/non-creditor-id cell whose value is a valid IBAN
             if not counterparty_iban:
                 for k, v in row_map.items():
-                    if any(skip in k for skip in ("referenzkonto", "verwendungszweck", "buchungstext", "notiz")):
+                    if any(
+                        skip in k
+                        for skip in (
+                            "referenzkonto",
+                            "verwendungszweck",
+                            "buchungstext",
+                            "notiz",
+                            "glaeubiger",
+                            "gl_ubiger",
+                            "creditor",
+                            "mandat",
+                            "e_ref",
+                            "buchungs_id",
+                            "referenz_original",
+                        )
+                    ):
                         continue
                     if v is not None:
                         cand = _clean_iban(v)
@@ -217,7 +252,11 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
             # If account_iban was still empty, fall back to a generic "iban" column different from counterparty_iban
             if not account_iban:
                 for k, v in row_map.items():
-                    if "iban" in k and not any(ex in k for ex in ("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf")) and v is not None:
+                    if (
+                        "iban" in k
+                        and not any(ex in k for ex in ("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf", "glaeubiger", "creditor"))
+                        and v is not None
+                    ):
                         cand = _clean_iban(v)
                         if cand and cand != counterparty_iban:
                             account_iban = cand

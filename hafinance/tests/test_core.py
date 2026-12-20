@@ -1878,6 +1878,61 @@ def test_finanzguru_enrich_iban_and_clean_vertrag_in_place(tmp_path: Path, monke
         d1_again = client.get(f"/api/transactions/{tx1_id}").json()
         assert d1_again["counterparty_account"]["iban"] == "DE12500105170648489890"
 
+    # Also test exact 30-column Finanzguru schema: Referenzkonto = source IBAN, Name Referenzkonto = name,
+    # Glaeubiger-ID must NOT be mistaken for counterparty_iban when IBAN Beguenstigter/Auftraggeber is empty,
+    # and ±3 days date tolerance works on enrichment.
+    wb30 = Workbook()
+    ws30 = wb30.active
+    ws30.title = "20261218_Export_Alle_Buchungen"
+    ws30.append([
+        "Buchungstag", "Referenzkonto", "Name Referenzkonto", "Betrag", "Kontostand", "Waehrung",
+        "Beguenstigter/Auftraggeber", "IBAN Beguenstigter/Auftraggeber", "Verwendungszweck",
+        "E-Ref", "Mandatsreferenz", "Glaeubiger-ID", "Analyse-Hauptkategorie", "Analyse-Unterkategorie",
+        "Analyse-Vertrag", "Analyse-Vertragsturnus", "Analyse-Vertrags-ID", "Analyse-Umbuchung",
+        "Analyse-Vom frei verfuegbaren Einkommen ausgeschlossen", "Analyse-Umsatzart", "Analyse-Betrag",
+        "Analyse-Woche", "Analyse-Monat", "Analyse-Quartal", "Analyse-Jahr", "Buchungs-ID",
+        "Referenz-Original-ID", "Split-Typ", "Tags", "Notiz",
+    ])
+    ws30.append([
+        "01.10.2026", "DE89370400440532013000", "Compte Commun", -2525.42, 1635.40, "EUR",
+        "ING", "DE12500105170648489890", "Ing-diba Ag 1111222233 30.09.2026 Zinsen 1.316,24 Tilgung 1.209,18",
+        "", "ref1", "DE65TEST00000011894", "Finanzen", "Kredit", "nein", "", "", "nein", "nein",
+        "SEPA-Lastschrift", "Ausgaben", "2026-40", "2026-10", "2026-Q4", "2026", "bid1", "", "", "", "",
+    ])
+    ws30.append([
+        "02.10.2026", "DE89370400440532013000", "Compte Commun", -32.10, 1603.30, "EUR",
+        "Supermarkt Card", "", "Kartenzahlung",
+        "", "ref2", "DE65TEST00000099999", "Lebensmittel", "", "nein", "", "", "nein", "nein",
+        "Kartenzahlung", "Ausgaben", "2026-40", "2026-10", "2026-Q4", "2026", "bid2", "", "", "", "",
+    ])
+    b30 = _io.BytesIO()
+    wb30.save(b30)
+    p30 = parse_finanzguru_xlsx(b30.getvalue())
+    assert len(p30) == 2
+    assert p30[0]["account_iban"] == "DE89370400440532013000"
+    assert p30[0]["account_name"] == "Compte Commun"
+    assert p30[0]["counterparty_iban"] == "DE12500105170648489890"
+    assert p30[1]["counterparty_iban"] == ""  # Glaeubiger-ID must NOT be treated as counterparty IBAN!
+
+    # Date shift (±1 day): DB has 2026-09-30 while Finanzguru has 01.10.2026 -> still enriched!
+    with test_db.session() as conn:
+        conn.execute("UPDATE accounts SET iban = 'DE89370400440532013000' WHERE id = ?", (acc_id,))
+        tx3_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, raw_json, created_at) "
+            "VALUES (?, 'shift_h3', '2026-09-30', -2525.42, 'EUR', 'ING', 'Credit', ?, 'BOOK', '{\"source\":\"finanzguru_xlsx\"}', '2026-12-01T00:00:00Z')",
+            (acc_id, cats["Logement & Crédit"]),
+        ).lastrowid
+
+    with TestClient(main_mod.app) as client:
+        r3 = client.post(
+            "/api/imports/finanzguru-xlsx/enrich",
+            files={"file": ("fg30.xlsx", b30.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["enriched_iban"] == 1
+        d3 = client.get(f"/api/transactions/{tx3_id}").json()
+        assert d3["counterparty_account"]["iban"] == "DE12500105170648489890"
+
 
 
 

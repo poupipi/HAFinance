@@ -1,3 +1,3 @@
 """HAFinance - Sovereign Personal Finance & Patrimoine Manager."""
 
-__version__ = "0.3.44"
+__version__ = "0.3.45"
