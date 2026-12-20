@@ -528,6 +528,7 @@ def list_transactions(
     search: str | None = None,
     direction: str | None = Query(None, pattern="^(expense|income)$"),
     fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
+    amazon_filter: str = Query("all", pattern="^(all|amazon|amazon_matched|amazon_unmatched|non_amazon)$"),
     min_amount: float | None = Query(None, ge=0),
     max_amount: float | None = Query(None, ge=0),
     sort: str = Query("date_desc", pattern="^(date_desc|date_asc|amount_desc|amount_asc)$"),
@@ -604,6 +605,25 @@ def list_transactions(
         clauses.append("t.amount < 0")
     elif direction == "income":
         clauses.append("t.amount > 0")
+    if amazon_filter != "all":
+        is_amz_sql = (
+            "(LOWER(t.counterparty) LIKE '%amazon%' OR LOWER(t.counterparty) LIKE '%amzn%' "
+            "OR LOWER(t.description) LIKE '%amazon%' OR LOWER(t.description) LIKE '%amzn%' "
+            "OR LOWER(COALESCE(t.raw_json, '')) LIKE '%\"amazon_match\"%' "
+            "OR EXISTS (SELECT 1 FROM amazon_orders ao WHERE ao.matched_transaction_id = t.id))"
+        )
+        matched_amz_sql = (
+            "(LOWER(COALESCE(t.raw_json, '')) LIKE '%\"amazon_match\"%' "
+            "OR EXISTS (SELECT 1 FROM amazon_orders ao WHERE ao.matched_transaction_id = t.id))"
+        )
+        if amazon_filter == "amazon":
+            clauses.append(is_amz_sql)
+        elif amazon_filter == "amazon_matched":
+            clauses.append(matched_amz_sql)
+        elif amazon_filter == "amazon_unmatched":
+            clauses.append(f"({is_amz_sql} AND NOT {matched_amz_sql})")
+        elif amazon_filter == "non_amazon":
+            clauses.append(f"(NOT {is_amz_sql})")
     if min_amount is not None:
         clauses.append("ABS(t.amount) >= ?")
         params.append(float(min_amount))
@@ -722,6 +742,7 @@ def export_transactions_csv(
     search: str | None = None,
     direction: str | None = Query(None, pattern="^(expense|income)$"),
     fixed_filter: str = Query("all", pattern="^(all|fixed|variable)$"),
+    amazon_filter: str = Query("all", pattern="^(all|amazon|amazon_matched|amazon_unmatched|non_amazon)$"),
     min_amount: float | None = Query(None, ge=0),
     max_amount: float | None = Query(None, ge=0),
     sort: str = Query("date_desc", pattern="^(date_desc|date_asc|amount_desc|amount_asc)$"),
@@ -740,6 +761,7 @@ def export_transactions_csv(
         search=search,
         direction=direction,
         fixed_filter=fixed_filter,
+        amazon_filter=amazon_filter,
         min_amount=min_amount,
         max_amount=max_amount,
         sort=sort,

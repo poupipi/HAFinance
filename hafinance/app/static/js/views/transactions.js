@@ -110,6 +110,19 @@ export async function renderTransactions() {
         <button type="button" class="btn-rm-cat-chip" data-cat-id="${c.id}" title="Retirer cette catégorie">×</button>
       </span>`);
   }
+  const amzChipLabels = {
+    amazon: "📦 Commandes Amazon",
+    amazon_matched: "📦 Amazon (avec produits)",
+    amazon_unmatched: "📦 Amazon (sans produits)",
+    non_amazon: "Hors Amazon",
+  };
+  if (state.txFilters.amazon_filter && state.txFilters.amazon_filter !== "all") {
+    activeChips.push(`
+      <span class="filter-chip" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.12);">
+        ${amzChipLabels[state.txFilters.amazon_filter] || "Amazon"}
+        <button type="button" id="btn-clear-amz-filter" title="Retirer le filtre Amazon">×</button>
+      </span>`);
+  }
   const activeChipsHtml = activeChips.length
     ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:-4px 0 12px;align-items:center;">${activeChips.join("")}</div>`
     : "";
@@ -399,6 +412,13 @@ export async function renderTransactions() {
           <option value="fixed" ${state.txFilters.fixed_filter === "fixed" ? "selected" : ""}>🔁 Fixes uniquement (abos & revenus réguliers)</option>
           <option value="variable" ${state.txFilters.fixed_filter === "variable" ? "selected" : ""}>⚡ Variables uniquement</option>
         </select>
+        <select id="tx-amazon-filter">
+          <option value="all" ${(state.txFilters.amazon_filter || "all") === "all" ? "selected" : ""}>Amazon : Tous</option>
+          <option value="amazon" ${state.txFilters.amazon_filter === "amazon" ? "selected" : ""}>📦 Commandes Amazon uniquement</option>
+          <option value="amazon_matched" ${state.txFilters.amazon_filter === "amazon_matched" ? "selected" : ""}>📦 Amazon rapprochées (avec produits)</option>
+          <option value="amazon_unmatched" ${state.txFilters.amazon_filter === "amazon_unmatched" ? "selected" : ""}>📦 Amazon non rapprochées</option>
+          <option value="non_amazon" ${state.txFilters.amazon_filter === "non_amazon" ? "selected" : ""}>Hors Amazon</option>
+        </select>
         <input type="number" step="0.01" min="0" id="tx-min-amt" placeholder="Montant min (€)" value="${esc(state.txFilters.min_amount)}" />
         <input type="number" step="0.01" min="0" id="tx-max-amt" placeholder="Montant max (€)" value="${esc(state.txFilters.max_amount)}" />
         <select id="tx-sort-filter">
@@ -448,6 +468,7 @@ export async function renderTransactions() {
     state.txFilters.category_ids = readCheckedCategories();
     state.txFilters.direction = document.getElementById("tx-dir-filter").value;
     state.txFilters.fixed_filter = document.getElementById("tx-fixed-filter").value;
+    state.txFilters.amazon_filter = document.getElementById("tx-amazon-filter").value;
     state.txFilters.min_amount = document.getElementById("tx-min-amt").value;
     state.txFilters.max_amount = document.getElementById("tx-max-amt").value;
     state.txFilters.sort = document.getElementById("tx-sort-filter").value;
@@ -458,12 +479,12 @@ export async function renderTransactions() {
   document.getElementById("btn-tx-reset")?.addEventListener("click", () => {
     state.txFilters = {
       account_id: "", category_ids: [], period: "", date_from: "", date_to: "", search: "",
-      direction: "", fixed_filter: "all", min_amount: "", max_amount: "", sort: "date_desc", limit: 100, offset: 0,
+      direction: "", fixed_filter: "all", amazon_filter: "all", min_amount: "", max_amount: "", sort: "date_desc", limit: 100, offset: 0,
     };
     renderTransactions();
   });
   document.getElementById("tx-period-filter")?.addEventListener("change", () => applyFilter("period"));
-  ["tx-acc-filter", "tx-dir-filter", "tx-fixed-filter", "tx-sort-filter"].forEach((id) => {
+  ["tx-acc-filter", "tx-dir-filter", "tx-fixed-filter", "tx-amazon-filter", "tx-sort-filter"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", () => applyFilter());
   });
   ["tx-search", "tx-min-amt", "tx-max-amt"].forEach((id) => {
@@ -653,6 +674,11 @@ export async function renderTransactions() {
   document.getElementById("btn-clear-date-range")?.addEventListener("click", () => {
     state.txFilters.date_from = "";
     state.txFilters.date_to = "";
+    state.txFilters.offset = 0;
+    renderTransactions();
+  });
+  document.getElementById("btn-clear-amz-filter")?.addEventListener("click", () => {
+    state.txFilters.amazon_filter = "all";
     state.txFilters.offset = 0;
     renderTransactions();
   });

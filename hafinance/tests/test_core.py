@@ -375,6 +375,25 @@ def test_amazon_csv_parser_and_reconciliation(tmp_path: Path, monkeypatch: pytes
         assert amz30["item_links"][1]["url"].startswith("https://www.amazon.de/s?k=")
         assert amz30["item_links"][1]["is_direct"] is False
 
+        # Test amazon_filter on /api/transactions (amazon, amazon_matched, amazon_unmatched, non_amazon)
+        with test_db.session() as conn:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, created_at) "
+                "VALUES (?, 'amz_unm', '2026-11-20', -19.99, 'EUR', 'AMZN Mktp DE', 'Paiement carte', 'BOOK', '2026-12-01T00:00:00Z')",
+                (acc_id,),
+            )
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, created_at) "
+                "VALUES (?, 'non_amz', '2026-11-21', -42.00, 'EUR', 'REWE', 'Courses', 'BOOK', '2026-12-01T00:00:00Z')",
+                (acc_id,),
+            )
+        assert client.get("/api/transactions?amazon_filter=amazon").json()["total"] == 3
+        assert client.get("/api/transactions?amazon_filter=amazon_matched").json()["total"] == 2
+        assert client.get("/api/transactions?amazon_filter=amazon_unmatched").json()["total"] == 1
+        assert client.get("/api/transactions?amazon_filter=non_amazon").json()["total"] == 1
+        with test_db.session() as conn:
+            conn.execute("DELETE FROM transactions WHERE dedup_hash IN ('amz_unm', 'non_amz')")
+
         # Test account merge & delete
         acc2 = client.post("/api/accounts", json={"name": "DKB Doublon", "institution": "DKB", "account_type": "checking"}).json()
         assert acc2["id"] != acc_id

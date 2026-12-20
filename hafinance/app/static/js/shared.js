@@ -47,6 +47,7 @@ export const state = {
     search: "",
     direction: "",
     fixed_filter: "all",
+    amazon_filter: "all",
     min_amount: "",
     max_amount: "",
     sort: "date_desc",
