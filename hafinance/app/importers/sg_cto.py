@@ -29,6 +29,7 @@ def _normalize_header(h: str) -> str:
     s = h.strip().lower()
     replacements = {
         "é": "e", "è": "e", "ê": "e", "à": "a", "â": "a", "ô": "o", "û": "u", "î": "i", "ç": "c",
+        "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss",
     }
     for k, v in replacements.items():
         s = s.replace(k, v)

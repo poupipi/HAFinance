@@ -182,8 +182,28 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     exclude=("referenzkonto",),
                 )
             )
+            if not counterparty_iban:
+                for k, v in row_map.items():
+                    if (
+                        "iban" in k
+                        and "referenzkonto" not in k
+                        and any(w in k for w in ("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf"))
+                        and v is not None
+                        and str(v).strip()
+                    ):
+                        counterparty_iban = _clean_iban(v)
+                        break
+
             counterparty_bic = str(
-                pick("bic_gegenkonto", "gegenkonto_bic", "bic_beguenstigter", "bic_auftraggeber", "bic", exclude=("referenzkonto",))
+                pick(
+                    "bic_gegenkonto",
+                    "gegenkonto_bic",
+                    "bic_beguenstigter",
+                    "bic_begunstigter",
+                    "bic_auftraggeber",
+                    "bic",
+                    exclude=("referenzkonto",),
+                )
                 or ""
             ).strip().upper()
 
@@ -193,9 +213,6 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
             hauptkat = str(pick("analyse_hauptkategorie", "hauptkategorie", "kategorie", "category") or "").strip()
             unterkat = str(pick("analyse_unterkategorie", "unterkategorie") or "").strip()
             vertrag = str(pick("analyse_vertrag", "vertrag") or "").strip()
-
-            if vertrag and vertrag.lower() not in description.lower():
-                description = f"{description} | Vertrag: {vertrag}".strip(" |")
 
             results.append(
                 {

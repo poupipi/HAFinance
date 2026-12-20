@@ -169,7 +169,12 @@ export async function renderSync() {
             Créer aussi les comptes inconnus (décocher pour importer uniquement dans tes comptes DKB existants)
           </label>
           <div class="dropzone"><input type="file" name="file" accept=".xlsx,.csv" required /></div>
-          <button class="btn btn-sm full-width" type="submit">📥 Importer Finanzguru (.xlsx) / CSV</button>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <button class="btn btn-sm full-width" type="submit">📥 Importer Finanzguru (.xlsx) / CSV</button>
+            <button class="btn btn-secondary btn-sm full-width" type="button" id="btn-fg-enrich" title="Met à jour uniquement l'IBAN/BIC destinataire et nettoie '| Vertrag: ...' sur tes transactions existantes — 0 doublon créé, catégories et notes intactes">
+              🧹 Enrichir IBAN & nettoyer libellés (.xlsx, sans réimporter)
+            </button>
+          </div>
         </form>
       </div>
     </div>
@@ -621,6 +626,27 @@ export async function renderSync() {
       renderSync();
     } catch (err) {
       toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-fg-enrich")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const form = document.getElementById("form-bank-history");
+    const file = form?.querySelector("input[type=file]")?.files?.[0];
+    if (!file || !file.name.toLowerCase().endsWith(".xlsx")) {
+      toast("Sélectionne d'abord ton fichier Excel Finanzguru (.xlsx) ci-dessus.", "error");
+      return;
+    }
+    const accId = form.querySelector("select[name=account_id]")?.value || "";
+    btn.disabled = true;
+    try {
+      const res = await api.enrichFinanzguruXlsx(file, accId);
+      toast(res.message, "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message || "Erreur lors de l'enrichissement Finanzguru.", "error");
+    } finally {
+      btn.disabled = false;
     }
   });
 

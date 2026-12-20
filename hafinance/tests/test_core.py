@@ -248,7 +248,8 @@ def test_finanzguru_xlsx_parser_and_api(tmp_path: Path, monkeypatch: pytest.Monk
     assert parsed[0]["account_iban"] == "DE89370400440532013000"
     assert parsed[0]["mapped_category"] == "Courses & Alimentation"
     assert parsed[1]["mapped_category"] == "Salaire & Revenus"
-    assert "Vertrag: Vattenfall Strom" in parsed[2]["description"]
+    assert parsed[2]["vertrag"] == "Vattenfall Strom"
+    assert "Vertrag:" not in parsed[2]["description"]
 
     test_db = Database(tmp_path / "fg_test.db")
     test_db.init_db()
@@ -1765,6 +1766,102 @@ def test_patch_investment_trade_updates_holdings_and_balance(tmp_path: Path, mon
         # 4. Non-existent trade returns 404
         r_missing = client.patch("/api/investments/trades/99999", json={"quantity": 10})
         assert r_missing.status_code == 404
+
+
+def test_finanzguru_enrich_iban_and_clean_vertrag_in_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Enriching from Finanzguru .xlsx extracts umlaut IBAN column, strips '| Vertrag: Nein',
+    preserves categories/notes/amazon_match, and creates 0 duplicates."""
+    import io as _io
+    import json as _json
+    from openpyxl import Workbook
+    import app.main as main_mod
+    from app.config import settings
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Buchungen"
+    ws.append([
+        "Buchungstag", "Referenzkonto", "IBAN Referenzkonto",
+        "Betrag", "Waehrung", "Begünstigter/Auftraggeber",
+        "IBAN Begünstigter/Auftraggeber", "BIC Begünstigter/Auftraggeber",
+        "Verwendungszweck", "Analyse-Hauptkategorie", "Analyse-Vertrag",
+    ])
+    ws.append([
+        "15.10.2026", "DKB Giro 1", "DE89 3704 0044 0532 0130 00",
+        -120.50, "EUR", "Stadtwerke Muster",
+        "DE12 5001 0517 0648 4898 90", "INGDDEFFXXX",
+        "Abschlag Strom Oktober", "Energie", "Nein",
+    ])
+    ws.append([
+        "18.10.2026", "DKB Giro 1", "DE89 3704 0044 0532 0130 00",
+        -45.00, "EUR", "Amazon EU",
+        "DE44 5001 0517 5407 3249 31", "INGDDEFFXXX",
+        "AMZN Mktp DE", "Shopping", "Nein",
+    ])
+    buf = _io.BytesIO()
+    wb.save(buf)
+    xlsx_bytes = buf.getvalue()
+
+    # Parser test: umlaut header IBAN Begünstigter/Auftraggeber extracted + no "| Vertrag: Nein" in description
+    parsed = parse_finanzguru_xlsx(xlsx_bytes)
+    assert len(parsed) == 2
+    assert parsed[0]["counterparty_iban"] == "DE12500105170648489890"
+    assert parsed[0]["counterparty_bic"] == "INGDDEFFXXX"
+    assert parsed[0]["description"] == "Abschlag Strom Oktober"
+    assert "Vertrag" not in parsed[0]["description"]
+
+    test_db = Database(tmp_path / "fg_enrich.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(settings, "imports_dir", tmp_path / "imports")
+    (tmp_path / "imports").mkdir()
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, created_at) "
+            "VALUES ('DKB Giro 1', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 1000, '2026-12-01T00:00:00Z')"
+        ).lastrowid
+        # Simulate legacy Finanzguru transactions already in DB with "| Vertrag: Nein", no IBAN, custom category & note
+        tx1_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, notes, status, raw_json, created_at) "
+            "VALUES (?, 'legacy_h1', '2026-10-15', -120.50, 'EUR', 'Stadtwerke Muster', 'Abschlag Strom Oktober | Vertrag: Nein', ?, 'Ma note perso', 'BOOK', ?, '2026-12-01T00:00:00Z')",
+            (acc_id, cats["Loisirs & Voyages"], _json.dumps({"source": "finanzguru_xlsx", "vertrag": "Nein"})),
+        ).lastrowid
+        tx2_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, notes, status, raw_json, created_at) "
+            "VALUES (?, 'legacy_h2', '2026-10-18', -45.00, 'EUR', 'Amazon EU', '[Amazon] Clavier mécanique', ?, '', 'BOOK', ?, '2026-12-01T00:00:00Z')",
+            (acc_id, cats["Shopping & Maison"], _json.dumps({"source": "finanzguru_xlsx", "amazon_match": {"order_id": "304-123"}})),
+        ).lastrowid
+
+    with TestClient(main_mod.app) as client:
+        r = client.post(
+            "/api/imports/finanzguru-xlsx/enrich",
+            files={"file": ("fg.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["enriched_iban"] == 2
+        assert body["cleaned_descriptions"] == 1
+
+        # 0 duplicates created
+        txs_all = client.get("/api/transactions").json()
+        assert txs_all["total"] == 2
+
+        # tx1: IBAN & BIC populated in detail, "| Vertrag: Nein" stripped, custom category & note untouched!
+        d1 = client.get(f"/api/transactions/{tx1_id}").json()
+        assert d1["description"] == "Abschlag Strom Oktober"
+        assert d1["counterparty_account"]["iban"] == "DE12500105170648489890"
+        assert d1["counterparty_account"]["bic"] == "INGDDEFFXXX"
+        assert d1["category_id"] == cats["Loisirs & Voyages"]
+        assert d1["notes"] == "Ma note perso"
+
+        # tx2: IBAN populated, [Amazon] description & amazon_match preserved!
+        d2 = client.get(f"/api/transactions/{tx2_id}").json()
+        assert d2["description"] == "[Amazon] Clavier mécanique"
+        assert d2["counterparty_account"]["iban"] == "DE44500105175407324931"
+        assert d2["amazon_match"]["order_id"] == "304-123"
+        assert d2["category_id"] == cats["Shopping & Maison"]
 
 
 

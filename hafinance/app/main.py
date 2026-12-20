@@ -1751,6 +1751,20 @@ def _process_finanzguru_xlsx_bytes(
                 tx["counterparty"],
                 tx["description"],
             )
+            # Also prevent duplicates against older imports that appended "| Vertrag: ..." to description
+            if tx.get("vertrag"):
+                legacy_desc = f"{tx['description']} | Vertrag: {tx['vertrag']}".strip(" |")
+                legacy_h = make_hash(
+                    "fg_xlsx",
+                    target_account_id,
+                    tx["booking_date"],
+                    f"{tx['amount']:.2f}",
+                    tx["counterparty"],
+                    legacy_desc,
+                )
+                if conn.execute("SELECT 1 FROM transactions WHERE dedup_hash = ?", (legacy_h,)).fetchone():
+                    skipped += 1
+                    continue
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO transactions
@@ -1806,6 +1820,185 @@ def _process_finanzguru_xlsx_bytes(
         "parsed_count": len(txs),
         "accounts_created": accounts_created,
         "routed_accounts": routed_accounts,
+        "message": msg,
+    }
+
+
+def _strip_vertrag_suffix(desc: str) -> str:
+    import re as _re
+
+    s = (desc or "").strip()
+    if not s:
+        return ""
+    cleaned = _re.sub(r"\s*\|\s*vertrag\s*:.*$", "", s, flags=_re.IGNORECASE).strip()
+    if _re.fullmatch(r"vertrag\s*:\s*(nein|ja|no|yes|false|true|-)?", cleaned, flags=_re.IGNORECASE):
+        return ""
+    return cleaned
+
+
+def _enrich_finanzguru_xlsx_bytes(
+    raw: bytes,
+    fname: str,
+    fallback_account_id: int | None = None,
+) -> dict[str, Any]:
+    """Enrich existing transactions in-place from a Finanzguru .xlsx without creating duplicates or touching categories."""
+    import json as _json
+    from collections import defaultdict as _dd
+
+    try:
+        txs = parse_finanzguru_xlsx(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    enriched_iban = 0
+    cleaned_descriptions = 0
+    matched_rows = 0
+    unmatched_rows = 0
+
+    with db.session() as conn:
+        existing_accounts = conn.execute("SELECT id, name, iban FROM accounts").fetchall()
+        iban_to_id: dict[str, int] = {}
+        name_to_id: dict[str, int] = {}
+        for a in existing_accounts:
+            if a["iban"]:
+                iban_to_id["".join(str(a["iban"]).split()).upper()] = int(a["id"])
+            name_to_id[str(a["name"]).strip().lower()] = int(a["id"])
+
+        # Index existing transactions by (account_id, booking_date, rounded_amount)
+        all_db_txs = conn.execute(
+            """
+            SELECT id, account_id, external_id, booking_date, amount, counterparty, description, raw_json
+            FROM transactions
+            """
+        ).fetchall()
+
+        by_key: dict[tuple[int, str, str], list[dict[str, Any]]] = _dd(list)
+        db_by_id: dict[int, dict[str, Any]] = {}
+        for r in all_db_txs:
+            d = dict(r)
+            db_by_id[d["id"]] = d
+            k = (int(d["account_id"]), str(d["booking_date"])[:10], f"{float(d['amount']):.2f}")
+            by_key[k].append(d)
+
+        consumed_ids: set[int] = set()
+        updated_desc_ids: set[int] = set()
+
+        for tx in txs:
+            acc_iban = tx.get("account_iban") or ""
+            acc_name = tx.get("account_name") or ""
+            target_account_id: int | None = None
+            if acc_iban and acc_iban in iban_to_id:
+                target_account_id = iban_to_id[acc_iban]
+            elif acc_name and acc_name.lower() in name_to_id:
+                target_account_id = name_to_id[acc_name.lower()]
+            elif fallback_account_id is not None:
+                target_account_id = int(fallback_account_id)
+
+            if target_account_id is None:
+                unmatched_rows += 1
+                continue
+
+            key = (target_account_id, tx["booking_date"], f"{float(tx['amount']):.2f}")
+            cands = [c for c in by_key.get(key, []) if c["id"] not in consumed_ids]
+            if not cands:
+                unmatched_rows += 1
+                continue
+
+            # Rank candidates: prefer Finanzguru rows (external_id IS NULL / source=finanzguru) & exact counterparty/desc match
+            tx_cp_low = (tx.get("counterparty") or "").strip().lower()
+            tx_desc_low = (tx.get("description") or "").strip().lower()
+
+            def _score(c: dict[str, Any]) -> tuple[int, int, int]:
+                raw_s = str(c.get("raw_json") or "")
+                is_fg = 1 if ("finanzguru" in raw_s.lower() or not c.get("external_id")) else 0
+                c_cp_low = (c.get("counterparty") or "").strip().lower()
+                cp_match = 2 if (tx_cp_low and c_cp_low == tx_cp_low) else (1 if (tx_cp_low and (tx_cp_low in c_cp_low or c_cp_low in tx_cp_low)) else 0)
+                c_desc_clean = _strip_vertrag_suffix(c.get("description") or "").lower()
+                desc_match = 1 if (tx_desc_low and c_desc_clean == tx_desc_low) else 0
+                return (is_fg, cp_match, desc_match)
+
+            cands.sort(key=_score, reverse=True)
+            chosen = cands[0]
+            consumed_ids.add(chosen["id"])
+            matched_rows += 1
+
+            # Merge counterparty_iban & counterparty_bic into existing raw_json (preserving amazon_match & all keys)
+            raw_obj: dict[str, Any] = {}
+            if chosen.get("raw_json"):
+                try:
+                    parsed = _json.loads(chosen["raw_json"])
+                    if isinstance(parsed, dict):
+                        raw_obj = parsed
+                except Exception:
+                    raw_obj = {}
+
+            raw_changed = False
+            new_iban = (tx.get("counterparty_iban") or "").strip().upper()
+            new_bic = (tx.get("counterparty_bic") or "").strip().upper()
+            if new_iban and raw_obj.get("counterparty_iban") != new_iban:
+                raw_obj["counterparty_iban"] = new_iban
+                raw_changed = True
+                enriched_iban += 1
+            if new_bic and raw_obj.get("counterparty_bic") != new_bic:
+                raw_obj["counterparty_bic"] = new_bic
+                raw_changed = True
+
+            # Clean "| Vertrag: ..." from description without overwriting Amazon-enriched descriptions
+            old_desc = str(chosen.get("description") or "")
+            new_desc = old_desc
+            if not old_desc.startswith("[Amazon]"):
+                stripped = _strip_vertrag_suffix(old_desc)
+                if stripped != old_desc:
+                    new_desc = stripped if stripped else (tx.get("description") or "")
+                elif not old_desc and tx.get("description"):
+                    new_desc = tx["description"]
+
+            desc_changed = new_desc != old_desc
+            if desc_changed:
+                cleaned_descriptions += 1
+                updated_desc_ids.add(chosen["id"])
+
+            if raw_changed or desc_changed:
+                conn.execute(
+                    "UPDATE transactions SET description = ?, raw_json = ? WHERE id = ?",
+                    (new_desc, _json.dumps(raw_obj, ensure_ascii=False), chosen["id"]),
+                )
+
+        # Also clean any remaining "| Vertrag: ..." suffix on existing Finanzguru transactions not present in this file
+        for tid, row in db_by_id.items():
+            if tid in updated_desc_ids:
+                continue
+            old_desc = str(row.get("description") or "")
+            if "vertrag:" not in old_desc.lower() or old_desc.startswith("[Amazon]"):
+                continue
+            cleaned = _strip_vertrag_suffix(old_desc)
+            if cleaned != old_desc:
+                conn.execute("UPDATE transactions SET description = ? WHERE id = ?", (cleaned, tid))
+                cleaned_descriptions += 1
+
+    msg = (
+        f"Enrichissement Finanzguru terminé : {enriched_iban} IBAN destinataire ajouté(s), "
+        f"{cleaned_descriptions} libellé(s) nettoyé(s) — 0 doublon créé, 0 catégorie modifiée."
+    )
+    db.log_sync_run(
+        source="finanzguru_enrich",
+        status="success",
+        items_imported=enriched_iban,
+        items_skipped=unmatched_rows,
+        message=msg,
+        details={
+            "matched_rows": matched_rows,
+            "unmatched_rows": unmatched_rows,
+            "enriched_iban": enriched_iban,
+            "cleaned_descriptions": cleaned_descriptions,
+        },
+    )
+    return {
+        "parsed_count": len(txs),
+        "matched_rows": matched_rows,
+        "unmatched_rows": unmatched_rows,
+        "enriched_iban": enriched_iban,
+        "cleaned_descriptions": cleaned_descriptions,
         "message": msg,
     }
 
@@ -1883,6 +2076,18 @@ async def import_finanzguru_xlsx(
     )
 
 
+@app.post("/api/imports/finanzguru-xlsx/enrich")
+async def enrich_finanzguru_xlsx(
+    file: UploadFile = File(...),
+    fallback_account_id: int | None = Form(None),
+) -> dict[str, Any]:
+    return _enrich_finanzguru_xlsx_bytes(
+        await file.read(),
+        file.filename or "finanzguru.xlsx",
+        fallback_account_id=fallback_account_id,
+    )
+
+
 def _process_amazon_csv_bytes(raw: bytes, fname: str) -> dict[str, Any]:
     safe_name = f"amz_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{Path(fname).name}"
     (settings.imports_dir / safe_name).write_bytes(raw)
@@ -1900,7 +2105,7 @@ def api_reconcile_amazon() -> dict[str, Any]:
 
 
 class ChunkFinalizePayload(BaseModel):
-    target: str = Field(..., pattern="^(finanzguru_xlsx|bank_csv|sg_csv|ing_pdf|ing_depot_csv|amazon_csv|categories_csv)$")
+    target: str = Field(..., pattern="^(finanzguru_xlsx|finanzguru_enrich|bank_csv|sg_csv|ing_pdf|ing_depot_csv|amazon_csv|categories_csv)$")
     filename: str
     account_id: int | None = None
     fallback_account_id: int | None = None
@@ -1952,6 +2157,12 @@ def chunk_upload_finalize(upload_id: str, payload: ChunkFinalizePayload) -> dict
             payload.filename,
             fallback_account_id=payload.fallback_account_id,
             auto_create_accounts=payload.auto_create_accounts,
+        )
+    if payload.target == "finanzguru_enrich":
+        return _enrich_finanzguru_xlsx_bytes(
+            raw,
+            payload.filename,
+            fallback_account_id=payload.fallback_account_id,
         )
     if payload.target == "amazon_csv":
         return _process_amazon_csv_bytes(raw, payload.filename)

@@ -243,6 +243,10 @@ export const api = {
       fallback_account_id: fallbackAccountId ? Number(fallbackAccountId) : null,
       auto_create_accounts: Boolean(autoCreateAccounts),
     }),
+  enrichFinanzguruXlsx: (file, fallbackAccountId = "") =>
+    uploadFileChunked(file, "finanzguru_enrich", {
+      fallback_account_id: fallbackAccountId ? Number(fallbackAccountId) : null,
+    }),
   importAmazonCsv: (file) => uploadFileChunked(file, "amazon_csv"),
   reconcileAmazon: () => apiRequest("api/amazon/reconcile", { method: "POST" }),
 
