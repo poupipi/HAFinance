@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
 from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
-from app.routers import compute_summary, get_db, record_snapshot
+from app.routers import compute_summary, get_db, publish_ha_sensors, record_snapshot
 from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
 from app.services.ha_notifier import HomeAssistantNotifier
@@ -195,7 +195,7 @@ def eb_complete_auth(payload: EnableBankingAuthComplete) -> dict[str, Any]:
         conn_res = eb.complete_session(payload.code_or_url)
         sync_res = eb.sync_all(days_back=90)
         summary = compute_summary()
-        HomeAssistantNotifier().publish_sensors(summary)
+        publish_ha_sensors(summary)
         return {"connection": conn_res, "sync": sync_res}
     except EnableBankingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -232,7 +232,7 @@ def eb_sync(request: Request, days_back: int = 90, force_full: bool = False) -> 
         )
         summary = compute_summary()
         record_snapshot(summary)
-        HomeAssistantNotifier().publish_sensors(summary)
+        publish_ha_sensors(summary)
         return res
     except EnableBankingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

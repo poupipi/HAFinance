@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.database import utc_now_iso
-from app.routers import compute_summary, get_db, record_snapshot
+from app.routers import compute_summary, get_db, publish_ha_sensors, record_snapshot
 from app.services.ha_notifier import HomeAssistantNotifier
 from app.services.interest_rates import InterestRateService
 from app.services.loan_engine import LoanService
@@ -282,7 +282,7 @@ def create_real_estate(payload: RealEstateCreate) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM real_estate_assets WHERE id = ?", (cur.lastrowid,)).fetchone()
     summary = compute_summary()
     record_snapshot(summary)
-    HomeAssistantNotifier().publish_sensors(summary)
+    publish_ha_sensors(summary)
     return dict(row)
 
 
@@ -322,7 +322,7 @@ def update_real_estate(asset_id: int, payload: RealEstatePatch) -> dict[str, Any
         row = conn.execute("SELECT * FROM real_estate_assets WHERE id = ?", (asset_id,)).fetchone()
     summary = compute_summary()
     record_snapshot(summary)
-    HomeAssistantNotifier().publish_sensors(summary)
+    publish_ha_sensors(summary)
     return dict(row)
 
 
@@ -332,7 +332,7 @@ def delete_real_estate(asset_id: int) -> dict[str, Any]:
         conn.execute("DELETE FROM real_estate_assets WHERE id = ?", (asset_id,))
     summary = compute_summary()
     record_snapshot(summary)
-    HomeAssistantNotifier().publish_sensors(summary)
+    publish_ha_sensors(summary)
     return {"deleted": True}
 
 

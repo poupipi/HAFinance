@@ -18,3 +18,8 @@ def compute_summary() -> dict[str, float]:
 def record_snapshot(summary: dict[str, float]) -> None:
     import app.main as main_mod
     main_mod._record_net_worth_snapshot(summary)
+
+
+def publish_ha_sensors(summary: dict[str, float]) -> None:
+    import app.main as main_mod
+    main_mod._publish_ha_sensors(summary)

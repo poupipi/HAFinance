@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.database import make_hash, utc_now_iso
-from app.routers import compute_summary, get_db, record_snapshot
+from app.routers import compute_summary, get_db, publish_ha_sensors, record_snapshot
 from app.services.ha_notifier import HomeAssistantNotifier
 from app.services.market_prices import MarketPriceService
 
@@ -226,7 +226,7 @@ def update_trade(trade_id: int, payload: ManualTradePatch) -> dict[str, Any]:
     MarketPriceService(get_db()).recalculate_investment_account_balances()
     summary = compute_summary()
     record_snapshot(summary)
-    HomeAssistantNotifier().publish_sensors(summary)
+    publish_ha_sensors(summary)
     return dict(updated)
 
 
@@ -254,7 +254,7 @@ def refresh_market_prices(full_history: bool = Query(False)) -> dict[str, Any]:
     res = MarketPriceService(get_db()).refresh_all_prices(full_history=full_history)
     summary = compute_summary()
     record_snapshot(summary)
-    HomeAssistantNotifier().publish_sensors(summary)
+    publish_ha_sensors(summary)
     return res
 
 

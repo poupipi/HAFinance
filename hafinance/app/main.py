@@ -102,6 +102,13 @@ def _record_net_worth_snapshot(summary: dict[str, float]) -> None:
         )
 
 
+def _publish_ha_sensors(summary: dict[str, float]) -> None:
+    try:
+        HomeAssistantNotifier().publish_all_from_db(db, summary)
+    except Exception as exc:
+        logger.warning("Erreur publication capteurs HA: %s", exc)
+
+
 def scheduled_bank_sync() -> None:
     eb = EnableBankingConnector(db)
     notifier = HomeAssistantNotifier()
@@ -121,7 +128,7 @@ def scheduled_bank_sync() -> None:
 
     summary = _compute_summary_numbers()
     _record_net_worth_snapshot(summary)
-    notifier.publish_sensors(summary)
+    _publish_ha_sensors(summary)
 
 
 def scheduled_market_sync() -> None:
@@ -130,7 +137,7 @@ def scheduled_market_sync() -> None:
         InterestRateService(db).refresh_rates()
         summary = _compute_summary_numbers()
         _record_net_worth_snapshot(summary)
-        HomeAssistantNotifier().publish_sensors(summary)
+        _publish_ha_sensors(summary)
     except Exception as exc:
         logger.exception("Erreur job cours boursiers: %s", exc)
 
@@ -138,6 +145,7 @@ def scheduled_market_sync() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    _publish_ha_sensors(_compute_summary_numbers())
     if not scheduler.running:
         scheduler.add_job(
             scheduled_bank_sync,

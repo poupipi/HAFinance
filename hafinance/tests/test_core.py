@@ -1994,6 +1994,71 @@ def test_finanzguru_enrich_iban_and_clean_vertrag_in_place(tmp_path: Path, monke
         assert client.get("/static/mobile/mobile.js").status_code == 200
 
 
+def test_ha_notifier_publishes_per_account_and_forecast_sensors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """HomeAssistantNotifier publishes global totals, projected month-end cash, and one sensor per active account."""
+    import app.services.ha_notifier as hn_mod
+    from app.config import settings
+
+    assert hn_mod.slugify_ha_entity("Compte Commun (DKB)") == "compte_commun_dkb"
+    assert hn_mod.slugify_ha_entity("Rücklagen & Épargne") == "ruecklagen_epargne"
+
+    test_db = Database(tmp_path / "ha_sensors.db")
+    test_db.init_db()
+    with test_db.session() as conn:
+        conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, balance_updated_at, is_active, created_at) "
+            "VALUES ('Compte Commun', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 1420.50, '2026-12-20T10:00:00Z', 1, '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, balance_updated_at, is_active, created_at) "
+            "VALUES ('ING Direkt-Depot', 'ING', 'investment', '8020000001', 'EUR', 32500.00, '2026-12-20T10:00:00Z', 1, '2026-01-01T00:00:00Z')"
+        )
+
+    posted: dict[str, dict] = {}
+
+    class DummyResp:
+        status_code = 200
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            entity_id = url.rsplit("/states/", 1)[-1]
+            posted[entity_id] = json
+            return DummyResp()
+
+    monkeypatch.setattr(settings, "supervisor_token", "fake_token")
+    monkeypatch.setattr(settings, "ha_publish_sensors", True)
+    monkeypatch.setattr(hn_mod.httpx, "Client", DummyClient)
+
+    ok = hn_mod.HomeAssistantNotifier().publish_all_from_db(
+        test_db,
+        {
+            "cash_total": 1420.50,
+            "investments_total": 32500.00,
+            "real_estate_total": 0.0,
+            "loans_total": 0.0,
+            "net_worth": 33920.50,
+        },
+    )
+    assert ok is True
+    assert "sensor.hafinance_net_worth" in posted
+    assert "sensor.hafinance_projected_month_end_cash" in posted
+    assert "sensor.hafinance_account_compte_commun" in posted
+    assert posted["sensor.hafinance_account_compte_commun"]["state"] == 1420.5
+    assert posted["sensor.hafinance_account_compte_commun"]["attributes"]["iban_last4"] == "3000"
+    assert posted["sensor.hafinance_account_compte_commun"]["attributes"]["institution"] == "DKB"
+    assert "sensor.hafinance_account_ing_direkt_depot" in posted
+    assert posted["sensor.hafinance_account_ing_direkt_depot"]["state"] == 32500.0
+
+
 
 
 
