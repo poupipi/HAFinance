@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import { fmtDate, fmtEur } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
+import { openTransactionModal } from "./tx_modal.js";
 
 export async function renderRecurring() {
   const root = document.getElementById("view-root");
@@ -39,7 +40,7 @@ export async function renderRecurring() {
             ${txs
               .map(
                 (t) => `
-              <tr>
+              <tr class="tx-clickable-row rec-tx-item" data-tx-id="${t.id}" title="Cliquer pour ouvrir le détail complet de cette transaction">
                 <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
                 <td><span class="badge">${esc(t.account_name || "—")}</span></td>
                 <td>${esc(t.counterparty || "—")}</td>
@@ -397,6 +398,13 @@ export async function renderRecurring() {
     btn.addEventListener("click", () => {
       const targetRow = document.getElementById(btn.dataset.target);
       if (targetRow) targetRow.classList.toggle("hidden");
+    });
+  });
+
+  document.querySelectorAll(".rec-tx-item").forEach((row) => {
+    row.addEventListener("click", () => {
+      const txId = Number(row.dataset.txId);
+      if (txId) openTransactionModal(txId);
     });
   });
 }
