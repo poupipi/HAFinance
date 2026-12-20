@@ -959,7 +959,7 @@ export function enrichLoanExecutedTransactions(matchedTxs = [], fallbackPastPaym
       return {
         ...it,
         color: "#10b981",
-        radius: 7.2,
+        radius: 3.6,
         payment_changed: false,
         tier_index: null,
       };
@@ -968,7 +968,7 @@ export function enrichLoanExecutedTransactions(matchedTxs = [], fallbackPastPaym
       return {
         ...it,
         color: "#94a3b8",
-        radius: 3.6,
+        radius: 1.8,
         payment_changed: false,
         tier_index: null,
       };
@@ -988,7 +988,7 @@ export function enrichLoanExecutedTransactions(matchedTxs = [], fallbackPastPaym
     return {
       ...it,
       color: tiers[tierIdx].color,
-      radius: 4.3,
+      radius: 2.2,
       payment_changed: paymentChanged,
       tier_index: tierIdx,
     };
@@ -1082,7 +1082,7 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
     const diff = Math.max(0, bp.v - sp.v);
     const tip = `${sp.label} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)}${diff > 0 ? ` (écart : -${fmtEur(diff)})` : ""}`;
     dots += `
-      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="2.3" fill="#10b981" stroke="var(--card)" stroke-width="0.9" opacity="0.65">
+      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="1.5" fill="#10b981" stroke="var(--card)" stroke-width="0.6" opacity="0.55">
         <title>${escSvg(tip)}</title>
       </circle>`;
   });
@@ -1138,9 +1138,9 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
         data-color="${escSvg(it.color)}"
         data-r="${it.radius}"
         data-callout="${escSvg(shortCallout)}">
-        <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="9" fill="transparent" />
+        <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="7" fill="transparent" />
         <circle class="loan-tx-dot" cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${it.radius}"
-          fill="${escSvg(it.color)}" stroke="${isSt ? "#ffffff" : "var(--card)"}" stroke-width="${isSt ? "1.8" : "1.2"}" />
+          fill="${escSvg(it.color)}" stroke="${isSt ? "#ffffff" : "var(--card)"}" stroke-width="${isSt ? "1.1" : "0.7"}" />
         <title>${escSvg(detailParts.join("\n") + "\nCliquer pour mettre en valeur dans la table")}</title>
       </g>`;
   });
@@ -1150,7 +1150,7 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
   const tierLegendHtml = (tiers || [])
     .map(
       (tr) =>
-        `<span><span class="dot" style="background:${escSvg(tr.color)};width:8px;height:8px;"></span> Mensualité ${fmtEur(tr.amount)}</span>`
+        `<span><span class="dot" style="background:${escSvg(tr.color)};width:6px;height:6px;"></span> Mensualité ${fmtEur(tr.amount)}</span>`
     )
     .join("");
 
@@ -1178,8 +1178,8 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
       <span><span class="dot" style="background:#64748b"></span> Scénario actuel</span>
       <span><span class="dot" style="background:#10b981"></span> Scénario simulé</span>
       ${tierLegendHtml}
-      ${hasSt ? `<span><span class="dot" style="background:#10b981;width:12px;height:12px;border:1.5px solid #fff;"></span> <strong>Sondertilgung</strong></span>` : ""}
-      ${hasIntOnly ? `<span><span class="dot" style="background:#94a3b8;width:8px;height:8px;"></span> Intérêts intercalaires</span>` : ""}
+      ${hasSt ? `<span><span class="dot" style="background:#10b981;width:9px;height:9px;border:1px solid #fff;"></span> <strong>Sondertilgung</strong></span>` : ""}
+      ${hasIntOnly ? `<span><span class="dot" style="background:#94a3b8;width:6px;height:6px;"></span> Intérêts intercalaires</span>` : ""}
       ${todayMark.label ? `<span><span class="dot" style="background:#ec4899"></span> Aujourd'hui (${todayMark.label})</span>` : ""}
       ${feFrac !== null ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}
     </div>

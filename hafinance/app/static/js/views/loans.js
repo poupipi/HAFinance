@@ -522,8 +522,8 @@ export async function renderLoans() {
     };
 
     // Soft outer halo + crisp highlighted dot
-    activeLayer.appendChild(mk("circle", { cx: px, cy: py, r: baseR + 6.5, fill: col, opacity: "0.26" }));
-    activeLayer.appendChild(mk("circle", { cx: px, cy: py, r: baseR + 2.5, fill: col, stroke: "#ffffff", "stroke-width": "2.4" }));
+    activeLayer.appendChild(mk("circle", { cx: px, cy: py, r: baseR + 4.2, fill: col, opacity: "0.28" }));
+    activeLayer.appendChild(mk("circle", { cx: px, cy: py, r: baseR + 1.5, fill: col, stroke: "#ffffff", "stroke-width": "1.6" }));
 
     // Compact callout badge positioned cleanly inside SVG bounds (viewBox width = 780)
     if (callout) {
@@ -638,7 +638,7 @@ export async function renderLoans() {
                 .reverse()
                 .map((it) => {
                   const isSt = it.kind === "sondertilgung";
-                  const dotSize = isSt ? 12 : 8;
+                  const dotSize = isSt ? 9 : 6;
                   return `
                 <tr class="loan-tx-row" data-loan-id="${esc(loanId)}" data-tx-key="${esc(it.tx_key)}" style="--loan-hl-color:${esc(it.color)};" title="Cliquer pour mettre en valeur ce point sur le graphique">
                   <td style="text-align:center;">
