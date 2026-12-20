@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HAFinance</string>
+    <string name="settings_title">Configuration du serveur HAFinance</string>
+    <string name="settings_subtitle">Entre l\'adresse locale ou WireGuard de ton Raspberry Pi (stockée uniquement sur ce téléphone).</string>
+    <string name="server_url_hint">http://192.168.1.50:8099</string>
+    <string name="btn_test_connection">Tester la connexion</string>
+    <string name="btn_save_open">Enregistrer et ouvrir HAFinance</string>
+    <string name="biometric_label">Verrouillage biométrique (empreinte / visage)</string>
+    <string name="error_title">Serveur HAFinance inaccessible</string>
+    <string name="error_desc">Vérifie ton Wi-Fi ou ta connexion WireGuard, puis réessaie.</string>
+    <string name="btn_retry">Réessayer</string>
+    <string name="btn_open_settings">Paramètres serveur</string>
+    <string name="lock_title">HAFinance verrouillé</string>
+    <string name="btn_unlock">Déverrouiller</string>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.HAFinance" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/hf_primary</item>
+        <item name="colorPrimaryVariant">@color/hf_bg</item>
+        <item name="colorSecondary">@color/hf_accent</item>
+        <item name="android:statusBarColor">@color/hf_bg</item>
+        <item name="android:navigationBarColor">@color/hf_bg</item>
+        <item name="android:windowBackground">@color/hf_bg</item>
+    </style>
+</resources>
