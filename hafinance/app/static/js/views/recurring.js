@@ -97,10 +97,18 @@ export async function renderRecurring() {
         .join("")
     : `<tr><td colspan="5" class="muted" style="text-align:center;padding:22px;">Aucune nouvelle dépense récurrente en attente de confirmation.</td></tr>`;
 
-  const confirmedRows = data.confirmed.length
-    ? data.confirmed
-        .map(
-          (r) => `
+  const freqSectionsSpec = [
+    { key: "monthly", icon: "📅", title: "Dépenses mensuelles", unit: "/mois", badgeCls: "badge-checking" },
+    { key: "quarterly", icon: "📆", title: "Dépenses trimestrielles", unit: "/trim.", badgeCls: "badge-investment" },
+    { key: "yearly", icon: "🗓️", title: "Dépenses annuelles", unit: "/an", badgeCls: "badge-savings" },
+    { key: "weekly", icon: "⏱️", title: "Dépenses hebdomadaires", unit: "/sem.", badgeCls: "badge-loan" },
+  ];
+
+  const renderConfirmedRow = (r, isMonthly) => {
+    const secondColVal = isMonthly
+      ? `${fmtEur(Number(r.monthly_equivalent || 0) * 12)}/an`
+      : `${fmtEur(r.monthly_equivalent)}/mois`;
+    return `
       <tr class="rec-conf-row" data-freq="${esc(r.frequency)}">
         <td>
           <div style="font-weight:600;">
@@ -112,11 +120,10 @@ export async function renderRecurring() {
             <button type="button" class="btn btn-ghost btn-sm btn-toggle-rec-tx" data-target="conf-tx-${r.id}" style="padding:2px 7px;font-size:0.73rem;">👁 Voir (${(r.transactions || []).length})</button>
           </div>
         </td>
-        <td><span class="badge badge-${r.frequency === "yearly" ? "savings" : r.frequency === "weekly" ? "loan" : "checking"}">${freqLabel(r.frequency)}</span></td>
         <td><span class="dot" style="background:${esc(r.category_color)}"></span> ${esc(r.category_name)}</td>
         <td style="white-space:nowrap;">${esc(fmtDate(r.next_expected_date))}</td>
         <td class="num negative" style="font-weight:700;">-${fmtEur(r.expected_amount)}</td>
-        <td class="num muted">${fmtEur(r.monthly_equivalent)}/mois</td>
+        <td class="num muted">${secondColVal}</td>
         <td class="num" style="white-space:nowrap;">
           <button class="btn btn-secondary btn-sm btn-rec-edit" data-id="${r.id}" data-name="${esc(r.name)}" data-pattern="${esc(r.match_pattern)}" title="Modifier le motif de détection (ex: numéro de contrat)">✏️</button>
           <button class="btn btn-secondary btn-sm btn-rec-archive" data-id="${r.id}" data-active="false" title="Marquer comme terminé / résilié">📦 Terminer</button>
@@ -124,11 +131,63 @@ export async function renderRecurring() {
         </td>
       </tr>
       <tr id="conf-tx-${r.id}" class="hidden rec-conf-detail" data-freq="${esc(r.frequency)}">
-        <td colspan="7" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
-      </tr>`
-        )
+        <td colspan="6" style="padding:4px 8px 12px;border-bottom:1px solid var(--border);">${renderTxMiniTable(r.transactions)}</td>
+      </tr>`;
+  };
+
+  const confirmedTablesHtml = data.confirmed.length
+    ? freqSectionsSpec
+        .map((spec) => {
+          const group = data.confirmed
+            .filter((r) => r.frequency === spec.key)
+            .sort((a, b) => Number(b.expected_amount || 0) - Number(a.expected_amount || 0));
+          if (!group.length) return "";
+          const isMonthly = spec.key === "monthly";
+          const sumPeriod = group.reduce((acc, r) => acc + Number(r.expected_amount || 0), 0);
+          const sumMonthly = group.reduce((acc, r) => acc + Number(r.monthly_equivalent || 0), 0);
+          const sumYearly = sumMonthly * 12;
+          const summaryPill = isMonthly
+            ? `<strong class="negative">-${fmtEur(sumPeriod)}/mois</strong> <span class="muted" style="font-size:0.8rem;">(${fmtEur(sumYearly)}/an)</span>`
+            : `<strong class="negative">-${fmtEur(sumPeriod)}${spec.unit}</strong> <span class="muted" style="font-size:0.8rem;">(lissé : ${fmtEur(sumMonthly)}/mois • ${fmtEur(sumYearly)}/an)</span>`;
+          return `
+        <div class="card rec-freq-card" data-freq="${spec.key}" style="margin-bottom:16px;">
+          <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+            <h2 style="display:flex;align-items:center;gap:8px;">
+              <span>${spec.icon} ${spec.title}</span>
+              <span class="badge ${spec.badgeCls}">${group.length}</span>
+            </h2>
+            <div class="num">${summaryPill}</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Abonnement / Contrat</th>
+                  <th>Catégorie</th>
+                  <th>Prochaine échéance</th>
+                  <th class="num">Montant (${spec.unit.slice(1)})</th>
+                  <th class="num">${isMonthly ? "Total/an" : "Lissé/mois"}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>${group.map((r) => renderConfirmedRow(r, isMonthly)).join("")}</tbody>
+              <tfoot>
+                <tr style="font-weight:700;border-top:2px solid var(--border);">
+                  <td colspan="3">Total ${spec.title.toLowerCase()} (${group.length})</td>
+                  <td class="num negative">-${fmtEur(sumPeriod)}</td>
+                  <td class="num muted">${isMonthly ? `${fmtEur(sumYearly)}/an` : `${fmtEur(sumMonthly)}/mois`}</td>
+                  <td></td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>`;
+        })
         .join("")
-    : `<tr><td colspan="7" class="muted" style="text-align:center;padding:22px;">Confirme tes premières dépenses récurrentes ci-dessus pour calculer ton budget fixe mensuel.</td></tr>`;
+    : `<div class="card" style="margin-bottom:20px;">
+        <div class="section-header"><h2>✓ Mes dépenses récurrentes confirmées (0)</h2></div>
+        <div class="muted" style="text-align:center;padding:22px;">Confirme tes premières dépenses récurrentes ci-dessus pour calculer ton budget fixe par fréquence.</div>
+      </div>`;
 
   const expiredList = data.expired_proposals || [];
   const archivedList = data.archived || [];
@@ -240,24 +299,7 @@ export async function renderRecurring() {
       </div>
     </div>
 
-    <div class="card" style="margin-bottom:20px;">
-      <div class="section-header">
-        <h2>✓ Mes dépenses récurrentes confirmées (${data.confirmed.length})</h2>
-        <select id="rec-freq-filter" style="width:auto;min-width:170px;">
-          <option value="">Toutes fréquences</option>
-          <option value="weekly">Hebdomadaire</option>
-          <option value="monthly">Mensuel</option>
-          <option value="quarterly">Trimestriel</option>
-          <option value="yearly">Annuel</option>
-        </select>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Abonnement / Contrat</th><th>Fréquence</th><th>Catégorie</th><th>Prochaine échéance</th><th class="num">Montant</th><th class="num">Lissé/mois</th><th></th></tr></thead>
-          <tbody>${confirmedRows}</tbody>
-        </table>
-      </div>
-    </div>
+    ${confirmedTablesHtml}
 
     ${expiredHtml}
     ${ignoredHtml}
@@ -352,14 +394,6 @@ export async function renderRecurring() {
       const targetRow = document.getElementById(btn.dataset.target);
       if (targetRow) targetRow.classList.toggle("hidden");
     });
-  });
-
-  document.getElementById("rec-freq-filter")?.addEventListener("change", (e) => {
-    const chosen = e.target.value;
-    document.querySelectorAll(".rec-conf-row").forEach((row) => {
-      row.classList.toggle("hidden", Boolean(chosen && row.dataset.freq !== chosen));
-    });
-    document.querySelectorAll(".rec-conf-detail").forEach((row) => row.classList.add("hidden"));
   });
 }
 
