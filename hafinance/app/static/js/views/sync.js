@@ -171,8 +171,8 @@ export async function renderSync() {
           <div class="dropzone"><input type="file" name="file" accept=".xlsx,.csv" required /></div>
           <div style="display:flex;flex-direction:column;gap:6px;">
             <button class="btn btn-sm full-width" type="submit">📥 Importer Finanzguru (.xlsx) / CSV</button>
-            <button class="btn btn-secondary btn-sm full-width" type="button" id="btn-fg-enrich" title="Met à jour uniquement l'IBAN/BIC destinataire et nettoie '| Vertrag: ...' sur tes transactions existantes — 0 doublon créé, catégories et notes intactes">
-              🧹 Enrichir IBAN & nettoyer libellés (.xlsx, sans réimporter)
+            <button class="btn btn-secondary btn-sm full-width" type="button" id="btn-fg-enrich" title="Met à jour uniquement l'IBAN/BIC destinataire, les références SEPA (Mandatsreferenz, Gläubiger-ID, E-Ref) et nettoie '| Vertrag: ...' sur tes transactions existantes — 0 doublon créé, catégories et notes intactes">
+              🧹 Enrichir IBAN, SEPA & nettoyer libellés (.xlsx, sans réimporter)
             </button>
           </div>
         </form>

@@ -281,6 +281,10 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
             hauptkat = str(pick("analyse_hauptkategorie", "hauptkategorie", "kategorie", "category") or "").strip()
             unterkat = str(pick("analyse_unterkategorie", "unterkategorie") or "").strip()
             vertrag = str(pick("analyse_vertrag", "vertrag") or "").strip()
+            mandatsreferenz = str(pick("mandatsreferenz", "mandate_id", "mandat") or "").strip()
+            glaeubiger_id = str(pick("glaeubiger_id", "gl_ubiger_id", "creditor_id") or "").strip().upper()
+            e_ref = str(pick("e_ref", "end_to_end_id", "end_to_end", "eref") or "").strip()
+            buchungs_id = str(pick("buchungs_id", "buchungsid") or "").strip()
 
             results.append(
                 {
@@ -297,6 +301,10 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     "hauptkategorie": hauptkat,
                     "unterkategorie": unterkat,
                     "vertrag": vertrag,
+                    "mandatsreferenz": mandatsreferenz,
+                    "glaeubiger_id": glaeubiger_id,
+                    "e_ref": e_ref,
+                    "buchungs_id": buchungs_id,
                     "mapped_category": map_finanzguru_category(hauptkat, unterkat),
                 }
             )

@@ -119,6 +119,25 @@ export async function openTransactionModal(txId) {
       </details>`
         : "";
 
+    const sepa = tx.sepa_references || {};
+    const hasSepa = Boolean(sepa.mandate_id || sepa.creditor_id || sepa.end_to_end_id || sepa.fg_buchungs_id);
+    const sepaFilterBtn = (val, label) =>
+      val
+        ? `<button type="button" class="btn btn-ghost btn-sm btn-modal-sepa-filter" data-query="${esc(val)}" style="padding:1px 6px;font-size:0.72rem;margin-left:6px;" title="Afficher toutes les opérations partageant ${esc(label)}">🔍 Filtrer</button>`
+        : "";
+    const sepaHtml = hasSepa
+      ? `
+      <div class="detail-item">
+        <div class="detail-label">🏦 Références SEPA & Identifiants</div>
+        <div style="display:flex;flex-direction:column;gap:5px;font-size:0.82rem;margin-top:4px;">
+          ${sepa.mandate_id ? `<div><span class="muted">Mandatsreferenz :</span> <code>${esc(sepa.mandate_id)}</code>${sepaFilterBtn(sepa.mandate_id, "cette Mandatsreferenz")}</div>` : ""}
+          ${sepa.creditor_id ? `<div><span class="muted">Gläubiger-ID :</span> <code>${esc(sepa.creditor_id)}</code>${sepaFilterBtn(sepa.creditor_id, "cette Gläubiger-ID")}</div>` : ""}
+          ${sepa.end_to_end_id ? `<div><span class="muted">E-Ref (End-to-End) :</span> <code>${esc(sepa.end_to_end_id)}</code></div>` : ""}
+          ${sepa.fg_buchungs_id ? `<div><span class="muted">Buchungs-ID (Finanzguru) :</span> <code style="font-size:0.75rem;">${esc(sepa.fg_buchungs_id)}</code></div>` : ""}
+        </div>
+      </div>`
+      : "";
+
     const isExpense = Number(tx.amount || 0) < 0;
     const cpAcc = tx.counterparty_account || {};
     const ownAccountHtml = `
@@ -209,6 +228,7 @@ export async function openTransactionModal(txId) {
           </div>
         </div>
 
+        ${sepaHtml}
         ${amzHtml}
         ${extraHtml}
         ${rawJsonHtml}
@@ -216,6 +236,17 @@ export async function openTransactionModal(txId) {
     `;
 
     backdrop.querySelector("#btn-close-tx-modal")?.addEventListener("click", closeModal);
+    backdrop.querySelectorAll(".btn-modal-sepa-filter").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const q = btn.dataset.query || "";
+        if (!q) return;
+        state.txFilters.search = q;
+        state.txFilters.offset = 0;
+        state.txViewMode = "list";
+        closeModal();
+        switchTab("transactions");
+      });
+    });
     backdrop.querySelector("#modal-tx-cat-select")?.addEventListener("change", async (e) => {
       const newCatId = e.target.value;
       await api.updateTxCategory(tx.id, newCatId);

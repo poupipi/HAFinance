@@ -353,7 +353,7 @@ export async function renderTransactions() {
 
     <div class="card">
       <div class="filters-bar">
-        <input type="text" id="tx-search" placeholder="Rechercher un tiers, un libellé ou une note..." value="${esc(state.txFilters.search)}" />
+        <input type="text" id="tx-search" placeholder="Rechercher tiers, libellé, note, IBAN ou Mandatsreferenz..." value="${esc(state.txFilters.search)}" />
         <select id="tx-period-filter">
           <option value="">Période rapide (toutes)</option>
           ${txYearOpts ? `<optgroup label="Par année">${txYearOpts}</optgroup>` : ""}

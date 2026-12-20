@@ -581,9 +581,25 @@ def list_transactions(
             clauses.append("substr(t.booking_date, 1, 7) = ?")
             params.append(eff_period)
     if search:
-        clauses.append("(LOWER(t.counterparty) LIKE ? OR LOWER(t.description) LIKE ? OR LOWER(COALESCE(t.notes, '')) LIKE ?)")
+        clauses.append(
+            "("
+            "LOWER(t.counterparty) LIKE ? OR "
+            "LOWER(t.description) LIKE ? OR "
+            "LOWER(COALESCE(t.notes, '')) LIKE ? OR "
+            "LOWER(COALESCE(t.external_id, '')) LIKE ? OR "
+            "(json_valid(t.raw_json) AND ("
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.counterparty_iban'), '')) LIKE ? OR "
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.mandate_id'), '')) LIKE ? OR "
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.creditor_id'), '')) LIKE ? OR "
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.end_to_end_id'), '')) LIKE ? OR "
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.fg_buchungs_id'), '')) LIKE ? OR "
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.creditor_account.iban'), '')) LIKE ? OR "
+            "  LOWER(COALESCE(json_extract(t.raw_json, '$.debtor_account.iban'), '')) LIKE ?"
+            "))"
+            ")"
+        )
         like = f"%{search.lower().strip()}%"
-        params.extend([like, like, like])
+        params.extend([like] * 11)
     if direction == "expense":
         clauses.append("t.amount < 0")
     elif direction == "income":
@@ -1204,6 +1220,62 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
         "matched_account_name": matched_account_name,
         "matched_institution": matched_institution,
     }
+
+    # Extract unified SEPA references (Mandatsreferenz, Gläubiger-ID, E-Ref, Finanzguru Buchungs-ID)
+    # across both Finanzguru XLSX imports and Enable Banking (PSD2 / ISO 20022) transactions
+    sepa_mandate = ""
+    sepa_creditor_id = ""
+    sepa_end_to_end = ""
+    fg_buchungs_id = ""
+
+    remit_blob = str(tx.get("description") or "")
+    if isinstance(raw_data, dict):
+        sepa_mandate = str(
+            raw_data.get("mandate_id")
+            or raw_data.get("mandatsreferenz")
+            or (raw_data.get("creditor") or {}).get("mandate_id")
+            or ""
+        ).strip()
+        sepa_creditor_id = str(
+            raw_data.get("creditor_id")
+            or raw_data.get("glaeubiger_id")
+            or (raw_data.get("creditor") or {}).get("creditor_id")
+            or ((raw_data.get("creditor") or {}).get("organisation_id") or {}).get("identification")
+            or ""
+        ).strip().upper()
+        sepa_end_to_end = str(
+            raw_data.get("end_to_end_id")
+            or raw_data.get("e_ref")
+            or raw_data.get("reference_number")
+            or ""
+        ).strip()
+        fg_buchungs_id = str(raw_data.get("fg_buchungs_id") or raw_data.get("buchungs_id") or "").strip()
+
+        raw_remit = raw_data.get("remittance_information")
+        if isinstance(raw_remit, list):
+            remit_blob = " ".join([remit_blob, *[str(x) for x in raw_remit if x]])
+        elif isinstance(raw_remit, str):
+            remit_blob = f"{remit_blob} {raw_remit}"
+
+    if not sepa_mandate and remit_blob:
+        m_mref = _re.search(r"(?:MREF\+|Mandatsreferenz\s*[:=]?\s*)([A-Za-z0-9./:+_-]{3,50})", remit_blob, _re.IGNORECASE)
+        if m_mref:
+            sepa_mandate = m_mref.group(1).strip()
+    if not sepa_creditor_id and remit_blob:
+        m_cred = _re.search(r"(?:CRED\+|Gl(?:ä|ae|a)ubiger-?ID\s*[:=]?\s*)([A-Z]{2}\d{2}[A-Za-z0-9]{3}[A-Za-z0-9]{1,28})", remit_blob, _re.IGNORECASE)
+        if m_cred:
+            sepa_creditor_id = m_cred.group(1).strip().upper()
+    if not sepa_end_to_end and remit_blob:
+        m_eref = _re.search(r"(?:EREF\+|E-Ref\s*[:=]?\s*)([A-Za-z0-9./:+_-]{3,50})", remit_blob, _re.IGNORECASE)
+        if m_eref:
+            sepa_end_to_end = m_eref.group(1).strip()
+
+    tx["sepa_references"] = {
+        "mandate_id": sepa_mandate or None,
+        "creditor_id": sepa_creditor_id or None,
+        "end_to_end_id": sepa_end_to_end or None,
+        "fg_buchungs_id": fg_buchungs_id or None,
+    }
     tx["raw_data"] = raw_data
     tx["amazon_match"] = amazon_match
     tx.pop("raw_json", None)
@@ -1790,6 +1862,10 @@ def _process_finanzguru_xlsx_bytes(
                             "vertrag": tx["vertrag"],
                             **({"counterparty_iban": tx["counterparty_iban"]} if tx.get("counterparty_iban") else {}),
                             **({"counterparty_bic": tx["counterparty_bic"]} if tx.get("counterparty_bic") else {}),
+                            **({"mandate_id": tx["mandatsreferenz"]} if tx.get("mandatsreferenz") else {}),
+                            **({"creditor_id": tx["glaeubiger_id"]} if tx.get("glaeubiger_id") else {}),
+                            **({"end_to_end_id": tx["e_ref"]} if tx.get("e_ref") else {}),
+                            **({"fg_buchungs_id": tx["buchungs_id"]} if tx.get("buchungs_id") else {}),
                         },
                         ensure_ascii=False,
                     ),
@@ -1851,6 +1927,7 @@ def _enrich_finanzguru_xlsx_bytes(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     enriched_iban = 0
+    enriched_sepa = 0
     cleaned_descriptions = 0
     matched_rows = 0
     unmatched_rows = 0
@@ -2003,6 +2080,21 @@ def _enrich_finanzguru_xlsx_bytes(
                 raw_obj["counterparty_bic"] = new_bic
                 raw_changed = True
 
+            sepa_updated = False
+            for src_key, dst_key in (
+                ("mandatsreferenz", "mandate_id"),
+                ("glaeubiger_id", "creditor_id"),
+                ("e_ref", "end_to_end_id"),
+                ("buchungs_id", "fg_buchungs_id"),
+            ):
+                val = (tx.get(src_key) or "").strip()
+                if val and raw_obj.get(dst_key) != val:
+                    raw_obj[dst_key] = val
+                    raw_changed = True
+                    sepa_updated = True
+            if sepa_updated:
+                enriched_sepa += 1
+
             # Clean "| Vertrag: ..." from description without overwriting Amazon-enriched descriptions
             old_desc = str(chosen.get("description") or "")
             new_desc = old_desc
@@ -2038,14 +2130,14 @@ def _enrich_finanzguru_xlsx_bytes(
 
     msg = (
         f"Enrichissement Finanzguru terminé : {enriched_iban} IBAN destinataire ajouté(s), "
-        f"{cleaned_descriptions} libellé(s) nettoyé(s) "
+        f"{enriched_sepa} réf. SEPA ajoutée(s), {cleaned_descriptions} libellé(s) nettoyé(s) "
         f"({matched_rows}/{len(txs)} lignes rapprochées, {rows_with_iban_in_file} IBAN détectés dans le fichier) — "
         f"0 doublon créé, 0 catégorie modifiée."
     )
     db.log_sync_run(
         source="finanzguru_enrich",
         status="success",
-        items_imported=enriched_iban,
+        items_imported=enriched_iban + enriched_sepa,
         items_skipped=unmatched_rows,
         message=msg,
         details={
@@ -2053,6 +2145,7 @@ def _enrich_finanzguru_xlsx_bytes(
             "unmatched_rows": unmatched_rows,
             "rows_with_iban_in_file": rows_with_iban_in_file,
             "enriched_iban": enriched_iban,
+            "enriched_sepa": enriched_sepa,
             "cleaned_descriptions": cleaned_descriptions,
         },
     )
@@ -2062,6 +2155,7 @@ def _enrich_finanzguru_xlsx_bytes(
         "matched_rows": matched_rows,
         "unmatched_rows": unmatched_rows,
         "enriched_iban": enriched_iban,
+        "enriched_sepa": enriched_sepa,
         "cleaned_descriptions": cleaned_descriptions,
         "message": msg,
     }

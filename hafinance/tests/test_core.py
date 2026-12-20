@@ -1930,8 +1930,29 @@ def test_finanzguru_enrich_iban_and_clean_vertrag_in_place(tmp_path: Path, monke
         )
         assert r3.status_code == 200
         assert r3.json()["enriched_iban"] == 1
+        assert r3.json()["enriched_sepa"] == 1
         d3 = client.get(f"/api/transactions/{tx3_id}").json()
         assert d3["counterparty_account"]["iban"] == "DE12500105170648489890"
+        assert d3["sepa_references"]["mandate_id"] == "ref1"
+        assert d3["sepa_references"]["creditor_id"] == "DE65TEST00000011894"
+        assert d3["sepa_references"]["fg_buchungs_id"] == "bid1"
+
+        # Search by Mandatsreferenz & Gläubiger-ID & counterparty IBAN directly in /api/transactions
+        assert client.get("/api/transactions?search=ref1").json()["total"] == 1
+        assert client.get("/api/transactions?search=DE65TEST00000011894").json()["total"] == 1
+        assert client.get("/api/transactions?search=DE12500105170648489890").json()["total"] == 2
+
+        # Enable Banking SEPA extraction from remittance MREF+/CRED+/EREF+
+        with test_db.session() as conn:
+            tx_eb_id = conn.execute(
+                "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+                "VALUES (?, 'eb_ref_sepa', 'eb_h_sepa', '2026-11-01', -100.0, 'EUR', 'E.ON', 'EREF+EON-2026-11 MREF+MND-EON-999 CRED+DE98ZZZ00000012345 Abschlag Strom', 'BOOK', ?, '2026-12-01T00:00:00Z')",
+                (acc_id, _json.dumps({"remittance_information": ["EREF+EON-2026-11 MREF+MND-EON-999 CRED+DE98ZZZ00000012345 Abschlag Strom"]})),
+            ).lastrowid
+        d_eb = client.get(f"/api/transactions/{tx_eb_id}").json()
+        assert d_eb["sepa_references"]["mandate_id"] == "MND-EON-999"
+        assert d_eb["sepa_references"]["creditor_id"] == "DE98ZZZ00000012345"
+        assert d_eb["sepa_references"]["end_to_end_id"] == "EON-2026-11"
 
 
 
