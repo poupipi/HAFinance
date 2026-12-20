@@ -1863,6 +1863,21 @@ def test_finanzguru_enrich_iban_and_clean_vertrag_in_place(tmp_path: Path, monke
         assert d2["amazon_match"]["order_id"] == "304-123"
         assert d2["category_id"] == cats["Shopping & Maison"]
 
+        # Also test cross-account fallback when DB account was renamed and has no IBAN
+        with test_db.session() as conn:
+            conn.execute("UPDATE accounts SET name = 'Mon Compte Perso', iban = '' WHERE id = ?", (acc_id,))
+            conn.execute("UPDATE transactions SET raw_json = '{\"source\":\"finanzguru_xlsx\"}' WHERE id = ?", (tx1_id,))
+
+        r2 = client.post(
+            "/api/imports/finanzguru-xlsx/enrich",
+            files={"file": ("fg.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["enriched_iban"] == 1
+        assert r2.json()["rows_with_iban_in_file"] == 2
+        d1_again = client.get(f"/api/transactions/{tx1_id}").json()
+        assert d1_again["counterparty_account"]["iban"] == "DE12500105170648489890"
+
 
 
 

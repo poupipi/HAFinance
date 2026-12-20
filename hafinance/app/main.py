@@ -1854,6 +1854,7 @@ def _enrich_finanzguru_xlsx_bytes(
     cleaned_descriptions = 0
     matched_rows = 0
     unmatched_rows = 0
+    rows_with_iban_in_file = sum(1 for t in txs if (t.get("counterparty_iban") or "").strip())
 
     with db.session() as conn:
         existing_accounts = conn.execute("SELECT id, name, iban FROM accounts").fetchall()
@@ -1864,21 +1865,28 @@ def _enrich_finanzguru_xlsx_bytes(
                 iban_to_id["".join(str(a["iban"]).split()).upper()] = int(a["id"])
             name_to_id[str(a["name"]).strip().lower()] = int(a["id"])
 
-        # Index existing transactions by (account_id, booking_date, rounded_amount)
+        # Index existing transactions by (account_id, date, amount) AND globally by (date, amount)
         all_db_txs = conn.execute(
             """
-            SELECT id, account_id, external_id, booking_date, amount, counterparty, description, raw_json
+            SELECT id, account_id, external_id, booking_date, value_date, amount, counterparty, description, raw_json
             FROM transactions
             """
         ).fetchall()
 
-        by_key: dict[tuple[int, str, str], list[dict[str, Any]]] = _dd(list)
+        by_acc_key: dict[tuple[int, str, str], list[dict[str, Any]]] = _dd(list)
+        by_global_key: dict[tuple[str, str], list[dict[str, Any]]] = _dd(list)
         db_by_id: dict[int, dict[str, Any]] = {}
         for r in all_db_txs:
             d = dict(r)
             db_by_id[d["id"]] = d
-            k = (int(d["account_id"]), str(d["booking_date"])[:10], f"{float(d['amount']):.2f}")
-            by_key[k].append(d)
+            amt_s = f"{float(d['amount']):.2f}"
+            bd = str(d["booking_date"])[:10]
+            by_acc_key[(int(d["account_id"]), bd, amt_s)].append(d)
+            by_global_key[(bd, amt_s)].append(d)
+            vd = str(d.get("value_date") or "")[:10]
+            if vd and vd != bd:
+                by_acc_key[(int(d["account_id"]), vd, amt_s)].append(d)
+                by_global_key[(vd, amt_s)].append(d)
 
         consumed_ids: set[int] = set()
         updated_desc_ids: set[int] = set()
@@ -1894,28 +1902,53 @@ def _enrich_finanzguru_xlsx_bytes(
             elif fallback_account_id is not None:
                 target_account_id = int(fallback_account_id)
 
-            if target_account_id is None:
-                unmatched_rows += 1
-                continue
+            amt_s = f"{float(tx['amount']):.2f}"
+            tx_cp_low = (tx.get("counterparty") or "").strip().lower()
+            tx_desc_low = (tx.get("description") or "").strip().lower()
 
-            key = (target_account_id, tx["booking_date"], f"{float(tx['amount']):.2f}")
-            cands = [c for c in by_key.get(key, []) if c["id"] not in consumed_ids]
+            # Level 1: exact (account_id, booking_date/value_date, amount)
+            cands: list[dict[str, Any]] = []
+            if target_account_id is not None:
+                cands = [c for c in by_acc_key.get((target_account_id, tx["booking_date"], amt_s), []) if c["id"] not in consumed_ids]
+                if not cands and tx.get("value_date") and tx["value_date"] != tx["booking_date"]:
+                    cands = [c for c in by_acc_key.get((target_account_id, tx["value_date"], amt_s), []) if c["id"] not in consumed_ids]
+
+            # Level 2: cross-account fallback by (booking_date, amount) when account was renamed/merged or had no IBAN
+            if not cands:
+                global_cands = [c for c in by_global_key.get((tx["booking_date"], amt_s), []) if c["id"] not in consumed_ids]
+                if not global_cands and tx.get("value_date") and tx["value_date"] != tx["booking_date"]:
+                    global_cands = [c for c in by_global_key.get((tx["value_date"], amt_s), []) if c["id"] not in consumed_ids]
+                if global_cands:
+                    # Keep global candidates that match counterparty OR when unique on that date+amount
+                    cp_filtered = [
+                        c for c in global_cands
+                        if tx_cp_low
+                        and (c.get("counterparty") or "").strip().lower()
+                        and (
+                            tx_cp_low == (c.get("counterparty") or "").strip().lower()
+                            or tx_cp_low in (c.get("counterparty") or "").strip().lower()
+                            or (c.get("counterparty") or "").strip().lower() in tx_cp_low
+                        )
+                    ]
+                    if cp_filtered:
+                        cands = cp_filtered
+                    elif len(global_cands) == 1:
+                        cands = global_cands
+
             if not cands:
                 unmatched_rows += 1
                 continue
 
             # Rank candidates: prefer Finanzguru rows (external_id IS NULL / source=finanzguru) & exact counterparty/desc match
-            tx_cp_low = (tx.get("counterparty") or "").strip().lower()
-            tx_desc_low = (tx.get("description") or "").strip().lower()
-
-            def _score(c: dict[str, Any]) -> tuple[int, int, int]:
+            def _score(c: dict[str, Any]) -> tuple[int, int, int, int]:
+                acc_match = 1 if (target_account_id is not None and int(c["account_id"]) == target_account_id) else 0
                 raw_s = str(c.get("raw_json") or "")
                 is_fg = 1 if ("finanzguru" in raw_s.lower() or not c.get("external_id")) else 0
                 c_cp_low = (c.get("counterparty") or "").strip().lower()
                 cp_match = 2 if (tx_cp_low and c_cp_low == tx_cp_low) else (1 if (tx_cp_low and (tx_cp_low in c_cp_low or c_cp_low in tx_cp_low)) else 0)
                 c_desc_clean = _strip_vertrag_suffix(c.get("description") or "").lower()
                 desc_match = 1 if (tx_desc_low and c_desc_clean == tx_desc_low) else 0
-                return (is_fg, cp_match, desc_match)
+                return (acc_match, is_fg, cp_match, desc_match)
 
             cands.sort(key=_score, reverse=True)
             chosen = cands[0]
@@ -1978,7 +2011,9 @@ def _enrich_finanzguru_xlsx_bytes(
 
     msg = (
         f"Enrichissement Finanzguru terminé : {enriched_iban} IBAN destinataire ajouté(s), "
-        f"{cleaned_descriptions} libellé(s) nettoyé(s) — 0 doublon créé, 0 catégorie modifiée."
+        f"{cleaned_descriptions} libellé(s) nettoyé(s) "
+        f"({matched_rows}/{len(txs)} lignes rapprochées, {rows_with_iban_in_file} IBAN détectés dans le fichier) — "
+        f"0 doublon créé, 0 catégorie modifiée."
     )
     db.log_sync_run(
         source="finanzguru_enrich",
@@ -1989,12 +2024,14 @@ def _enrich_finanzguru_xlsx_bytes(
         details={
             "matched_rows": matched_rows,
             "unmatched_rows": unmatched_rows,
+            "rows_with_iban_in_file": rows_with_iban_in_file,
             "enriched_iban": enriched_iban,
             "cleaned_descriptions": cleaned_descriptions,
         },
     )
     return {
         "parsed_count": len(txs),
+        "rows_with_iban_in_file": rows_with_iban_in_file,
         "matched_rows": matched_rows,
         "unmatched_rows": unmatched_rows,
         "enriched_iban": enriched_iban,

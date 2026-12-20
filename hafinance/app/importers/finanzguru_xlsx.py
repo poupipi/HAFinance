@@ -71,10 +71,17 @@ def _parse_cell_amount(val: Any) -> float | None:
     return round(parse_german_number(str(val)), 2)
 
 
+_IBAN_VALUE_RE = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$")
+
+
 def _clean_iban(raw: Any) -> str:
     if not raw:
         return ""
     return re.sub(r"\s+", "", str(raw)).upper()
+
+
+def _looks_like_iban(val: str) -> bool:
+    return bool(val and _IBAN_VALUE_RE.match(val))
 
 
 def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
@@ -147,10 +154,15 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
 
             # Account identification (Referenzkonto vs Gegenkonto/Begünstigter)
             account_iban = _clean_iban(
-                pick("iban_referenzkonto", "referenzkonto_iban", "konto_iban", "iban", exclude=("beguenstigt", "begunstigt", "auftraggeber", "gegen"))
+                pick(
+                    "iban_referenzkonto",
+                    "referenzkonto_iban",
+                    "konto_iban",
+                    exclude=("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf"),
+                )
             )
             account_name = str(
-                pick("name_referenzkonto", "referenzkonto", "kontoname", "konto", exclude=("iban", "stand", "gegen"))
+                pick("name_referenzkonto", "referenzkonto", "kontoname", "konto", exclude=("iban", "stand", "gegen", "nummer"))
                 or ""
             ).strip()
 
@@ -175,6 +187,7 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     "gegenkonto_iban",
                     "iban_beguenstigter",
                     "iban_begunstigter",
+                    "beguenstigter_auftraggeber_iban",
                     "iban_auftraggeber",
                     "iban_empfaenger",
                     "iban_empfanger",
@@ -182,17 +195,33 @@ def parse_finanzguru_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     exclude=("referenzkonto",),
                 )
             )
+            # Fallback 1: any column containing "iban" that is NOT the reference account IBAN
             if not counterparty_iban:
                 for k, v in row_map.items():
-                    if (
-                        "iban" in k
-                        and "referenzkonto" not in k
-                        and any(w in k for w in ("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf"))
-                        and v is not None
-                        and str(v).strip()
-                    ):
-                        counterparty_iban = _clean_iban(v)
-                        break
+                    if "iban" in k and "referenzkonto" not in k and "konto_iban" not in k and v is not None:
+                        cand = _clean_iban(v)
+                        if cand and cand != account_iban:
+                            counterparty_iban = cand
+                            break
+            # Fallback 2: any non-reference/non-description cell whose value is a valid IBAN
+            if not counterparty_iban:
+                for k, v in row_map.items():
+                    if any(skip in k for skip in ("referenzkonto", "verwendungszweck", "buchungstext", "notiz")):
+                        continue
+                    if v is not None:
+                        cand = _clean_iban(v)
+                        if _looks_like_iban(cand) and cand != account_iban:
+                            counterparty_iban = cand
+                            break
+
+            # If account_iban was still empty, fall back to a generic "iban" column different from counterparty_iban
+            if not account_iban:
+                for k, v in row_map.items():
+                    if "iban" in k and not any(ex in k for ex in ("beguenstigt", "begunstigt", "auftraggeber", "gegen", "empf")) and v is not None:
+                        cand = _clean_iban(v)
+                        if cand and cand != counterparty_iban:
+                            account_iban = cand
+                            break
 
             counterparty_bic = str(
                 pick(
