@@ -1070,6 +1070,32 @@ def test_smart_future_categorization_sign_history_and_amazon(tmp_path: Path):
     assert suggest_amazon_category(["COMPO Rasendünger 12 kg"], cats) == "Bricolage, Jardin & Maison"
     assert suggest_amazon_category(["Clinique High Impact Mascara"], cats) == "Drogerie & Hygiène"
 
+    # 5. SAFETY: recategorize_all(only_uncategorized=False) MUST NEVER decategorize an already-categorized tx (like Amazon)!
+    #    And apply_single_rule MUST ONLY touch transactions matching that single rule!
+    with test_db.session() as conn:
+        c_pf = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'pf1', '2026-11-10', -45.0, 'EUR', 'PLAYMOBIL FunPark', 'Tickets', ?, 'BOOK', '2026-11-10T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"]),
+        )
+        pf_id = c_pf.lastrowid
+        r_cur = conn.execute(
+            "INSERT INTO categorization_rules (name, pattern, match_field, category_id, priority, is_regex, enabled) "
+            "VALUES ('Auto: PLAYMOBIL FunPark', 'PLAYMOBIL FunPark', 'counterparty', ?, 15, 0, 1)",
+            (cats["Restaurants & Sorties"],),
+        )
+        pf_rule_id = r_cur.lastrowid
+
+    # Apply ONLY the single rule -> only PLAYMOBIL FunPark changes, Amazon stays Enfants & Scolarité!
+    changed_single = cat_svc.apply_single_rule(pf_rule_id)
+    assert changed_single == 1
+    assert cat_svc.recategorize_all(only_uncategorized=False) == 0
+    with test_db.session() as conn:
+        amz_cat = conn.execute("SELECT category_id FROM transactions WHERE dedup_hash = 'h5'").fetchone()["category_id"]
+        pf_cat = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (pf_id,)).fetchone()["category_id"]
+    assert amz_cat == cats["Enfants & Scolarité"]
+    assert pf_cat == cats["Restaurants & Sorties"]
+
 
 def test_ing_depot_csv_importer_and_reimport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import app.main as main_mod

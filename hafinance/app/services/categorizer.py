@@ -306,7 +306,78 @@ class CategorizerService:
 
         return default_cat_id
 
-    def recategorize_all(self, only_uncategorized: bool = False) -> int:
+    def apply_single_rule(self, rule_id: int, only_uncategorized: bool = False) -> int:
+        """Apply ONLY one specific categorization rule without touching non-matching transactions."""
+        self.invalidate_cache()
+        ctx = self._get_context()
+        cats_by_id = ctx["cats_by_id"]
+        cats_by_lower = ctx["cats_by_lower"]
+        default_cat_id = ctx["default_cat_id"]
+        refund_cid = self._resolve_cat(cats_by_lower, ("Remboursements & Retours", "Remboursements & Santé"))
+
+        updated = 0
+        with self.db.session() as conn:
+            rule = conn.execute(
+                "SELECT * FROM categorization_rules WHERE id = ? AND enabled = 1",
+                (int(rule_id),),
+            ).fetchone()
+            if not rule:
+                return 0
+            pattern = (rule["pattern"] or "").strip()
+            if not pattern:
+                return 0
+
+            field = rule["match_field"]
+            is_regex = bool(rule["is_regex"])
+            rule_cid = int(rule["category_id"])
+            if default_cat_id is not None and rule_cid == default_cat_id:
+                return 0
+
+            if only_uncategorized and default_cat_id is not None:
+                rows = conn.execute(
+                    "SELECT id, counterparty, description, amount, category_id FROM transactions "
+                    "WHERE category_id IS NULL OR category_id = ?",
+                    (default_cat_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, counterparty, description, amount, category_id FROM transactions"
+                ).fetchall()
+
+            for row in rows:
+                cp = (row["counterparty"] or "").strip()
+                desc = (row["description"] or "").strip()
+                combined = f"{cp} {desc}".strip()
+                haystack = cp if field == "counterparty" else (desc if field == "description" else combined)
+                if not haystack:
+                    continue
+                matched = False
+                if is_regex:
+                    try:
+                        matched = bool(re.search(pattern, haystack, flags=re.IGNORECASE))
+                    except re.error:
+                        return 0
+                else:
+                    matched = pattern.lower() in haystack.lower()
+                if not matched:
+                    continue
+
+                amt = float(row["amount"] or 0.0)
+                target_cid = rule_cid
+                if amt > 0 and refund_cid is not None:
+                    cat_meta = cats_by_id.get(rule_cid)
+                    if cat_meta and cat_meta.get("kind") == "expense":
+                        target_cid = refund_cid
+
+                if target_cid != row["category_id"]:
+                    conn.execute(
+                        "UPDATE transactions SET category_id = ? WHERE id = ?",
+                        (target_cid, row["id"]),
+                    )
+                    updated += 1
+        return updated
+
+    def recategorize_all(self, only_uncategorized: bool = True) -> int:
         self.invalidate_cache()
         ctx = self._get_context()
         rules = ctx["rules"]
@@ -328,6 +399,9 @@ class CategorizerService:
                 new_cat = self.match_category_id(
                     row["counterparty"], row["description"], row["amount"], rules=rules
                 )
+                # SAFETY: NEVER decategorize an already-categorized transaction back to "Non catégorisé"!
+                if default_cat_id is not None and new_cat == default_cat_id and row["category_id"] not in (None, default_cat_id):
+                    continue
                 if new_cat and new_cat != row["category_id"]:
                     conn.execute(
                         "UPDATE transactions SET category_id = ? WHERE id = ?",

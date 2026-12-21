@@ -340,7 +340,7 @@ export async function openTransactionModal(txId) {
       if (!pattern || !pattern.trim()) return;
       const cleanPattern = pattern.trim();
       try {
-        await api.createRule({
+        const createdRule = await api.createRule({
           name: `Auto: ${cleanPattern.slice(0, 36)}`,
           pattern: cleanPattern,
           match_field: hasCp ? "counterparty" : "any",
@@ -349,9 +349,9 @@ export async function openTransactionModal(txId) {
           is_regex: false,
         });
         await api.updateTxCategory(tx.id, selectedCatId);
-        const res = await api.applyRules();
+        const res = await api.applySingleRule(createdRule.id, false);
         toast(
-          `Règle « ${cleanPattern} » → ${chosenCat.name} créée et appliquée (${res.updated || 0} opération(s) mise(s) à jour) !`,
+          `Règle « ${cleanPattern} » → ${chosenCat.name} créée et appliquée (${res.updated || 0} autre(s) opération(s) mise(s) à jour) !`,
           "success"
         );
         closeModal();

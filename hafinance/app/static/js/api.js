@@ -165,7 +165,10 @@ export const api = {
   rules: () => apiRequest("api/rules"),
   createRule: (payload) => apiRequest("api/rules", { method: "POST", body: payload }),
   deleteRule: (id) => apiRequest(`api/rules/${id}`, { method: "DELETE" }),
-  applyRules: () => apiRequest("api/rules/apply", { method: "POST" }),
+  applySingleRule: (id, onlyUncategorized = false) =>
+    apiRequest(`api/rules/${id}/apply?only_uncategorized=${onlyUncategorized ? "true" : "false"}`, { method: "POST" }),
+  applyRules: (onlyUncategorized = true) =>
+    apiRequest(`api/rules/apply?only_uncategorized=${onlyUncategorized ? "true" : "false"}`, { method: "POST" }),
   learnRulesFromHistory: () => apiRequest("api/rules/learn-from-history", { method: "POST" }),
 
   aiStatus: () => apiRequest("api/ai/status"),

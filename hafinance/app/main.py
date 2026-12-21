@@ -1608,6 +1608,9 @@ def list_rules() -> list[dict[str, Any]]:
 
 @app.post("/api/rules")
 def create_rule(payload: RuleCreate) -> dict[str, Any]:
+    clean_pattern = payload.pattern.strip()
+    if len(clean_pattern) < 2:
+        raise HTTPException(status_code=400, detail="Le motif de la règle doit contenir au moins 2 caractères.")
     with db.session() as conn:
         cur = conn.execute(
             """
@@ -1616,7 +1619,7 @@ def create_rule(payload: RuleCreate) -> dict[str, Any]:
             """,
             (
                 payload.name.strip(),
-                payload.pattern.strip(),
+                clean_pattern,
                 payload.match_field,
                 payload.category_id,
                 payload.priority,
@@ -1634,8 +1637,14 @@ def delete_rule(rule_id: int) -> dict[str, Any]:
     return {"deleted": True}
 
 
+@app.post("/api/rules/{rule_id}/apply")
+def apply_single_rule(rule_id: int, only_uncategorized: bool = False) -> dict[str, Any]:
+    updated = CategorizerService(db).apply_single_rule(rule_id, only_uncategorized=only_uncategorized)
+    return {"updated": updated}
+
+
 @app.post("/api/rules/apply")
-def apply_rules(only_uncategorized: bool = False) -> dict[str, Any]:
+def apply_rules(only_uncategorized: bool = True) -> dict[str, Any]:
     updated = CategorizerService(db).recategorize_all(only_uncategorized=only_uncategorized)
     return {"updated": updated}
 
