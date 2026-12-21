@@ -173,6 +173,21 @@ CREATE TABLE IF NOT EXISTS loan_events (
     notes TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS loan_scenarios (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_id INTEGER NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT '#10b981',
+    annual_sondertilgung REAL NOT NULL DEFAULT 0.0,
+    annual_sondertilgung_month INTEGER NOT NULL DEFAULT 6,
+    max_annual_sondertilgung REAL,
+    one_time_sondertilgung REAL NOT NULL DEFAULT 0.0,
+    new_monthly_payment REAL,
+    post_fixed_rate REAL,
+    is_visible INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source TEXT NOT NULL,

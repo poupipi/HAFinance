@@ -1648,6 +1648,56 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
         loan_acc = next(a for a in accs if a["id"] == la["account_id"])
         assert loan_acc["balance"] == pytest.approx(-462302.64, rel=1e-5)
 
+        # Saved multi-scenarios: grey baseline (no future ST, constant monthly payment) + persisted curves
+        sc0 = client.get(f"/api/loans/{loan['id']}/scenarios").json()
+        assert sc0["baseline"]["current_balance"] == pytest.approx(462302.64, rel=1e-5)
+        assert sc0["current_monthly_payment"] == pytest.approx(2525.42, rel=1e-5)
+        assert sc0["scenarios"] == []
+
+        # Create Scenario 1: annual Sondertilgung 5000€/an
+        sc1_res = client.post(
+            f"/api/loans/{loan['id']}/scenarios",
+            json={"name": "ST 5 000 €/an", "annual_sondertilgung": 5000, "color": "#10b981"},
+        )
+        assert sc1_res.status_code == 200
+        sc1_body = sc1_res.json()
+        assert len(sc1_body["scenarios"]) == 1
+        s1 = sc1_body["scenarios"][0]
+        assert s1["name"] == "ST 5 000 €/an"
+        assert s1["comparison"]["interest_saved"] > 10000
+        assert s1["comparison"]["months_saved"] > 24
+
+        # Create Scenario 2: higher monthly payment from next installment + annual ST 10 000€/an
+        sc2_res = client.post(
+            f"/api/loans/{loan['id']}/scenarios",
+            json={"name": "Boost 3 000 € + ST 10k", "annual_sondertilgung": 10000, "new_monthly_payment": 3000.0},
+        )
+        assert sc2_res.status_code == 200
+        sc2_body = sc2_res.json()
+        assert len(sc2_body["scenarios"]) == 2
+        s2 = sc2_body["scenarios"][1]
+        assert s2["color"] != s1["color"]  # Distinct auto-assigned palette color
+        # Next installment immediately reflects 3000€ payment!
+        assert s2["simulated"]["next_payments"][0]["payment"] == pytest.approx(3000.0, abs=0.01)
+        assert s2["comparison"]["interest_saved"] > s1["comparison"]["interest_saved"]
+        assert s2["comparison"]["months_saved"] > s1["comparison"]["months_saved"]
+
+        # Verify persistence across GET, visibility toggle & update via PATCH, and deletion via DELETE
+        reloaded = client.get(f"/api/loans/{loan['id']}/scenarios").json()
+        assert len(reloaded["scenarios"]) == 2
+
+        patched = client.patch(
+            f"/api/loans/scenarios/{s1['id']}",
+            json={"is_visible": False, "annual_sondertilgung": 7500},
+        ).json()
+        p_s1 = next(x for x in patched["scenarios"] if x["id"] == s1["id"])
+        assert p_s1["is_visible"] is False
+        assert p_s1["params"]["annual_sondertilgung"] == 7500.0
+
+        deleted = client.delete(f"/api/loans/scenarios/{s1['id']}").json()
+        assert len(deleted["scenarios"]) == 1
+        assert deleted["scenarios"][0]["id"] == s2["id"]
+
 
 def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import app.main as main_mod

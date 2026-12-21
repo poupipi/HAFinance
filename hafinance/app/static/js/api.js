@@ -274,6 +274,11 @@ export const api = {
   addLoanEvent: (loanId, payload) => apiRequest(`api/loans/${loanId}/events`, { method: "POST", body: payload }),
   deleteLoanEvent: (eventId) => apiRequest(`api/loans/events/${eventId}`, { method: "DELETE" }),
   simulateLoan: (loanId, payload) => apiRequest(`api/loans/${loanId}/simulate`, { method: "POST", body: payload }),
+  loanScenarios: (loanId) => apiRequest(`api/loans/${loanId}/scenarios`),
+  createLoanScenario: (loanId, payload) => apiRequest(`api/loans/${loanId}/scenarios`, { method: "POST", body: payload }),
+  patchLoanScenario: (scenarioId, payload) =>
+    apiRequest(`api/loans/scenarios/${scenarioId}`, { method: "PATCH", body: payload }),
+  deleteLoanScenario: (scenarioId) => apiRequest(`api/loans/scenarios/${scenarioId}`, { method: "DELETE" }),
   detectLoanTransactions: (loanId) => apiRequest(`api/loans/${loanId}/detect-transactions`),
   applyLoanDetectedEvents: (loanId, events) =>
     apiRequest(`api/loans/${loanId}/apply-detected-events`, { method: "POST", body: { events } }),

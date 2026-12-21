@@ -513,7 +513,11 @@ class LoanService:
 
         # Build simulated future events
         sim_events: list[dict[str, Any]] = [*post_fixed_events]
-        next_month = _add_months(today, 1)
+        next_inst_date = (
+            baseline["next_payments"][0]["date"]
+            if baseline.get("next_payments")
+            else _add_months(today, 1).replace(day=1).isoformat()
+        )
 
         if one_time_sondertilgung > 0:
             sim_events.append(
@@ -528,7 +532,7 @@ class LoanService:
             if abs(float(new_monthly_payment) - baseline["monthly_payment"]) >= 0.01:
                 sim_events.append(
                     {
-                        "event_date": next_month.replace(day=1).isoformat(),
+                        "event_date": next_inst_date,
                         "event_type": "payment_change",
                         "new_value": float(new_monthly_payment),
                     }
@@ -850,3 +854,287 @@ class LoanService:
         """Refresh bank-driven loan account balances after a bank synchronization."""
         self.get_all_loans_with_schedule()
         return 0
+
+    SCENARIO_PALETTE = ("#10b981", "#3b82f6", "#f59e0b", "#a855f7", "#06b6d4", "#f43f5e", "#84cc16", "#ec4899")
+
+    def simulate_scenarios(self, loan_id: int, as_of: date | None = None) -> dict[str, Any] | None:
+        """Return the constant-payment grey baseline (no future Sondertilgung) plus all saved scenarios."""
+        with self.db.session() as conn:
+            loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+            if not loan:
+                return None
+            detected_items, _ = self._detect_bank_transactions(conn, loan)
+            base_events = (
+                []
+                if detected_items
+                else [
+                    dict(e)
+                    for e in conn.execute(
+                        "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
+                        (loan_id,),
+                    ).fetchall()
+                ]
+            )
+            saved_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM loan_scenarios WHERE loan_id = ? ORDER BY id ASC",
+                    (loan_id,),
+                ).fetchall()
+            ]
+
+        today = as_of or date.today()
+        fixed_end_str = loan["fixed_rate_end_date"]
+
+        def _run_calc(ev_list: list[dict[str, Any]]) -> dict[str, Any]:
+            if detected_items:
+                return compute_bank_backed_schedule(
+                    initial_principal=loan["initial_principal"],
+                    annual_interest_rate=loan["annual_interest_rate"],
+                    fallback_monthly_payment=loan["monthly_payment"],
+                    start_date_str=loan["start_date"],
+                    matched_transactions=detected_items,
+                    future_events=ev_list,
+                    as_of=today,
+                    fixed_rate_end_date=fixed_end_str,
+                )
+            return compute_amortization_schedule(
+                initial_principal=loan["initial_principal"],
+                annual_interest_rate=loan["annual_interest_rate"],
+                monthly_payment=loan["monthly_payment"],
+                start_date_str=loan["start_date"],
+                events=[*base_events, *ev_list],
+                as_of=today,
+                fixed_rate_end_date=fixed_end_str,
+            )
+
+        # Curve 1 (always shown in grey): past real payments + constant current monthly payment, 0 future Sondertilgung
+        baseline = _run_calc([])
+        next_inst_date = (
+            baseline["next_payments"][0]["date"]
+            if baseline.get("next_payments")
+            else _add_months(today, 1).replace(day=1).isoformat()
+        )
+        cur_rate = float(baseline["current_rate"])
+        equiv_gross_pct = round(cur_rate / (1.0 - 0.26375), 2) if cur_rate > 0 else 0.0
+
+        computed_scenarios: list[dict[str, Any]] = []
+        for idx, row in enumerate(saved_rows):
+            sim_events: list[dict[str, Any]] = []
+            post_rate = row.get("post_fixed_rate")
+            if fixed_end_str and post_rate is not None and abs(float(post_rate) - cur_rate) >= 0.001:
+                fe_date = datetime.strptime(fixed_end_str[:10], "%Y-%m-%d").date()
+                if fe_date >= today:
+                    sim_events.append(
+                        {
+                            "event_date": _add_months(fe_date, 1).replace(day=1).isoformat(),
+                            "event_type": "rate_change",
+                            "new_value": float(post_rate),
+                        }
+                    )
+
+            one_time = max(0.0, float(row.get("one_time_sondertilgung") or 0.0))
+            if one_time > 0:
+                sim_events.append(
+                    {
+                        "event_date": today.isoformat(),
+                        "event_type": "sondertilgung",
+                        "amount": one_time,
+                    }
+                )
+
+            new_pmt = row.get("new_monthly_payment")
+            if new_pmt is not None and float(new_pmt) > 0 and abs(float(new_pmt) - baseline["monthly_payment"]) >= 0.01:
+                sim_events.append(
+                    {
+                        "event_date": next_inst_date,
+                        "event_type": "payment_change",
+                        "new_value": float(new_pmt),
+                    }
+                )
+
+            raw_annual = max(0.0, float(row.get("annual_sondertilgung") or 0.0))
+            max_cap = row.get("max_annual_sondertilgung")
+            effective_annual = raw_annual
+            was_capped = False
+            if max_cap is not None and float(max_cap) > 0 and effective_annual > float(max_cap):
+                effective_annual = float(max_cap)
+                was_capped = True
+
+            ann_month = max(1, min(12, int(row.get("annual_sondertilgung_month") or 6)))
+            if effective_annual > 0:
+                start_year = today.year if ann_month > today.month else today.year + 1
+                for yr in range(start_year, start_year + 40):
+                    sim_events.append(
+                        {
+                            "event_date": date(yr, ann_month, 15).isoformat(),
+                            "event_type": "sondertilgung",
+                            "amount": effective_annual,
+                        }
+                    )
+
+            sim = _run_calc(sim_events)
+            interest_saved = round(baseline["total_interest"] - sim["total_interest"], 2)
+            months_saved = int(baseline["remaining_months"]) - int(sim["remaining_months"])
+            extra_st = round(max(0.0, sim["total_sondertilgung"] - baseline["total_sondertilgung"]), 2)
+            fixed_end_diff = (
+                round(baseline["balance_at_fixed_end"] - sim["balance_at_fixed_end"], 2)
+                if baseline["balance_at_fixed_end"] is not None and sim["balance_at_fixed_end"] is not None
+                else None
+            )
+
+            computed_scenarios.append(
+                {
+                    "id": row["id"],
+                    "loan_id": loan_id,
+                    "name": row["name"],
+                    "color": row.get("color") or self.SCENARIO_PALETTE[idx % len(self.SCENARIO_PALETTE)],
+                    "is_visible": bool(row.get("is_visible", 1)),
+                    "params": {
+                        "annual_sondertilgung": round(effective_annual, 2),
+                        "raw_annual_sondertilgung": round(raw_annual, 2),
+                        "annual_sondertilgung_month": ann_month,
+                        "max_annual_sondertilgung": float(max_cap) if max_cap is not None else None,
+                        "was_capped": was_capped,
+                        "one_time_sondertilgung": round(one_time, 2),
+                        "new_monthly_payment": round(float(new_pmt), 2) if new_pmt is not None and float(new_pmt) > 0 else None,
+                        "post_fixed_rate": round(float(post_rate), 3) if post_rate is not None else None,
+                    },
+                    "simulated": sim,
+                    "comparison": {
+                        "interest_saved": interest_saved,
+                        "months_saved": months_saved,
+                        "fixed_end_balance_diff": fixed_end_diff,
+                        "extra_sondertilgung_total": extra_st,
+                        "interest_saved_per_euro": round(interest_saved / extra_st, 2) if extra_st > 0 else 0.0,
+                        "guaranteed_net_return_pct": round(cur_rate, 3),
+                        "equivalent_gross_savings_pct": equiv_gross_pct,
+                    },
+                }
+            )
+
+        return {
+            "loan_id": loan_id,
+            "loan_name": loan["name"],
+            "start_date": loan["start_date"],
+            "fixed_rate_end_date": fixed_end_str,
+            "current_rate": round(cur_rate, 4),
+            "current_monthly_payment": baseline["monthly_payment"],
+            "next_installment_date": next_inst_date,
+            "baseline": baseline,
+            "scenarios": computed_scenarios,
+        }
+
+    def create_scenario(
+        self,
+        loan_id: int,
+        *,
+        name: str | None = None,
+        color: str | None = None,
+        annual_sondertilgung: float = 0.0,
+        annual_sondertilgung_month: int = 6,
+        max_annual_sondertilgung: float | None = None,
+        one_time_sondertilgung: float = 0.0,
+        new_monthly_payment: float | None = None,
+        post_fixed_rate: float | None = None,
+        is_visible: bool = True,
+    ) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            loan = conn.execute("SELECT id, monthly_payment FROM loans WHERE id = ?", (loan_id,)).fetchone()
+            if not loan:
+                return None
+            existing_colors = {
+                r["color"]
+                for r in conn.execute("SELECT color FROM loan_scenarios WHERE loan_id = ?", (loan_id,)).fetchall()
+            }
+            existing_count = len(existing_colors)
+            eff_color = (color or "").strip()
+            if not eff_color:
+                eff_color = next(
+                    (c for c in self.SCENARIO_PALETTE if c not in existing_colors),
+                    self.SCENARIO_PALETTE[existing_count % len(self.SCENARIO_PALETTE)],
+                )
+
+            eff_name = (name or "").strip()
+            if not eff_name:
+                parts = []
+                if annual_sondertilgung > 0:
+                    parts.append(f"ST {annual_sondertilgung:,.0f} €/an".replace(",", " "))
+                if new_monthly_payment and new_monthly_payment > 0:
+                    parts.append(f"Mens. {new_monthly_payment:,.0f} €".replace(",", " "))
+                if one_time_sondertilgung > 0:
+                    parts.append(f"+{one_time_sondertilgung:,.0f} €".replace(",", " "))
+                eff_name = " • ".join(parts) if parts else f"Simulation #{existing_count + 1}"
+
+            conn.execute(
+                """
+                INSERT INTO loan_scenarios
+                    (loan_id, name, color, annual_sondertilgung, annual_sondertilgung_month,
+                     max_annual_sondertilgung, one_time_sondertilgung, new_monthly_payment,
+                     post_fixed_rate, is_visible, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    loan_id,
+                    eff_name[:80],
+                    eff_color,
+                    round(max(0.0, float(annual_sondertilgung)), 2),
+                    max(1, min(12, int(annual_sondertilgung_month))),
+                    round(float(max_annual_sondertilgung), 2) if max_annual_sondertilgung is not None and float(max_annual_sondertilgung) > 0 else None,
+                    round(max(0.0, float(one_time_sondertilgung)), 2),
+                    round(float(new_monthly_payment), 2) if new_monthly_payment is not None and float(new_monthly_payment) > 0 else None,
+                    round(float(post_fixed_rate), 3) if post_fixed_rate is not None else None,
+                    1 if is_visible else 0,
+                    utc_now_iso(),
+                ),
+            )
+        return self.simulate_scenarios(loan_id)
+
+    def update_scenario(self, scenario_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM loan_scenarios WHERE id = ?", (scenario_id,)).fetchone()
+            if not row:
+                return None
+            loan_id = int(row["loan_id"])
+            name = (updates["name"].strip()[:80] if "name" in updates and updates["name"] else row["name"])
+            color = (updates["color"].strip() if "color" in updates and updates["color"] else row["color"])
+            ann_st = round(max(0.0, float(updates["annual_sondertilgung"])), 2) if "annual_sondertilgung" in updates and updates["annual_sondertilgung"] is not None else row["annual_sondertilgung"]
+            ann_m = max(1, min(12, int(updates["annual_sondertilgung_month"]))) if "annual_sondertilgung_month" in updates and updates["annual_sondertilgung_month"] is not None else row["annual_sondertilgung_month"]
+            max_cap = (
+                (round(float(updates["max_annual_sondertilgung"]), 2) if updates["max_annual_sondertilgung"] is not None and float(updates["max_annual_sondertilgung"]) > 0 else None)
+                if "max_annual_sondertilgung" in updates
+                else row["max_annual_sondertilgung"]
+            )
+            one_time = round(max(0.0, float(updates["one_time_sondertilgung"])), 2) if "one_time_sondertilgung" in updates and updates["one_time_sondertilgung"] is not None else row["one_time_sondertilgung"]
+            new_pmt = (
+                (round(float(updates["new_monthly_payment"]), 2) if updates["new_monthly_payment"] is not None and float(updates["new_monthly_payment"]) > 0 else None)
+                if "new_monthly_payment" in updates
+                else row["new_monthly_payment"]
+            )
+            post_rate = (
+                (round(float(updates["post_fixed_rate"]), 3) if updates["post_fixed_rate"] is not None else None)
+                if "post_fixed_rate" in updates
+                else row["post_fixed_rate"]
+            )
+            is_vis = (1 if updates["is_visible"] else 0) if "is_visible" in updates and updates["is_visible"] is not None else row["is_visible"]
+
+            conn.execute(
+                """
+                UPDATE loan_scenarios
+                SET name = ?, color = ?, annual_sondertilgung = ?, annual_sondertilgung_month = ?,
+                    max_annual_sondertilgung = ?, one_time_sondertilgung = ?, new_monthly_payment = ?,
+                    post_fixed_rate = ?, is_visible = ?
+                WHERE id = ?
+                """,
+                (name, color, ann_st, ann_m, max_cap, one_time, new_pmt, post_rate, is_vis, scenario_id),
+            )
+        return self.simulate_scenarios(loan_id)
+
+    def delete_scenario(self, scenario_id: int) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT loan_id FROM loan_scenarios WHERE id = ?", (scenario_id,)).fetchone()
+            if not row:
+                return None
+            loan_id = int(row["loan_id"])
+            conn.execute("DELETE FROM loan_scenarios WHERE id = ?", (scenario_id,))
+        return self.simulate_scenarios(loan_id)

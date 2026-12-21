@@ -1000,30 +1000,40 @@ export function enrichLoanExecutedTransactions(matchedTxs = [], fallbackPastPaym
 export function renderLoanComparisonChart(simData, executedItems = [], opts = {}) {
   const { loanId = "", tiers = [] } = opts || {};
   const baseYearly = simData?.baseline?.yearly_summary || [];
-  const simYearly = simData?.simulated?.yearly_summary || [];
   if (!baseYearly.length) return "";
 
-  const allYears = Array.from(
-    new Set([...baseYearly.map((r) => r.year), ...simYearly.map((r) => r.year)])
-  ).sort();
+  // Normalize scenarios: supports multi-scenario `simData.scenarios` OR legacy single `simData.simulated`
+  const visibleScenarios = Array.isArray(simData?.scenarios)
+    ? simData.scenarios.filter((s) => s.is_visible !== false && (s.simulated?.yearly_summary || []).length)
+    : simData?.simulated?.yearly_summary?.length
+    ? [{ id: "sim", name: "Scénario simulé", color: "#10b981", simulated: simData.simulated }]
+    : [];
+
+  const allYearsSet = new Set(baseYearly.map((r) => r.year));
+  visibleScenarios.forEach((s) => {
+    (s.simulated?.yearly_summary || []).forEach((r) => allYearsSet.add(r.year));
+  });
+  const allYears = Array.from(allYearsSet).sort();
   const baseMap = new Map(baseYearly.map((r) => [r.year, Number(r.remaining_balance || 0)]));
-  const simMap = new Map(simYearly.map((r) => [r.year, Number(r.remaining_balance || 0)]));
 
   const initBal = Number(simData.baseline?.initial_principal || baseYearly[0]?.remaining_balance || 1);
-  const maxVal = Math.max(initBal, ...baseYearly.map((r) => r.remaining_balance), 1);
+  const maxVal = Math.max(initBal, ...baseYearly.map((r) => Number(r.remaining_balance || 0)), 1);
 
   const firstYr = Number(allYears[0]);
   const lastYr = Number(allYears[allYears.length - 1]);
   const startFrac = simData.start_date ? isoToFracYear(simData.start_date) : firstYr;
   const txFracs = (executedItems || []).map((it) => isoToFracYear(it.date)).filter((f) => f !== null);
   const basePayoffFrac = simData.baseline?.payoff_date ? isoToFracYear(simData.baseline.payoff_date) : lastYr + 1;
-  const simPayoffFrac = simData.simulated?.payoff_date ? isoToFracYear(simData.simulated.payoff_date) : lastYr + 1;
+  const scenPayoffFracs = visibleScenarios
+    .map((s) => (s.simulated?.payoff_date ? isoToFracYear(s.simulated.payoff_date) : null))
+    .filter((f) => f !== null);
+
   const minYr = Math.min(startFrac ?? firstYr, firstYr, ...(txFracs.length ? [Math.min(...txFracs)] : []));
-  const maxYr = Math.max(basePayoffFrac ?? lastYr + 1, simPayoffFrac ?? lastYr + 1, minYr + 1);
+  const maxYr = Math.max(basePayoffFrac ?? lastYr + 1, ...scenPayoffFracs, minYr + 1);
 
   const yearCount = Math.ceil(maxYr) - Math.floor(minYr) + 1;
   const w = 780;
-  const h = yearCount > 24 ? 260 : 248;
+  const h = yearCount > 24 ? 268 : 254;
   const padL = 70;
   const padR = 18;
   const padT = 24;
@@ -1042,27 +1052,34 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
     grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${fmtAxisEur(val)}</text>`;
   }
 
-  const basePts = [];
-  const simPts = [];
-  if (startFrac !== null) {
-    basePts.push({ label: simData.start_date ? fmtDate(simData.start_date) : String(firstYr), v: initBal, x: xOfYr(startFrac), y: yOf(initBal) });
-    simPts.push({ label: simData.start_date ? fmtDate(simData.start_date) : String(firstYr), v: initBal, x: xOfYr(startFrac), y: yOf(initBal) });
-  }
-  allYears.forEach((yr) => {
-    const yrNum = Number(yr);
-    const bv = baseMap.has(yr) ? baseMap.get(yr) : 0;
-    const sv = simMap.has(yr) ? simMap.get(yr) : 0;
-    const isLastBase = yr === baseYearly[baseYearly.length - 1]?.year;
-    const isLastSim = yr === simYearly[simYearly.length - 1]?.year;
-    const bFrac = Math.min(maxYr, isLastBase && basePayoffFrac ? basePayoffFrac : yrNum + 1);
-    const sFrac = Math.min(maxYr, isLastSim && simPayoffFrac ? simPayoffFrac : yrNum + 1);
-    basePts.push({ label: `Fin ${yr}`, yr, v: bv, x: xOfYr(bFrac), y: yOf(bv) });
-    simPts.push({ label: `Fin ${yr}`, yr, v: sv, x: xOfYr(sFrac), y: yOf(sv) });
-  });
+  const buildCurvePts = (yearlyRows, payoffDateStr) => {
+    const yMap = new Map(yearlyRows.map((r) => [r.year, Number(r.remaining_balance || 0)]));
+    const pFrac = payoffDateStr ? isoToFracYear(payoffDateStr) : null;
+    const lastRowYr = yearlyRows[yearlyRows.length - 1]?.year;
+    const pts = [];
+    if (startFrac !== null) {
+      pts.push({
+        label: simData.start_date ? fmtDate(simData.start_date) : String(firstYr),
+        yr: String(firstYr),
+        frac: startFrac,
+        v: initBal,
+        x: xOfYr(startFrac),
+        y: yOf(initBal),
+      });
+    }
+    for (const yr of allYears) {
+      if (!yMap.has(yr)) continue;
+      const yrNum = Number(yr);
+      const val = yMap.get(yr);
+      const isLast = yr === lastRowYr;
+      const frac = Math.min(maxYr, isLast && pFrac ? pFrac : yrNum + 1);
+      pts.push({ label: isLast && payoffDateStr ? fmtDate(payoffDateStr) : `Fin ${yr}`, yr, frac, v: val, x: xOfYr(frac), y: yOf(val) });
+    }
+    return pts;
+  };
 
+  const basePts = buildCurvePts(baseYearly, simData.baseline?.payoff_date);
   const baseLine = basePts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-  const simLine = simPts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-  const simArea = `${simLine} L${simPts[simPts.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${simPts[0].x.toFixed(1)},${(padT + ch).toFixed(1)} Z`;
 
   let fixedMarker = "";
   const feFrac = simData.fixed_rate_end_date ? isoToFracYear(simData.fixed_rate_end_date) : null;
@@ -1076,31 +1093,59 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
   const { vGrid, xLabels } = buildAllYearGridAndLabels(minYr, maxYr, xOfYr, padT, ch, h);
   const todayMark = buildTodayDateMarker(minYr, maxYr, xOfYr, padT, ch, w, padR);
 
-  let dots = "";
-  simPts.forEach((sp, i) => {
-    const bp = basePts[i] || sp;
-    const diff = Math.max(0, bp.v - sp.v);
-    const tip = `${sp.label} • Actuel : ${fmtEur(bp.v)} | Simulé : ${fmtEur(sp.v)}${diff > 0 ? ` (écart : -${fmtEur(diff)})` : ""}`;
-    dots += `
-      <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="1.5" fill="#10b981" stroke="var(--card)" stroke-width="0.6" opacity="0.55">
-        <title>${escSvg(tip)}</title>
+  // Baseline hover dots
+  let baseDots = "";
+  basePts.forEach((bp, i) => {
+    if (i === 0) return;
+    baseDots += `
+      <circle cx="${bp.x.toFixed(1)}" cy="${bp.y.toFixed(1)}" r="1.5" fill="#94a3b8" stroke="var(--card)" stroke-width="0.6" opacity="0.55">
+        <title>${escSvg(`${bp.label} • Sans Sondertilgung : ${fmtEur(bp.v)}`)}</title>
       </circle>`;
+  });
+
+  // Scenario curves & hover dots
+  let scenDefs = "";
+  let scenPaths = "";
+  let scenDots = "";
+  visibleScenarios.forEach((sc, idx) => {
+    const col = sc.color || "#10b981";
+    const sPts = buildCurvePts(sc.simulated?.yearly_summary || [], sc.simulated?.payoff_date);
+    if (sPts.length < 2) return;
+    const sLine = sPts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    if (visibleScenarios.length === 1) {
+      const gid = `loanSimGrad-${escSvg(loanId || "0")}-${idx}`;
+      scenDefs += `
+        <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${escSvg(col)}" stop-opacity="0.24" />
+          <stop offset="100%" stop-color="${escSvg(col)}" stop-opacity="0.02" />
+        </linearGradient>`;
+      const sArea = `${sLine} L${sPts[sPts.length - 1].x.toFixed(1)},${(padT + ch).toFixed(1)} L${sPts[0].x.toFixed(1)},${(padT + ch).toFixed(1)} Z`;
+      scenPaths += `<path d="${sArea}" fill="url(#${gid})" />`;
+    }
+    scenPaths += `<path d="${sLine}" fill="none" stroke="${escSvg(col)}" stroke-width="2.3" stroke-linejoin="round" />`;
+    sPts.forEach((sp, i) => {
+      if (i === 0) return;
+      const bv = baseMap.has(sp.yr) ? baseMap.get(sp.yr) : 0;
+      const diff = bv - sp.v;
+      const diffTxt = Math.abs(diff) >= 1 ? ` (${diff > 0 ? "-" : "+"}${fmtEur(Math.abs(diff))} vs actuel)` : "";
+      const tip = `${sp.label} • ${sc.name} : ${fmtEur(sp.v)}${diffTxt}`;
+      scenDots += `
+        <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="2" fill="${escSvg(col)}" stroke="var(--card)" stroke-width="0.7" opacity="0.82">
+          <title>${escSvg(tip)}</title>
+        </circle>`;
+    });
   });
 
   // Helper to estimate Y balance on baseline curve if remaining_balance is missing
   const interpBalance = (frac) => {
-    const pts = basePts.map((p, idx) => ({
-      f: idx === 0 && startFrac !== null ? startFrac : Number(p.yr) + 1,
-      v: p.v,
-    }));
-    for (let i = 1; i < pts.length; i++) {
-      if (frac <= pts[i].f) {
-        const span = Math.max(1e-6, pts[i].f - pts[i - 1].f);
-        const t = Math.max(0, Math.min(1, (frac - pts[i - 1].f) / span));
-        return pts[i - 1].v + (pts[i].v - pts[i - 1].v) * t;
+    for (let i = 1; i < basePts.length; i++) {
+      if (frac <= basePts[i].frac) {
+        const span = Math.max(1e-6, basePts[i].frac - basePts[i - 1].frac);
+        const t = Math.max(0, Math.min(1, (frac - basePts[i - 1].frac) / span));
+        return basePts[i - 1].v + (basePts[i].v - basePts[i - 1].v) * t;
       }
     }
-    return pts[pts.length - 1]?.v ?? initBal;
+    return basePts[basePts.length - 1]?.v ?? initBal;
   };
 
   // Draw executed transaction points (normal monthly dots first, larger green Sondertilgung dots on top)
@@ -1153,32 +1198,33 @@ export function renderLoanComparisonChart(simData, executedItems = [], opts = {}
         `<span><span class="dot" style="background:${escSvg(tr.color)};width:6px;height:6px;"></span> Mensualité ${fmtEur(tr.amount)}</span>`
     )
     .join("");
+  const scenLegendHtml = visibleScenarios
+    .map(
+      (sc) =>
+        `<span><span class="dot" style="background:${escSvg(sc.color || "#10b981")}"></span> <strong>${escSvg(sc.name)}</strong></span>`
+    )
+    .join("");
 
   return `
     <svg class="loan-sim-svg" data-loan-id="${escSvg(loanId)}" viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
-      <defs>
-        <linearGradient id="loanSimGrad-${escSvg(loanId || "0")}" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#10b981" stop-opacity="0.28" />
-          <stop offset="100%" stop-color="#10b981" stop-opacity="0.02" />
-        </linearGradient>
-      </defs>
+      <defs>${scenDefs}</defs>
       ${vGrid}
       ${grid}
       ${fixedMarker}
-      <path d="${simArea}" fill="url(#loanSimGrad-${escSvg(loanId || "0")})" />
-      <path d="${baseLine}" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="6 4" />
-      <path d="${simLine}" fill="none" stroke="#10b981" stroke-width="2.3" stroke-linejoin="round" />
+      <path d="${baseLine}" fill="none" stroke="#64748b" stroke-width="2.2" stroke-dasharray="6 4" />
+      ${scenPaths}
       ${todayMark.svg}
-      ${dots}
+      ${baseDots}
+      ${scenDots}
       ${txDots}
       <g class="loan-tx-active-layer" pointer-events="none"></g>
       ${xLabels}
     </svg>
     <div style="display:flex;gap:14px;justify-content:center;font-size:0.78rem;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;align-items:center;">
-      <span><span class="dot" style="background:#64748b"></span> Scénario actuel</span>
-      <span><span class="dot" style="background:#10b981"></span> Scénario simulé</span>
+      <span><span class="dot" style="background:#64748b"></span> Sans Sondertilgung (mensualité constante)</span>
+      ${scenLegendHtml}
       ${tierLegendHtml}
-      ${hasSt ? `<span><span class="dot" style="background:#10b981;width:9px;height:9px;border:1px solid #fff;"></span> <strong>Sondertilgung</strong></span>` : ""}
+      ${hasSt ? `<span><span class="dot" style="background:#10b981;width:9px;height:9px;border:1px solid #fff;"></span> <strong>Sondertilgung réalisée</strong></span>` : ""}
       ${hasIntOnly ? `<span><span class="dot" style="background:#94a3b8;width:6px;height:6px;"></span> Intérêts intercalaires</span>` : ""}
       ${todayMark.label ? `<span><span class="dot" style="background:#ec4899"></span> Aujourd'hui (${todayMark.label})</span>` : ""}
       ${feFrac !== null ? `<span><span class="dot" style="background:#f59e0b"></span> Fin taux fixe (${fmtDate(simData.fixed_rate_end_date)})</span>` : ""}

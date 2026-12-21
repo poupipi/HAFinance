@@ -135,8 +135,8 @@ export async function renderLoans() {
         <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
           <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
             <div>
-              <h3 style="margin:0;font-size:0.98rem;">🧮 Simulateur Sondertilgung, Mensualité & Fin de taux fixe</h3>
-              <div class="muted" style="font-size:0.78rem;">Teste l'impact d'une Sondertilgung annuelle, d'un versement ponctuel, d'une hausse de mensualité ou des taux futurs à l'échéance.</div>
+              <h3 style="margin:0;font-size:0.98rem;">🧮 Simulateur Sondertilgung & Mensualité (multi-scénarios sauvegardés)</h3>
+              <div class="muted" style="font-size:0.78rem;">La courbe grise (sans Sondertilgung, mensualité actuelle constante) est toujours affichée. Ajoute et sauvegarde autant de simulations que souhaité à partir d'aujourd'hui.</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <button type="button" class="btn btn-secondary btn-sm btn-sim-preset" data-loan-id="${loan.id}" data-annual="5000">+5 000 €/an</button>
@@ -145,34 +145,44 @@ export async function renderLoans() {
             </div>
           </div>
           <form class="form-loan-sim" data-loan-id="${loan.id}" style="margin-bottom:12px;">
+            <input type="hidden" name="editing_scenario_id" value="" />
             <div class="form-grid">
+              <div class="field">
+                <label>Nom de la courbe (optionnel)</label>
+                <input type="text" name="name" maxlength="80" placeholder="Ex: ST 5 000 €/an, Mensualité 2 800 €..." />
+              </div>
               <div class="field">
                 <label>Sondertilgung annuelle (€/an)</label>
                 <input type="number" step="any" min="0" name="annual_sondertilgung" value="5000" />
+              </div>
+              <div class="field">
+                <label>Nouvelle mensualité dès prochaine échéance (€/mois)</label>
+                <input type="number" step="any" min="0" name="new_monthly_payment" value="${c.monthly_payment}" />
               </div>
               <div class="field">
                 <label>Plafond annuel contrat (€/an)</label>
                 <input type="number" step="any" min="0" name="max_annual_sondertilgung" value="${Math.round(loan.initial_principal * 0.05)}" title="ING autorise en général 5 % du capital initial par an (modifiable selon ton contrat)" />
               </div>
               <div class="field">
-                <label>Sondertilgung ponctuelle immédiate (€)</label>
+                <label>Sondertilgung ponctuelle (€)</label>
                 <input type="number" step="any" min="0" name="one_time_sondertilgung" value="0" />
-              </div>
-              <div class="field">
-                <label>Nouvelle mensualité (€/mois)</label>
-                <input type="number" step="any" min="0" name="new_monthly_payment" value="${c.monthly_payment}" />
               </div>
               <div class="field">
                 <label>Taux après fin taux fixe (%)</label>
                 <input type="number" step="any" min="0" max="15" name="post_fixed_rate" value="${c.current_rate}" title="Simule le taux de refinancement (Anschlussfinanzierung) après ${loan.fixed_rate_end_date ? fmtDate(loan.fixed_rate_end_date) : "la période fixe"}" />
               </div>
-              <div class="field" style="display:flex;align-items:flex-end;">
-                <button class="btn btn-sm full-width" type="submit">🧮 Simuler l'impact</button>
+              <div class="field" style="max-width:95px;">
+                <label>Couleur</label>
+                <input type="color" name="color" value="#10b981" style="height:36px;padding:2px 4px;cursor:pointer;" />
+              </div>
+              <div class="field" style="display:flex;align-items:flex-end;gap:6px;">
+                <button class="btn btn-sm full-width btn-loan-sim-submit" type="submit">+ Enregistrer la courbe</button>
+                <button class="btn btn-ghost btn-sm hidden btn-loan-sim-cancel" type="button">Annuler</button>
               </div>
             </div>
           </form>
           <div class="loan-sim-result" id="loan-sim-result-${loan.id}">
-            <div class="muted" style="font-size:0.82rem;">Calcul de la simulation en cours…</div>
+            <div class="muted" style="font-size:0.82rem;">Chargement des simulations sauvegardées…</div>
           </div>
         </div>
 
@@ -525,41 +535,58 @@ export async function renderLoans() {
     }
   };
 
+  const SCENARIO_PALETTE = ["#10b981", "#3b82f6", "#f59e0b", "#a855f7", "#06b6d4", "#f43f5e", "#84cc16", "#ec4899"];
+
+  const nextScenarioColor = (scenarios = []) => {
+    const used = new Set(scenarios.map((s) => String(s.color || "").toLowerCase()));
+    return SCENARIO_PALETTE.find((c) => !used.has(c.toLowerCase())) || SCENARIO_PALETTE[scenarios.length % SCENARIO_PALETTE.length];
+  };
+
+  const fmtMonthsDelta = (monthsSaved) => {
+    const n = Number(monthsSaved || 0);
+    if (n === 0) return "Identique";
+    const abs = Math.abs(n);
+    const y = Math.floor(abs / 12);
+    const m = abs % 12;
+    const sign = n > 0 ? "-" : "+";
+    return `${sign}${y > 0 ? `${y} an${y > 1 ? "s" : ""}${m > 0 ? " " : ""}` : ""}${m > 0 ? `${m} mois` : ""}`;
+  };
+
+  const resetSimForm = (loanId) => {
+    const form = document.querySelector(`.form-loan-sim[data-loan-id="${loanId}"]`);
+    const st = getLoanUi(loanId);
+    if (!form) return;
+    form.querySelector('input[name="editing_scenario_id"]').value = "";
+    form.querySelector('input[name="name"]').value = "";
+    form.querySelector('input[name="annual_sondertilgung"]').value = "5000";
+    form.querySelector('input[name="one_time_sondertilgung"]').value = "0";
+    if (st.sim?.current_monthly_payment) {
+      form.querySelector('input[name="new_monthly_payment"]').value = String(st.sim.current_monthly_payment);
+    }
+    if (st.sim?.current_rate != null) {
+      form.querySelector('input[name="post_fixed_rate"]').value = String(st.sim.current_rate);
+    }
+    form.querySelector('input[name="color"]').value = nextScenarioColor(st.sim?.scenarios || []);
+    const subBtn = form.querySelector(".btn-loan-sim-submit");
+    if (subBtn) subBtn.textContent = "+ Enregistrer la courbe";
+    form.querySelector(".btn-loan-sim-cancel")?.classList.add("hidden");
+  };
+
   const renderLoanSimAndHistory = (loanId) => {
     const out = document.getElementById(`loan-sim-result-${loanId}`);
     const st = getLoanUi(loanId);
     if (!out || !st.sim) return;
     const sim = st.sim;
-    const cmp = sim.comparison;
     const base = sim.baseline;
-    const res = sim.simulated;
-    const yrsSaved = Math.floor(cmp.months_saved / 12);
-    const mosSaved = cmp.months_saved % 12;
-    const savedTimeTxt =
-      cmp.months_saved > 0
-        ? `-${yrsSaved > 0 ? `${yrsSaved} an${yrsSaved > 1 ? "s" : ""} ` : ""}${mosSaved} mois`
-        : "Identique";
+    const scenarios = sim.scenarios || [];
+    const hasFixedEnd = base.balance_at_fixed_end !== null && sim.fixed_rate_end_date;
 
-    const fixedBox =
-      base.balance_at_fixed_end !== null && res.balance_at_fixed_end !== null
-        ? `<div class="step-box">
-            <div class="kpi-label">Restschuld fin taux fixe (${esc(fmtDate(sim.fixed_rate_end_date))})</div>
-            <div style="font-size:1.15rem;font-weight:700;" class="positive">${fmtEur(res.balance_at_fixed_end)}</div>
-            <div class="muted" style="font-size:0.75rem;">vs ${fmtEur(base.balance_at_fixed_end)} (${cmp.fixed_end_balance_diff > 0 ? `-${fmtEur(cmp.fixed_end_balance_diff)}` : "0 €"})</div>
-          </div>`
-        : "";
-
-    const refiNote =
-      Math.abs(cmp.refinance_rate_impact_eur || 0) >= 1
-        ? `<div class="muted" style="font-size:0.8rem;margin-bottom:8px;">
-            📌 <strong>Impact taux après fin taux fixe (${sim.params.post_fixed_rate}%) :</strong> sans Sondertilgung, un taux à ${sim.params.post_fixed_rate}% changerait ton coût total de
-            <strong class="${cmp.refinance_rate_impact_eur > 0 ? "negative" : "positive"}">${cmp.refinance_rate_impact_eur > 0 ? "+" : ""}${fmtEur(cmp.refinance_rate_impact_eur)}</strong>.
-          </div>`
-        : "";
-
-    const capWarn = sim.params.was_capped
-      ? `<div class="badge badge-loan" style="margin-bottom:8px;">Plafonné au max contrat (${fmtEur(sim.params.max_annual_sondertilgung)}/an)</div>`
-      : "";
+    // Auto-suggest next unused color when form is not editing an existing scenario
+    const formEl = document.querySelector(`.form-loan-sim[data-loan-id="${loanId}"]`);
+    if (formEl && !formEl.querySelector('input[name="editing_scenario_id"]')?.value) {
+      const colInput = formEl.querySelector('input[name="color"]');
+      if (colInput) colInput.value = nextScenarioColor(scenarios);
+    }
 
     const { items: execItems, tiers } = enrichLoanExecutedTransactions(
       st.matchedTxs && st.matchedTxs.length ? st.matchedTxs : [],
@@ -571,6 +598,119 @@ export async function renderLoans() {
       if (it.kind === "interest_only") return `<span class="badge badge-loan">Intérêts intercalaires</span>`;
       return `<span class="badge">Mensualité</span>${it.payment_changed ? ` <span class="badge" style="border:1px solid ${esc(it.color)};color:${esc(it.color)};">↗ Changement</span>` : ""}`;
     };
+
+    const scenRowsHtml = scenarios
+      .map((sc) => {
+        const p = sc.params || {};
+        const r = sc.simulated || {};
+        const cmp = sc.comparison || {};
+        const cfgParts = [];
+        if (p.annual_sondertilgung > 0) cfgParts.push(`ST ${fmtEur(p.annual_sondertilgung)}/an`);
+        if (p.new_monthly_payment && Math.abs(p.new_monthly_payment - sim.current_monthly_payment) >= 0.01) {
+          cfgParts.push(`Mens. ${fmtEur(p.new_monthly_payment)}/mois`);
+        }
+        if (p.one_time_sondertilgung > 0) cfgParts.push(`+${fmtEur(p.one_time_sondertilgung)} ponctuel`);
+        if (p.post_fixed_rate != null && Math.abs(p.post_fixed_rate - sim.current_rate) >= 0.01) {
+          cfgParts.push(`Taux post-fixe ${p.post_fixed_rate}%`);
+        }
+        if (p.was_capped) cfgParts.push(`Plafonné ${fmtEur(p.max_annual_sondertilgung)}`);
+        const cfgSummary = cfgParts.length ? cfgParts.join(" • ") : "Identique à l'actuel";
+
+        const intCls = cmp.interest_saved > 0 ? "positive" : cmp.interest_saved < 0 ? "negative" : "muted";
+        const intDiffTxt =
+          Math.abs(cmp.interest_saved || 0) >= 1
+            ? `${cmp.interest_saved > 0 ? "-" : "+"}${fmtEur(Math.abs(cmp.interest_saved))}`
+            : "0 €";
+        const durCls = cmp.months_saved > 0 ? "positive" : cmp.months_saved < 0 ? "negative" : "muted";
+
+        return `
+          <tr style="${sc.is_visible ? "" : "opacity:0.5;"}">
+            <td style="width:28px;">
+              <input type="checkbox" class="chk-loan-scen-vis" data-loan-id="${esc(loanId)}" data-scen-id="${sc.id}" ${sc.is_visible ? "checked" : ""} style="width:auto;cursor:pointer;" title="Afficher / masquer cette courbe sur le graphique" />
+            </td>
+            <td>
+              <div style="display:flex;align-items:center;gap:7px;font-weight:600;">
+                <span class="dot" style="background:${esc(sc.color)};flex-shrink:0;"></span>
+                <span>${esc(sc.name)}</span>
+              </div>
+              <div class="muted" style="font-size:0.74rem;margin-top:2px;">${esc(cfgSummary)}</div>
+            </td>
+            <td style="white-space:nowrap;">
+              <div style="font-weight:600;">${esc(fmtDate(r.payoff_date))}</div>
+              <div class="${durCls}" style="font-size:0.75rem;font-weight:600;">${esc(fmtMonthsDelta(cmp.months_saved))}</div>
+            </td>
+            <td class="num" style="white-space:nowrap;">
+              <div style="font-weight:600;">${fmtEur(r.total_interest)}</div>
+              <div class="${intCls}" style="font-size:0.75rem;font-weight:700;">${intDiffTxt} d'intérêts</div>
+            </td>
+            ${
+              hasFixedEnd
+                ? `<td class="num" style="white-space:nowrap;">
+                    <div style="font-weight:600;">${r.balance_at_fixed_end !== null ? fmtEur(r.balance_at_fixed_end) : "—"}</div>
+                    <div class="muted" style="font-size:0.74rem;">${cmp.fixed_end_balance_diff ? (cmp.fixed_end_balance_diff > 0 ? `-${fmtEur(cmp.fixed_end_balance_diff)}` : `+${fmtEur(Math.abs(cmp.fixed_end_balance_diff))}`) : "—"}</div>
+                  </td>`
+                : ""
+            }
+            <td class="num" style="white-space:nowrap;">
+              <button type="button" class="btn btn-secondary btn-sm btn-edit-loan-scen" data-loan-id="${esc(loanId)}" data-scen-id="${sc.id}" style="padding:2px 7px;font-size:0.75rem;" title="Modifier cette courbe">✏️</button>
+              <button type="button" class="btn btn-danger btn-sm btn-del-loan-scen" data-loan-id="${esc(loanId)}" data-scen-id="${sc.id}" style="padding:2px 7px;font-size:0.75rem;" title="Supprimer cette courbe">×</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    const scenariosTableHtml = `
+      <div class="table-wrap" style="margin-bottom:14px;">
+        <table style="font-size:0.81rem;">
+          <thead>
+            <tr>
+              <th style="width:28px;"></th>
+              <th>Courbe / Configuration</th>
+              <th>Fin estimée</th>
+              <th class="num">Intérêts totaux</th>
+              ${hasFixedEnd ? `<th class="num">Restschuld (${esc(fmtDate(sim.fixed_rate_end_date))})</th>` : ""}
+              <th style="width:74px;"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr style="background:rgba(100,116,139,0.08);">
+              <td><span title="Toujours affichée" style="opacity:0.75;">🔒</span></td>
+              <td>
+                <div style="display:flex;align-items:center;gap:7px;font-weight:650;">
+                  <span class="dot" style="background:#64748b;flex-shrink:0;"></span>
+                  <span>Actuel — Sans Sondertilgung (mensualité constante)</span>
+                </div>
+                <div class="muted" style="font-size:0.74rem;margin-top:2px;">
+                  Mensualité ${fmtEur(sim.current_monthly_payment)}/mois • Taux ${sim.current_rate}% • Prochaine échéance : ${esc(fmtDate(sim.next_installment_date))}
+                </div>
+              </td>
+              <td style="white-space:nowrap;">
+                <div style="font-weight:600;">${esc(fmtDate(base.payoff_date))}</div>
+                <div class="muted" style="font-size:0.74rem;">${Math.floor(base.remaining_months / 12)} ans ${base.remaining_months % 12} mois</div>
+              </td>
+              <td class="num" style="white-space:nowrap;">
+                <div style="font-weight:600;">${fmtEur(base.total_interest)}</div>
+                <div class="muted" style="font-size:0.74rem;">Référence</div>
+              </td>
+              ${
+                hasFixedEnd
+                  ? `<td class="num" style="white-space:nowrap;">
+                      <div style="font-weight:600;">${fmtEur(base.balance_at_fixed_end)}</div>
+                      <div class="muted" style="font-size:0.74rem;">Référence</div>
+                    </td>`
+                  : ""
+              }
+              <td></td>
+            </tr>
+            ${scenRowsHtml}
+          </tbody>
+        </table>
+      </div>
+      ${
+        !scenarios.length
+          ? `<div class="muted" style="font-size:0.8rem;margin:-6px 0 12px;">💡 Ajoute une ou plusieurs simulations ci-dessus (ex. <em>+5 000 €/an</em>, <em>+10 000 €/an</em> ou une hausse de mensualité) pour comparer les courbes sur le graphique — elles sont sauvegardées automatiquement.</div>`
+          : ""
+      }`;
 
     const historyTableHtml = execItems.length
       ? `
@@ -634,29 +774,57 @@ export async function renderLoans() {
       : `<div class="muted" style="font-size:0.8rem;margin-top:12px;">Aucune transaction déjà effectuée sur ce prêt pour le moment.</div>`;
 
     out.innerHTML = `
-      ${capWarn}
-      ${refiNote}
-      <div class="kpi-grid" style="margin-bottom:12px;">
-        <div class="step-box">
-          <div class="kpi-label">Intérêts économisés</div>
-          <div style="font-size:1.25rem;font-weight:700;" class="positive">${cmp.interest_saved > 0 ? "+" : ""}${fmtEur(cmp.interest_saved)}</div>
-          <div class="muted" style="font-size:0.75rem;">Coût total : ${fmtEur(res.total_interest)} vs ${fmtEur(base.total_interest)}</div>
-        </div>
-        <div class="step-box">
-          <div class="kpi-label">Durée gagnée</div>
-          <div style="font-size:1.25rem;font-weight:700;" class="positive">${savedTimeTxt}</div>
-          <div class="muted" style="font-size:0.75rem;">Fin simulée : <strong>${esc(fmtDate(res.payoff_date))}</strong> (vs ${esc(fmtDate(base.payoff_date))})</div>
-        </div>
-        ${fixedBox}
-        <div class="step-box">
-          <div class="kpi-label">Sondertilgungen simulées</div>
-          <div style="font-size:1.15rem;font-weight:700;">${fmtEur(cmp.extra_sondertilgung_total)}</div>
-          <div class="muted" style="font-size:0.75rem;">1 € versé économise <strong>${cmp.interest_saved_per_euro.toFixed(2)} €</strong> d'intérêts • ≈ ${cmp.equivalent_gross_savings_pct}% brut garanti</div>
-        </div>
-      </div>
+      ${scenariosTableHtml}
       ${renderLoanComparisonChart(sim, execItems, { loanId, tiers })}
       ${historyTableHtml}
     `;
+
+    // Bind saved scenario actions (toggle visibility, edit, delete)
+    out.querySelectorAll(".chk-loan-scen-vis").forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        try {
+          const updated = await api.patchLoanScenario(chk.dataset.scenId, { is_visible: chk.checked });
+          st.sim = updated;
+          renderLoanSimAndHistory(loanId);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    });
+
+    out.querySelectorAll(".btn-edit-loan-scen").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sc = scenarios.find((s) => String(s.id) === String(btn.dataset.scenId));
+        const form = document.querySelector(`.form-loan-sim[data-loan-id="${loanId}"]`);
+        if (!sc || !form) return;
+        const p = sc.params || {};
+        form.querySelector('input[name="editing_scenario_id"]').value = String(sc.id);
+        form.querySelector('input[name="name"]').value = sc.name || "";
+        form.querySelector('input[name="annual_sondertilgung"]').value = String(p.raw_annual_sondertilgung ?? p.annual_sondertilgung ?? 0);
+        form.querySelector('input[name="max_annual_sondertilgung"]').value = p.max_annual_sondertilgung != null ? String(p.max_annual_sondertilgung) : "";
+        form.querySelector('input[name="one_time_sondertilgung"]').value = String(p.one_time_sondertilgung ?? 0);
+        form.querySelector('input[name="new_monthly_payment"]').value = String(p.new_monthly_payment ?? sim.current_monthly_payment);
+        form.querySelector('input[name="post_fixed_rate"]').value = String(p.post_fixed_rate ?? sim.current_rate);
+        form.querySelector('input[name="color"]').value = sc.color || "#10b981";
+        const subBtn = form.querySelector(".btn-loan-sim-submit");
+        if (subBtn) subBtn.textContent = "✓ Mettre à jour";
+        form.querySelector(".btn-loan-sim-cancel")?.classList.remove("hidden");
+        form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    });
+
+    out.querySelectorAll(".btn-del-loan-scen").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const updated = await api.deleteLoanScenario(btn.dataset.scenId);
+          st.sim = updated;
+          toast("Simulation supprimée.", "success");
+          renderLoanSimAndHistory(loanId);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    });
 
     // Bind bidirectional click listeners: SVG point <-> table row
     out.querySelectorAll(".loan-tx-point").forEach((pt) => {
@@ -689,25 +857,14 @@ export async function renderLoans() {
     }
   };
 
-  // Interactive per-loan Sondertilgung simulator runner
-  const runLoanSim = async (form) => {
-    const loanId = form.dataset.loanId;
+  // Load saved scenarios + grey baseline for a loan
+  const loadLoanScenarios = async (loanId) => {
     const out = document.getElementById(`loan-sim-result-${loanId}`);
     if (!out) return;
-    const fd = new FormData(form);
-    const maxCap = Number(fd.get("max_annual_sondertilgung") || 0);
-    const payload = {
-      annual_sondertilgung: Number(fd.get("annual_sondertilgung") || 0),
-      annual_sondertilgung_month: 6,
-      max_annual_sondertilgung: maxCap > 0 ? maxCap : null,
-      one_time_sondertilgung: Number(fd.get("one_time_sondertilgung") || 0),
-      new_monthly_payment: Number(fd.get("new_monthly_payment") || 0) || null,
-      post_fixed_rate: fd.get("post_fixed_rate") !== "" ? Number(fd.get("post_fixed_rate")) : null,
-    };
     try {
-      const sim = await api.simulateLoan(loanId, payload);
+      const data = await api.loanScenarios(loanId);
       const st = getLoanUi(loanId);
-      st.sim = sim;
+      st.sim = data;
       renderLoanSimAndHistory(loanId);
     } catch (err) {
       out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
@@ -721,12 +878,43 @@ export async function renderLoans() {
   });
 
   document.querySelectorAll(".form-loan-sim").forEach((form) => {
-    form.addEventListener("submit", (e) => {
+    const loanId = form.dataset.loanId;
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      runLoanSim(form);
+      const fd = new FormData(form);
+      const editingId = (fd.get("editing_scenario_id") || "").trim();
+      const maxCap = Number(fd.get("max_annual_sondertilgung") || 0);
+      const newPmtRaw = fd.get("new_monthly_payment");
+      const newPmt = newPmtRaw !== "" && Number(newPmtRaw) > 0 ? Number(newPmtRaw) : null;
+      const postRateRaw = fd.get("post_fixed_rate");
+      const payload = {
+        name: (fd.get("name") || "").trim() || null,
+        color: (fd.get("color") || "").trim() || null,
+        annual_sondertilgung: Number(fd.get("annual_sondertilgung") || 0),
+        annual_sondertilgung_month: 6,
+        max_annual_sondertilgung: maxCap > 0 ? maxCap : null,
+        one_time_sondertilgung: Number(fd.get("one_time_sondertilgung") || 0),
+        new_monthly_payment: newPmt,
+        post_fixed_rate: postRateRaw !== "" ? Number(postRateRaw) : null,
+      };
+      try {
+        const updated = editingId
+          ? await api.patchLoanScenario(editingId, payload)
+          : await api.createLoanScenario(loanId, payload);
+        const st = getLoanUi(loanId);
+        st.sim = updated;
+        toast(editingId ? "Simulation mise à jour !" : "Simulation enregistrée !", "success");
+        resetSimForm(loanId);
+        renderLoanSimAndHistory(loanId);
+      } catch (err) {
+        toast(err.message || "Erreur lors de l'enregistrement.", "error");
+      }
     });
-    // Run initial preview automatically (+5 000 €/an) so user sees instant value
-    runLoanSim(form);
+
+    form.querySelector(".btn-loan-sim-cancel")?.addEventListener("click", () => resetSimForm(loanId));
+
+    // Load grey baseline + all saved scenarios on page load
+    loadLoanScenarios(loanId);
   });
 
   document.querySelectorAll(".btn-sim-preset").forEach((btn) =>
@@ -735,12 +923,16 @@ export async function renderLoans() {
       if (!form) return;
       const annualInput = form.querySelector('input[name="annual_sondertilgung"]');
       const maxInput = form.querySelector('input[name="max_annual_sondertilgung"]');
+      const nameInput = form.querySelector('input[name="name"]');
       if (btn.dataset.annual === "max") {
-        annualInput.value = maxInput?.value || "21000";
+        const val = maxInput?.value || "21000";
+        annualInput.value = val;
+        if (nameInput && !nameInput.value.trim()) nameInput.value = `ST max (${val} €/an)`;
       } else {
         annualInput.value = btn.dataset.annual;
+        if (nameInput && !nameInput.value.trim()) nameInput.value = `ST ${Number(btn.dataset.annual).toLocaleString("fr-FR")} €/an`;
       }
-      runLoanSim(form);
+      annualInput.focus();
     })
   );
 

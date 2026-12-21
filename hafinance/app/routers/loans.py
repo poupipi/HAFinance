@@ -61,6 +61,30 @@ class LoanSimulationPayload(BaseModel):
     post_fixed_rate: float | None = Field(None, ge=0, le=20)
 
 
+class LoanScenarioCreate(BaseModel):
+    name: str | None = Field(None, max_length=80)
+    color: str | None = Field(None, max_length=24)
+    annual_sondertilgung: float = Field(0.0, ge=0)
+    annual_sondertilgung_month: int = Field(6, ge=1, le=12)
+    max_annual_sondertilgung: float | None = Field(None, ge=0)
+    one_time_sondertilgung: float = Field(0.0, ge=0)
+    new_monthly_payment: float | None = Field(None, ge=0)
+    post_fixed_rate: float | None = Field(None, ge=0, le=20)
+    is_visible: bool = True
+
+
+class LoanScenarioPatch(BaseModel):
+    name: str | None = Field(None, max_length=80)
+    color: str | None = Field(None, max_length=24)
+    annual_sondertilgung: float | None = Field(None, ge=0)
+    annual_sondertilgung_month: int | None = Field(None, ge=1, le=12)
+    max_annual_sondertilgung: float | None = Field(None, ge=0)
+    one_time_sondertilgung: float | None = Field(None, ge=0)
+    new_monthly_payment: float | None = Field(None, ge=0)
+    post_fixed_rate: float | None = Field(None, ge=0, le=20)
+    is_visible: bool | None = None
+
+
 class RealEstateCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     purchase_price: float = Field(0.0, ge=0)
@@ -184,6 +208,38 @@ def simulate_loan(loan_id: int, payload: LoanSimulationPayload) -> dict[str, Any
     )
     if not res:
         raise HTTPException(status_code=404, detail="Crédit introuvable")
+    return res
+
+
+@router.get("/api/loans/{loan_id}/scenarios")
+def get_loan_scenarios(loan_id: int) -> dict[str, Any]:
+    res = LoanService(get_db()).simulate_scenarios(loan_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Crédit introuvable")
+    return res
+
+
+@router.post("/api/loans/{loan_id}/scenarios")
+def create_loan_scenario(loan_id: int, payload: LoanScenarioCreate) -> dict[str, Any]:
+    res = LoanService(get_db()).create_scenario(loan_id, **payload.model_dump())
+    if not res:
+        raise HTTPException(status_code=404, detail="Crédit introuvable")
+    return res
+
+
+@router.patch("/api/loans/scenarios/{scenario_id}")
+def patch_loan_scenario(scenario_id: int, payload: LoanScenarioPatch) -> dict[str, Any]:
+    res = LoanService(get_db()).update_scenario(scenario_id, payload.model_dump(exclude_unset=True))
+    if not res:
+        raise HTTPException(status_code=404, detail="Simulation introuvable")
+    return res
+
+
+@router.delete("/api/loans/scenarios/{scenario_id}")
+def delete_loan_scenario(scenario_id: int) -> dict[str, Any]:
+    res = LoanService(get_db()).delete_scenario(scenario_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Simulation introuvable")
     return res
 
 
