@@ -154,6 +154,9 @@ def add_loan_event(loan_id: int, payload: LoanEventCreate) -> dict[str, Any]:
             (loan_id, payload.event_date, payload.event_type, payload.amount, payload.new_value, payload.notes),
         )
     all_loans = LoanService(get_db()).get_all_loans_with_schedule()
+    summary = compute_summary()
+    record_snapshot(summary)
+    publish_ha_sensors(summary)
     return next((l for l in all_loans if l["id"] == loan_id), {"updated": True})
 
 
@@ -162,6 +165,9 @@ def delete_loan_event(event_id: int) -> dict[str, Any]:
     with get_db().session() as conn:
         conn.execute("DELETE FROM loan_events WHERE id = ?", (event_id,))
     LoanService(get_db()).get_all_loans_with_schedule()
+    summary = compute_summary()
+    record_snapshot(summary)
+    publish_ha_sensors(summary)
     return {"deleted": True}
 
 
@@ -231,6 +237,9 @@ def apply_loan_detected_events(loan_id: int, payload: LoanApplyEventsPayload) ->
             )
             added += 1
     LoanService(get_db()).get_all_loans_with_schedule()
+    summary = compute_summary()
+    record_snapshot(summary)
+    publish_ha_sensors(summary)
     return {"added": added}
 
 

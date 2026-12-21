@@ -69,6 +69,7 @@ def compute_amortization_schedule(
 
         # Apply any loan events occurring before or on pay_date
         extra_repayment = 0.0
+        extra_repayment_to_date = 0.0
         while event_idx < len(sorted_events):
             ev = sorted_events[event_idx]
             ev_date = datetime.strptime(str(ev["event_date"])[:10], "%Y-%m-%d").date()
@@ -78,6 +79,8 @@ def compute_amortization_schedule(
                     amt = min(balance, max(0.0, float(ev.get("amount") or 0.0)))
                     balance -= amt
                     extra_repayment += amt
+                    if ev_date <= today:
+                        extra_repayment_to_date += amt
                 elif etype == "rate_change" and ev.get("new_value") is not None:
                     rate = float(ev["new_value"])
                 elif etype == "payment_change" and ev.get("new_value") is not None:
@@ -118,6 +121,12 @@ def compute_amortization_schedule(
             principal_paid_to_date += principal_part + extra_repayment
             sondertilgung_to_date += extra_repayment
             months_elapsed = month_num
+        elif extra_repayment_to_date > 0:
+            # Sondertilgung already occurred between the last installment and today:
+            # immediately deduct it from current_balance without waiting for next month's pay_date!
+            current_balance = round(max(0.0, current_balance - extra_repayment_to_date), 2)
+            principal_paid_to_date += extra_repayment_to_date
+            sondertilgung_to_date += extra_repayment_to_date
 
         if fixed_end is not None and pay_date <= fixed_end:
             balance_at_fixed_end = balance
@@ -588,7 +597,7 @@ class LoanService:
                         )
                     running_payment = item["amount"]
             elif item["kind"] == "sondertilgung":
-                if not _has_similar_event("sondertilgung", item["booking_date"], item["amount"], tol_val=1.0):
+                if not _has_similar_event("sondertilgung", item["booking_date"], item["amount"], tol_val=1.0, tol_days=5):
                     proposed_events.append(
                         {
                             "event_date": item["booking_date"],
@@ -652,3 +661,39 @@ class LoanService:
                 "diff_eur": diff_eur,
             },
         }
+
+    def sync_detected_events_for_all_loans(self) -> int:
+        """Auto-apply newly detected bank Sondertilgungen & payment changes on bank-linked loans."""
+        with self.db.session() as conn:
+            linked_loans = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id FROM loans WHERE COALESCE(TRIM(loan_iban), '') != '' OR linked_checking_account_id IS NOT NULL"
+                ).fetchall()
+            ]
+        total_added = 0
+        for loan in linked_loans:
+            det = self.detect_transactions_for_loan(int(loan["id"]))
+            props = (det or {}).get("proposed_events") or []
+            if not props:
+                continue
+            with self.db.session() as conn:
+                for ev in props:
+                    conn.execute(
+                        """
+                        INSERT INTO loan_events (loan_id, event_date, event_type, amount, new_value, notes)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(loan["id"]),
+                            ev["event_date"],
+                            ev["event_type"],
+                            float(ev.get("amount") or 0.0),
+                            ev.get("new_value"),
+                            ev.get("notes") or "",
+                        ),
+                    )
+                    total_added += 1
+        if total_added > 0:
+            self.get_all_loans_with_schedule()
+        return total_added

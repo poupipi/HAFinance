@@ -117,6 +117,7 @@ export async function renderLoans() {
         </div>
 
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.progress_pct)}%"></div></div>
+        <div id="loan-pending-banner-${loan.id}" class="hidden" style="margin-top:12px;"></div>
 
         <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
           <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
@@ -789,6 +790,31 @@ export async function renderLoans() {
         renderLoanSimAndHistory(loanId);
       }
 
+      const pendingBanner = document.getElementById(`loan-pending-banner-${loanId}`);
+      if (pendingBanner) {
+        if (props.length) {
+          const summaryTxt = props
+            .map((p) => {
+              const lbl = p.event_type === "sondertilgung" ? "Sondertilgung" : "Nouvelle mensualité";
+              const amt = p.event_type === "sondertilgung" ? p.amount : p.new_value;
+              return `${lbl} ${fmtEur(amt)} (${fmtDate(p.event_date)})`;
+            })
+            .join(" • ");
+          pendingBanner.classList.remove("hidden");
+          pendingBanner.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:10px;border:1px solid rgba(16,185,129,0.5);background:rgba(16,185,129,0.1);">
+              <div style="font-size:0.84rem;">
+                <strong>⚡ ${props.length} événement(s) bancaire(s) détecté(s) non intégré(s) au capital restant dû :</strong>
+                <span class="muted" style="margin-left:4px;">${esc(summaryTxt)}</span>
+              </div>
+              <button type="button" class="btn btn-success btn-sm btn-apply-loan-detected-top" data-loan-id="${loanId}">✅ Intégrer au capital restant dû</button>
+            </div>`;
+        } else {
+          pendingBanner.classList.add("hidden");
+          pendingBanner.innerHTML = "";
+        }
+      }
+
       if (!txs.length) {
         out.innerHTML = `<div class="muted" style="font-size:0.83rem;">Aucune transaction bancaire trouvée avec ces critères. Renseigne l'IBAN du crédit ou le numéro de contrat (ex. les 10 chiffres figurant dans tes libellés ING) puis clique sur <strong>🔄 Enregistrer & Détecter</strong>.</div>`;
         return;
@@ -854,7 +880,7 @@ export async function renderLoans() {
         ${propsHtml}
       `;
 
-      out.querySelector(".btn-apply-loan-detected")?.addEventListener("click", async () => {
+      const applyDetected = async () => {
         const toSend = props.map((p) => ({
           event_date: p.event_date,
           event_type: p.event_type,
@@ -865,7 +891,11 @@ export async function renderLoans() {
         const res = await api.applyLoanDetectedEvents(loanId, toSend);
         toast(`${res.added} événement(s) ajouté(s) à l'échéancier !`, "success");
         renderLoans();
-      });
+      };
+      out.querySelector(".btn-apply-loan-detected")?.addEventListener("click", applyDetected);
+      document
+        .querySelector(`#loan-pending-banner-${loanId} .btn-apply-loan-detected-top`)
+        ?.addEventListener("click", applyDetected);
     } catch (err) {
       out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
     }

@@ -15,6 +15,7 @@ from app.routers import compute_summary, get_db, publish_ha_sensors, record_snap
 from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
 from app.services.ha_notifier import HomeAssistantNotifier
+from app.services.loan_engine import LoanService
 
 router = APIRouter()
 
@@ -230,6 +231,7 @@ def eb_sync(request: Request, days_back: int = 90, force_full: bool = False) -> 
             psu_ip=psu_ip,
             psu_user_agent=psu_ua,
         )
+        LoanService(get_db()).sync_detected_events_for_all_loans()
         summary = compute_summary()
         record_snapshot(summary)
         publish_ha_sensors(summary)

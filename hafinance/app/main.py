@@ -115,6 +115,7 @@ def scheduled_bank_sync() -> None:
     if eb.get_status()["configured"]:
         try:
             eb.sync_all(days_back=90)
+            LoanService(db).sync_detected_events_for_all_loans()
         except Exception as exc:
             logger.exception("Erreur job synchro Enable Banking: %s", exc)
 

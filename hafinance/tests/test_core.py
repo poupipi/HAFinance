@@ -1608,6 +1608,31 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
         det_after = client.get(f"/api/loans/{loan['id']}/detect-transactions").json()
         assert det_after["proposed_events"] == []
 
+        # Mid-month Sondertilgung (after last installment, <= today, before next installment)
+        # MUST immediately reduce current_balance & principal_paid_to_date!
+        from app.services.loan_engine import compute_amortization_schedule
+        from datetime import date
+
+        base_mid = compute_amortization_schedule(
+            initial_principal=475000.0,
+            annual_interest_rate=3.38,
+            monthly_payment=2030.63,
+            start_date_str="2026-02-28",
+            events=[],
+            as_of=date(2026, 12, 21),
+        )
+        with_mid_st = compute_amortization_schedule(
+            initial_principal=475000.0,
+            annual_interest_rate=3.38,
+            monthly_payment=2030.63,
+            start_date_str="2026-02-28",
+            events=[{"event_date": "2026-12-18", "event_type": "sondertilgung", "amount": 5000.0}],
+            as_of=date(2026, 12, 21),
+        )
+        assert with_mid_st["current_balance"] == pytest.approx(base_mid["current_balance"] - 5000.0, abs=0.01)
+        assert with_mid_st["sondertilgung_to_date"] == pytest.approx(5000.0, abs=0.01)
+        assert with_mid_st["principal_paid_to_date"] == pytest.approx(base_mid["principal_paid_to_date"] + 5000.0, abs=0.01)
+
 
 def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import app.main as main_mod
