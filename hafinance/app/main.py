@@ -681,7 +681,7 @@ def list_transactions(
 
     rec_svc = RecurringService(db)
     fixed_map = rec_svc.classify_fixed_transactions(all_rows)
-    confirmed_rec_map = rec_svc.classify_fixed_transactions(all_rows, include_heuristic_income=False)
+    confirmed_rec_map = rec_svc.classify_fixed_transactions(all_rows, include_heuristic_income=False, active_only=True)
     for r in all_rows:
         r["is_fixed"] = r["id"] in fixed_map
         r["is_recurring_item"] = r["id"] in confirmed_rec_map

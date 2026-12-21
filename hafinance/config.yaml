@@ -1,5 +1,5 @@
 name: HAFinance
-version: "1.2.0"
+version: "1.2.1"
 slug: hafinance
 description: "Gestionnaire financier et patrimonial souverain (DKB, ING ETF & Crédit, SG CTO)"
 url: "https://github.com/poupipi/HAFinance"

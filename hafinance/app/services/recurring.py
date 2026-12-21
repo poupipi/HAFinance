@@ -160,6 +160,13 @@ def _normalize_recipient_strict(counterparty: str) -> str:
     return s
 
 
+def _word_boundary_match(needle: str, haystack: str) -> bool:
+    """Match needle in haystack only on alphanumeric word boundaries (avoids 'ing' matching 'versicherung'/'booking')."""
+    if not needle or not haystack:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack))
+
+
 def cluster_by_amount(items: list[dict[str, Any]], tolerance_pct: float = 0.15) -> list[list[dict[str, Any]]]:
     """Split a merchant's transactions into distinct amount clusters (separate contracts).
 
@@ -454,8 +461,7 @@ class RecurringService:
 
             base_pat, target_amt = parse_match_pattern(item["match_pattern"])
             norm_pat = normalize_merchant_key(base_pat) or base_pat
-            has_sibling = confirmed_base_counts.get((item_dir, norm_pat), 0) > 1
-            item_cat_id = item.get("category_id")
+            ref_amt = target_amt if target_amt is not None else abs(float(item.get("expected_amount") or 0.0))
 
             # Optional mandate-based pattern: "mref:<mandate_id>"
             if base_pat.startswith("mref:"):
@@ -470,13 +476,12 @@ class RecurringService:
                     bp_fold = _fold_text(base_pat)
                     candidates = [
                         t for t in pool_txs
-                        if bp_fold in _fold_text(f"{t['counterparty']} {t['description']}")
+                        if _word_boundary_match(bp_fold, _fold_text(f"{t['counterparty']} {t['description']}"))
                     ]
-            if target_amt is not None:
+            if ref_amt > 0:
                 matched = [
                     t for t in candidates
-                    if abs(abs(float(t["amount"])) - target_amt) <= max(2.0, target_amt * 0.25)
-                    or (not has_sibling and item_cat_id is not None and t.get("category_id") == item_cat_id)
+                    if abs(abs(float(t["amount"])) - ref_amt) <= max(2.0, ref_amt * 0.25)
                 ]
             else:
                 matched = candidates
@@ -731,12 +736,14 @@ class RecurringService:
         self,
         tx_rows: list[dict[str, Any]],
         include_heuristic_income: bool = True,
+        active_only: bool = False,
     ) -> dict[int, str]:
         """Map transaction IDs -> fixed contract/income label.
 
-        - Debits (< 0): matched against confirmed recurring_items (active or archived),
-          with normalized merchant keys, optional SEPA mandate_id (mref:), and
-          tariff-increase tolerance when no sibling contract shares the same merchant.
+        - Debits (< 0): matched against confirmed recurring_items using normalized
+          merchant keys (word-boundary safe), optional SEPA mandate_id (mref:), and
+          amount proximity (±25% or ±2€ around target_amt / expected_amount) so two
+          distinct contracts or one-off purchases at the same counterparty never collide.
         - Credits (> 0): matched against confirmed income recurring_items; when
           include_heuristic_income=True, also falls back to DB-wide recurring income
           history (>= 2 distinct months with consistent amount, or regular salary/benefit
@@ -746,12 +753,13 @@ class RecurringService:
         if not tx_rows:
             return fixed_map
 
+        active_sql = " AND is_active = 1" if active_only else ""
         with self.db.session() as conn:
             confirmed_items = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT name, match_pattern, expected_amount, category_id, COALESCE(direction, 'expense') AS direction "
-                    "FROM recurring_items WHERE status = 'confirmed'"
+                    f"FROM recurring_items WHERE status = 'confirmed'{active_sql}"
                 ).fetchall()
             ]
             all_pos_rows: list[dict[str, Any]] = []
@@ -772,8 +780,7 @@ class RecurringService:
                     ).fetchall()
                 ]
 
-            parsed_items: list[tuple[str, str, str, str, float | None, int | None]] = []
-            base_counts: Counter[tuple[str, str]] = Counter()
+            parsed_items: list[tuple[str, str, str, str, float]] = []
             has_mref_pattern = False
             for item in confirmed_items:
                 base_pat, target_amt = parse_match_pattern(item["match_pattern"])
@@ -785,8 +792,8 @@ class RecurringService:
                     else:
                         norm_pat = normalize_merchant_key(base_pat) or base_pat
                     bp_fold = _fold_text(base_pat)
-                    parsed_items.append((d_dir, item["name"], bp_fold, norm_pat, target_amt, item.get("category_id")))
-                    base_counts[(d_dir, norm_pat)] += 1
+                    ref_amt = target_amt if target_amt is not None else abs(float(item.get("expected_amount") or 0.0))
+                    parsed_items.append((d_dir, item["name"], bp_fold, norm_pat, ref_amt))
 
             raw_json_by_id: dict[int, str] = {}
             if has_mref_pattern:
@@ -844,9 +851,8 @@ class RecurringService:
 
             def _matches_saved_item(item_dir: str) -> str | None:
                 abs_amt = abs(amt)
-                tx_cat_id = tx.get("category_id")
                 tx_mref = _extract_tx_mandate_id(raw_json_val, desc).lower() if has_mref_pattern else ""
-                for d_dir, name, bp_fold, norm_pat, target_amt, item_cat_id in parsed_items:
+                for d_dir, name, bp_fold, norm_pat, ref_amt in parsed_items:
                     if d_dir != item_dir:
                         continue
                     if norm_pat.startswith("mref:"):
@@ -854,17 +860,12 @@ class RecurringService:
                     else:
                         is_match = (
                             norm_pat == norm_key
-                            or (len(norm_pat) >= 3 and norm_pat in norm_key)
-                            or (len(bp_fold) >= 3 and bp_fold in combined_fold)
+                            or (len(norm_pat) >= 3 and _word_boundary_match(norm_pat, norm_key))
+                            or (len(bp_fold) >= 3 and _word_boundary_match(bp_fold, combined_fold))
                         )
                     if not is_match:
                         continue
-                    has_sibling = base_counts[(d_dir, norm_pat)] > 1
-                    if (
-                        target_amt is None
-                        or abs(abs_amt - target_amt) <= max(2.0, target_amt * 0.25)
-                        or (not has_sibling and item_cat_id is not None and tx_cat_id == item_cat_id)
-                    ):
+                    if ref_amt <= 0 or abs(abs_amt - ref_amt) <= max(2.0, ref_amt * 0.25):
                         return name
                 return None
 
@@ -950,8 +951,8 @@ class RecurringService:
             for r in rows
         ]
 
-        # 1. Must NOT already belong to a confirmed recurring item
-        confirmed_map = self.classify_fixed_transactions(rows, include_heuristic_income=False)
+        # 1. Must NOT already belong to an active confirmed recurring item
+        confirmed_map = self.classify_fixed_transactions(rows, include_heuristic_income=False, active_only=True)
         already_linked = sorted({confirmed_map[r["id"]] for r in rows if r["id"] in confirmed_map})
         if already_linked:
             return {

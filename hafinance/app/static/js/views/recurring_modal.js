@@ -376,7 +376,7 @@ export async function openCreateRecurringModal({ initialTxIds = [], onCreated = 
                     <td>
                       <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span>${esc(t.counterparty || "—")}</span>
-                        ${alreadyRec ? `<span class="badge" style="font-size:0.68rem;">Déjà abonné</span>` : ""}
+                        ${alreadyRec ? `<span class="badge" style="font-size:0.68rem;" title="${esc(t.recurring_name || "Abonnement existant")}">Déjà abonné${t.recurring_name ? ` : ${esc(t.recurring_name)}` : ""}</span>` : ""}
                       </div>
                       <div class="muted" style="font-size:0.74rem;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                         ${esc(t.account_name || "")}${t.description ? ` • ${esc(t.description)}` : ""}

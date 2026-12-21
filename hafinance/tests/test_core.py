@@ -2204,6 +2204,40 @@ def test_manual_recurring_from_transactions_validation_and_incomes(tmp_path: Pat
         assert tx_by_id2[inc1]["is_recurring_item"] is True
         assert client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [inc1]}).json()["valid"] is False
 
+        # 9. Same counterparty with DIFFERENT amount (even same category and no ::amount in pattern)
+        #    MUST NOT be falsely marked as already subscribed, and short pattern 'ing' MUST NOT match 'Booking' / 'Versicherung'!
+        with test_db.session() as conn:
+            ins_cat = conn.execute("SELECT id FROM categories WHERE name = 'Assurances & Santé'").fetchone()["id"]
+            ap1 = add_tx("ap1", "2026-09-05", -2.99, "Apple", "iCloud+ 200GB")
+            ap2 = add_tx("ap2", "2026-10-05", -2.99, "Apple", "iCloud+ 200GB")
+            ap_big = add_tx("ap3", "2026-10-12", -19.95, "Apple", "Apple One")
+            ing_tx = add_tx("ing1", "2026-10-01", -50.0, "ING", "Sparplan ETF")
+            booking_tx = add_tx("bk1", "2026-10-10", -50.0, "Booking.com", "Hotel stay")
+            conn.execute("UPDATE transactions SET category_id = ? WHERE id IN (?, ?, ?)", (ins_cat, ap1, ap2, ap_big))
+
+        # Confirm legacy pattern WITHOUT ::amount on 'apple' (expected_amount=2.99) and short pattern 'ing' (expected_amount=50)
+        assert client.post(
+            "/api/recurring/confirm",
+            json={"name": "Apple iCloud", "match_pattern": "apple", "frequency": "monthly", "expected_amount": 2.99, "category_id": ins_cat},
+        ).status_code == 200
+        assert client.post(
+            "/api/recurring/confirm",
+            json={"name": "ING Sparplan", "match_pattern": "ing", "frequency": "monthly", "expected_amount": 50.0},
+        ).status_code == 200
+
+        tx_list3 = client.get("/api/transactions?limit=50").json()["items"]
+        tx_by_id3 = {t["id"]: t for t in tx_list3}
+        assert tx_by_id3[ap1]["is_recurring_item"] is True
+        assert tx_by_id3[ap2]["is_recurring_item"] is True
+        assert tx_by_id3[ap_big]["is_recurring_item"] is False  # Different amount -> selectable!
+        assert tx_by_id3[ing_tx]["is_recurring_item"] is True
+        assert tx_by_id3[booking_tx]["is_recurring_item"] is False  # 'ing' must NOT match 'Booking.com'!
+
+        p_ap_big = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [ap_big]}).json()
+        assert p_ap_big["valid"] is True
+        c_ap_big = client.post("/api/recurring/from-transactions", json={"tx_ids": [ap_big], "name": "Apple One", "frequency": "monthly"})
+        assert c_ap_big.status_code == 200
+
 
 
 
