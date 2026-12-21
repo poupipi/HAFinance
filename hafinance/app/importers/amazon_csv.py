@@ -26,7 +26,7 @@ from app.importers.ing_pdf import parse_german_number
 from app.importers.sg_cto import _decode_bytes, _normalize_header
 from app.services.categorizer import CategorizerService
 
-AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
+AMAZON_ORDER_ID_RE = re.compile(r"\b((?:D\d{2}|\d{3})-\d{7}-\d{7})\b")
 AMAZON_ASIN_RE = re.compile(r"\b([A-Z0-9]{10})\b")
 
 

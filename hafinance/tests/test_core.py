@@ -2329,6 +2329,161 @@ def test_manual_recurring_from_transactions_validation_and_incomes(tmp_path: Pat
         assert c_ap_big.status_code == 200
 
 
+def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from email.message import EmailMessage
+    import app.connectors.amazon_imap as imap_mod
+    import app.main as main_mod
+    import app.routers as routers_mod
+
+    # 1. German Amazon.de HTML confirmation with encoded /gp/r.html redirect links + Gesamtsumme
+    de_msg = EmailMessage()
+    de_msg["From"] = '"Amazon.de" <auto-confirm@amazon.de>'
+    de_msg["Subject"] = "Ihre Amazon.de-Bestellung 303-1234567-7654321"
+    de_msg["Date"] = "Fri, 18 Dec 2026 10:15:00 +0100"
+    de_msg.set_content("Bestellnummer: 303-1234567-7654321\nGesamtsumme: EUR 84,98")
+    de_msg.add_alternative(
+        """
+        <html><body>
+          <p>Vielen Dank für Ihre Bestellung 303-1234567-7654321.</p>
+          <a href="https://www.amazon.de/gp/r.html?U=https%3A%2F%2Fwww.amazon.de%2Fdp%2FB0CX123456%2Fref%3Dpe_123">
+            RasTech Raspberry Pi 5 Starter Kit 4GB RAM
+          </a>
+          <a href="https://www.amazon.de/gp/your-account/order-details?orderID=303-1234567-7654321">Bestellung ansehen</a>
+          <p>Gesamtsumme: EUR 84,98</p>
+        </body></html>
+        """,
+        subtype="html",
+    )
+    de_items = imap_mod.parse_amazon_email_message(de_msg)
+    assert len(de_items) == 1
+    assert de_items[0]["order_id"] == "303-1234567-7654321"
+    assert de_items[0]["asin"] == "B0CX123456"
+    assert "Raspberry Pi 5" in de_items[0]["product_name"]
+    assert de_items[0]["item_total"] == pytest.approx(84.98, abs=0.01)
+    assert de_items[0]["website"] == "amazon.de"
+    assert de_items[0]["order_date"] == "2026-12-18"
+
+    # 2. French Amazon.fr plain-text confirmation
+    fr_msg = EmailMessage()
+    fr_msg["From"] = "Amazon.fr <commande@amazon.fr>"
+    fr_msg["Subject"] = "Votre commande Amazon.fr 405-9876543-1122334"
+    fr_msg["Date"] = "Sat, 19 Dec 2026 09:00:00 +0100"
+    fr_msg.set_content(
+        "Numéro de commande : 405-9876543-1122334\n"
+        "Clementoni Galileo Robotics Mon Robot\n"
+        "Vendu par : Amazon EU S.a.r.l.\n"
+        "Montant total : 29,99 €\n"
+    )
+    fr_items = imap_mod.parse_amazon_email_message(fr_msg)
+    assert len(fr_items) == 1
+    assert fr_items[0]["order_id"] == "405-9876543-1122334"
+    assert "Clementoni" in fr_items[0]["product_name"]
+    assert fr_items[0]["item_total"] == pytest.approx(29.99, abs=0.01)
+    assert fr_items[0]["website"] == "amazon.fr"
+
+    # 3. Promotional newsletter without order ID MUST be ignored
+    promo_msg = EmailMessage()
+    promo_msg["From"] = "Amazon.de <store-news@amazon.de>"
+    promo_msg["Subject"] = "Neue Angebote für Sie bei Amazon.de"
+    promo_msg.set_content("Entdecken Sie unsere Deals des Tages!")
+    assert imap_mod.parse_amazon_email_message(promo_msg) == []
+
+    # 4. End-to-end API flow with mocked IMAP4_SSL reconciling against an Enable Banking transaction
+    test_db = Database(tmp_path / "amz_imap.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(routers_mod, "_db_override", test_db, raising=False)
+
+    with test_db.session() as conn:
+        uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 1200, '2026-12-01T00:00:00Z')"
+        ).lastrowid
+        # Generic Enable Banking transaction (NO product name, NO order ID in bank description!)
+        eb_tx_id = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_amz_1', 'h_eb_amz_1', '2026-12-19', -84.98, 'EUR', 'AMZN Mktp DE', 'AMZN Mktp DE*9A8B7C6D VISA Debit', ?, 'BOOK', '2026-12-19T12:00:00Z')",
+            (acc_id, uncat_id),
+        ).lastrowid
+
+    raw_emails = {b"1": de_msg.as_bytes(), b"2": promo_msg.as_bytes(), b"3": fr_msg.as_bytes()}
+
+    class FakeImap:
+        def __init__(self, host, port, timeout=25):
+            self.host = host
+            self.port = port
+            self.selected_readonly = False
+
+        def login(self, user, pwd):
+            if pwd != "app-secret-pass":
+                raise imap_mod.imaplib.IMAP4.error("bad password")
+            return ("OK", [b"Logged in"])
+
+        def select(self, folder, readonly=False):
+            self.selected_readonly = readonly
+            return ("OK", [b"3"])
+
+        def status(self, folder, req):
+            return ("OK", [b'"INBOX" (MESSAGES 3)'])
+
+        def search(self, charset, *criteria):
+            return ("OK", [b"1 2 3"])
+
+        def fetch(self, msg_num, spec):
+            return ("OK", [(b"1 (RFC822)", raw_emails[msg_num])])
+
+        def close(self):
+            return ("OK", [])
+
+        def logout(self):
+            return ("BYE", [])
+
+    monkeypatch.setattr(imap_mod.imaplib, "IMAP4_SSL", FakeImap)
+
+    with TestClient(main_mod.app) as client:
+        # Save config & ensure password is never exposed in status
+        st = client.post(
+            "/api/amazon/imap/config",
+            json={
+                "enabled": True,
+                "host": "imap.gmail.com",
+                "port": 993,
+                "username": "user@example.com",
+                "password": "app-secret-pass",
+                "folder": "INBOX",
+            },
+        ).json()
+        assert st["configured"] is True
+        assert st["enabled"] is True
+        assert st["password_configured"] is True
+        assert "password" not in st
+
+        # Test connection
+        tst = client.post("/api/amazon/imap/test").json()
+        assert tst["ok"] is True
+        assert tst["messages_count"] == 3
+
+        # Sync emails -> parses 2 orders, ignores newsletter, enriches Enable Banking transaction!
+        sync_res = client.post("/api/amazon/imap/sync?days_back=90").json()
+        assert sync_res["emails_scanned"] == 3
+        assert sync_res["orders_found"] == 2
+        assert sync_res["imported"] == 2
+        assert sync_res["matched_transactions"] == 1
+
+        # Verify Enable Banking tx description now contains product name AND is directly searchable!
+        search_res = client.get("/api/transactions?search=Raspberry").json()
+        assert search_res["total"] == 1
+        assert search_res["items"][0]["id"] == eb_tx_id
+        assert "RasTech Raspberry Pi 5 Starter Kit" in search_res["items"][0]["description"]
+
+        # Detail endpoint also includes direct ASIN product link!
+        det = client.get(f"/api/transactions/{eb_tx_id}").json()
+        assert det["amazon_match"]["order_id"] == "303-1234567-7654321"
+        assert det["amazon_match"]["item_links"][0]["url"] == "https://www.amazon.de/dp/B0CX123456"
+
+
+
 
 
 

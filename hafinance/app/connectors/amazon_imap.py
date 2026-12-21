@@ -1,0 +1,679 @@
+"""Read-only IMAP connector to automatically fetch Amazon order confirmations (DE / FR / EN)
+and enrich bank transactions (Enable Banking / DKB / PayPal) with exact product names & ASIN links.
+
+Uses only Python's standard library (`imaplib`, `email`, `html.parser`) with zero extra dependencies.
+Always opens the mailbox with `readonly=True` so no email is ever marked read, moved, or deleted.
+"""
+
+from __future__ import annotations
+
+import email
+import html
+import imaplib
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone
+from email.header import decode_header
+from email.message import Message
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import unquote
+
+from app.database import Database, db as default_db, make_hash, utc_now_iso
+from app.importers.amazon_csv import (
+    normalize_amazon_website,
+    reconcile_amazon_orders,
+)
+from app.importers.ing_pdf import parse_german_number
+
+logger = logging.getLogger("hafinance.amazon_imap")
+
+ORDER_ID_RE = re.compile(r"\b((?:D\d{2}|\d{3})-\d{7}-\d{7})\b")
+ASIN_URL_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d|exec/obidos/asin)/([A-Z0-9]{10})(?:[/?&#]|$)", re.IGNORECASE)
+ASIN_PARAM_RE = re.compile(r"(?:[?&]|%3F|%26)asin(?:=|%3D)([A-Z0-9]{10})\b", re.IGNORECASE)
+
+ORDER_TOTAL_RE = re.compile(
+    r"(?:Gesamtsumme|Endbetrag|Bestellsumme|Gesamtbetrag|Gesamtpreis|Summe\s+der\s+Bestellung|"
+    r"Total\s+de\s+la\s+commande|Montant\s+total|Total\s+TTC|Total\s+g[ée]n[ée]ral|"
+    r"Order\s+Total|Grand\s+Total|Total\s+for\s+this\s+order)"
+    r"[^\d\n]{0,25}?(?:EUR|€|GBP|£|USD|\$)?\s*(\d{1,5}(?:[.,]\d{3})*[.,]\d{2})\s*(?:EUR|€|GBP|£|USD|\$)?",
+    re.IGNORECASE,
+)
+
+PRICE_TOKEN_RE = re.compile(
+    r"(?:(?:EUR|€)\s*(\d{1,5}(?:[.,]\d{3})*[.,]\d{2})|(\d{1,5}(?:[.,]\d{3})*[.,]\d{2})\s*(?:EUR|€))",
+    re.IGNORECASE,
+)
+
+SKIP_SUBJECT_RE = re.compile(
+    r"verifizierung|verification\s+code|einmalpasswort|one-time\s+password|otp|"
+    r"passwort|password|sicherheitswarnung|security\s+alert|"
+    r"bewerten|rezension|wie\s+war|review\s+your|rate\s+your|évaluez|donnez\s+votre\s+avis|"
+    r"empfehlungen|angebote\s+für|deals\s+for|newsletter|storniert|cancelled|annul[ée]e|"
+    r"erstattung|rückzahlung|refund|remboursement",
+    re.IGNORECASE,
+)
+
+BOILERPLATE_LINK_RE = re.compile(
+    r"^(?:amazon(?:\.[a-z.]+)?|bestellung\s+ansehen|bestelldetails|bestellung\s+verfolgen|"
+    r"lieferung\s+verfolgen|sendung\s+verfolgen|paket\s+verfolgen|mein\s+konto|"
+    r"view\s+or\s+manage\s+order|view\s+order|order\s+details|track\s+package|track\s+your\s+package|"
+    r"afficher\s+la\s+commande|g[ée]rer\s+la\s+commande|suivre\s+votre\s+colis|suivre\s+le\s+colis|"
+    r"votre\s+compte|kundenservice|hilfe|help|impressum|datenschutz|widerruf|"
+    r"artikel\s+bewerten|jetzt\s+kaufen|mehr\s+erfahren|hier\s+klicken|click\s+here|"
+    r"stornieren|zur[üu]cksenden|rücksendung|retourner|buy\s+it\s+again|nochmal\s+kaufen|"
+    r"prime|audible|kindle|music|video|alexa)$",
+    re.IGNORECASE,
+)
+
+IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+class AmazonImapError(Exception):
+    pass
+
+
+def _decode_mime_header(raw: str | None) -> str:
+    if not raw:
+        return ""
+    parts: list[str] = []
+    for chunk, enc in decode_header(raw):
+        if isinstance(chunk, bytes):
+            try:
+                parts.append(chunk.decode(enc or "utf-8", errors="replace"))
+            except LookupError:
+                parts.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            parts.append(str(chunk))
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def _extract_asin_from_url(href: str) -> str:
+    if not href:
+        return ""
+    decoded = href
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    m = ASIN_URL_RE.search(decoded)
+    if m:
+        return m.group(1).upper()
+    m2 = ASIN_PARAM_RE.search(decoded)
+    if m2:
+        return m2.group(1).upper()
+    return ""
+
+
+def _clean_product_title(raw: str) -> str:
+    s = html.unescape(raw or "")
+    s = re.sub(r"\s+", " ", s).strip(" \t\r\n-*•·|:")
+    s = re.sub(r"\.{3,}$", "", s).strip()
+    if len(s) < 4:
+        return ""
+    if BOILERPLATE_LINK_RE.match(s):
+        return ""
+    low = s.lower()
+    if any(
+        bad in low
+        for bad in (
+            "bestellung ansehen",
+            "lieferung verfolgen",
+            "sendung verfolgen",
+            "track package",
+            "view order",
+            "afficher la commande",
+            "suivre votre colis",
+            "mein konto",
+            "amazon.de",
+            "amazon.fr",
+            "amazon.com",
+            "http://",
+            "https://",
+        )
+    ):
+        return ""
+    return s[:220]
+
+
+class _AmazonHtmlExtractor(HTMLParser):
+    """Extract product (asin, title) pairs and clean text from an Amazon confirmation HTML email."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_a = False
+        self._cur_asin = ""
+        self._cur_text: list[str] = []
+        self._cur_alts: list[str] = []
+        self._skip_depth = 0
+        self.products_by_asin: dict[str, str] = {}
+        self.product_order: list[str] = []
+        self.text_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "a":
+            asin = _extract_asin_from_url(attr_map.get("href", ""))
+            if asin:
+                self._in_a = True
+                self._cur_asin = asin
+                self._cur_text = []
+                self._cur_alts = []
+        elif t == "img" and self._in_a:
+            alt = attr_map.get("alt") or attr_map.get("title") or ""
+            if alt:
+                self._cur_alts.append(alt)
+        elif t in ("br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"):
+            self.text_chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style") and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t == "a" and self._in_a:
+            text_cand = _clean_product_title(" ".join(self._cur_text))
+            alt_cand = ""
+            for a in self._cur_alts:
+                cleaned = _clean_product_title(a)
+                if len(cleaned) > len(alt_cand):
+                    alt_cand = cleaned
+            best = text_cand if len(text_cand) >= len(alt_cand) else alt_cand
+            if best:
+                prev = self.products_by_asin.get(self._cur_asin, "")
+                if self._cur_asin not in self.products_by_asin:
+                    self.product_order.append(self._cur_asin)
+                if len(best) > len(prev):
+                    self.products_by_asin[self._cur_asin] = best
+            self._in_a = False
+            self._cur_asin = ""
+            self._cur_text = []
+            self._cur_alts = []
+        elif t in ("p", "div", "tr", "li"):
+            self.text_chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_a:
+            self._cur_text.append(data)
+        self.text_chunks.append(data)
+
+    def get_plain_text(self) -> str:
+        raw = "".join(self.text_chunks)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+
+
+def _extract_plain_text_products(plain_text: str) -> list[tuple[str, float]]:
+    """Fallback item extractor from Amazon DE/FR/EN plain-text confirmation emails."""
+    items: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    lines = [ln.strip() for ln in (plain_text or "").splitlines() if ln.strip()]
+
+    # Pattern 1: Line right before "Verkauft von:" / "Sold by:" / "Vendu par:" / "Menge:" / "Qty:" / "Quantité"
+    marker_re = re.compile(
+        r"^(?:verkauft\s+von|sold\s+by|vendu\s+par|menge\s*:|qty\s*:|quantity\s*:|quantit[ée]\s*:)",
+        re.IGNORECASE,
+    )
+    qty_prefix_re = re.compile(r"^(?:\*\s*)?(?:\d+\s*x\s+)(.+)$", re.IGNORECASE)
+
+    for idx, ln in enumerate(lines):
+        m_qty = qty_prefix_re.match(ln)
+        if m_qty:
+            cand = _clean_product_title(m_qty.group(1))
+            if cand and cand.lower() not in seen:
+                price = 0.0
+                for look in lines[idx : min(len(lines), idx + 4)]:
+                    mp = PRICE_TOKEN_RE.search(look)
+                    if mp:
+                        price = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
+                        break
+                seen.add(cand.lower())
+                items.append((cand, price))
+            continue
+
+        if marker_re.match(ln) and idx > 0:
+            prev = lines[idx - 1]
+            # If prev is also a marker (e.g. Menge above Verkauft von), step back one more line
+            if marker_re.match(prev) and idx > 1:
+                prev = lines[idx - 2]
+            cand = _clean_product_title(prev)
+            if cand and cand.lower() not in seen and not ORDER_ID_RE.search(cand):
+                price = 0.0
+                for look in lines[idx : min(len(lines), idx + 4)]:
+                    if ORDER_TOTAL_RE.search(look):
+                        break
+                    mp = PRICE_TOKEN_RE.search(look)
+                    if mp:
+                        price = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
+                        break
+                seen.add(cand.lower())
+                items.append((cand, price))
+    return items
+
+
+def _detect_amazon_website(from_header: str, body: str) -> str:
+    m_from = re.search(r"@(?:[a-z0-9-]+\.)*(amazon\.[a-z.]{2,8})\b", from_header or "", re.IGNORECASE)
+    if m_from:
+        return normalize_amazon_website(m_from.group(1))
+    m_body = re.search(r"https?://(?:www\.)?(amazon\.[a-z.]{2,8})/", body or "", re.IGNORECASE)
+    if m_body:
+        return normalize_amazon_website(m_body.group(1))
+    return "amazon.de"
+
+
+def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
+    """Parse a single email.message.Message into 0..N amazon_orders dicts."""
+    from_hdr = _decode_mime_header(msg.get("From"))
+    subject = _decode_mime_header(msg.get("Subject"))
+    if "amazon" not in from_hdr.lower():
+        return []
+    if SKIP_SUBJECT_RE.search(subject):
+        return []
+
+    html_parts: list[str] = []
+    text_parts: list[str] = []
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = (part.get_content_type() or "").lower()
+            disp = (part.get("Content-Disposition") or "").lower()
+            if "attachment" in disp:
+                continue
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                decoded = payload.decode(charset, errors="replace")
+            except LookupError:
+                decoded = payload.decode("utf-8", errors="replace")
+            if ctype == "text/html":
+                html_parts.append(decoded)
+            elif ctype == "text/plain":
+                text_parts.append(decoded)
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            try:
+                decoded = payload.decode(charset, errors="replace")
+            except LookupError:
+                decoded = payload.decode("utf-8", errors="replace")
+            if (msg.get_content_type() or "").lower() == "text/html":
+                html_parts.append(decoded)
+            else:
+                text_parts.append(decoded)
+
+    html_body = "\n".join(html_parts)
+    plain_body = "\n".join(text_parts)
+
+    html_extractor = _AmazonHtmlExtractor()
+    if html_body:
+        try:
+            html_extractor.feed(html_body)
+        except Exception:
+            pass
+    html_plain = html_extractor.get_plain_text() if html_body else ""
+    combined_text = "\n".join(p for p in (subject, plain_body, html_plain) if p)
+
+    # Must contain a valid Amazon Order ID (filters out newsletters & marketing emails)
+    m_oid = ORDER_ID_RE.search(combined_text)
+    if not m_oid:
+        return []
+    order_id = m_oid.group(1)
+
+    # Parse email Date header -> YYYY-MM-DD
+    order_date = date.today().isoformat()
+    raw_date = msg.get("Date")
+    if raw_date:
+        try:
+            dt = parsedate_to_datetime(raw_date)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+            order_date = dt.date().isoformat()
+        except Exception:
+            pass
+
+    website = _detect_amazon_website(from_hdr, html_body or plain_body)
+
+    # Extract order total (e.g. Gesamtsumme: EUR 84,98)
+    order_total = 0.0
+    m_tot = ORDER_TOTAL_RE.search(combined_text)
+    if m_tot:
+        order_total = round(abs(parse_german_number(m_tot.group(1))), 2)
+
+    # Strategy 1: HTML links with ASIN (most reliable: exact product title + direct /dp/ASIN)
+    extracted_items: list[dict[str, Any]] = []
+    for asin in html_extractor.product_order:
+        title = html_extractor.products_by_asin.get(asin, "")
+        if title:
+            extracted_items.append({"product_name": title, "asin": asin, "item_total": 0.0})
+
+    # Strategy 2: Plain-text fallback when HTML had no /dp/ASIN links
+    if not extracted_items:
+        for title, price in _extract_plain_text_products(plain_body or html_plain):
+            extracted_items.append({"product_name": title, "asin": "", "item_total": price})
+
+    # Strategy 3: Subject fallback for single-item shipment mails ("Ihre Amazon.de-Bestellung von «Product...»")
+    if not extracted_items:
+        m_sub = re.search(r'[„"«]([^”"»]{5,120})[”"»]', subject)
+        if m_sub:
+            cand = _clean_product_title(m_sub.group(1))
+            if cand:
+                extracted_items.append({"product_name": cand, "asin": "", "item_total": order_total})
+
+    if not extracted_items:
+        return []
+
+    # Assign item totals so sum(item_total) matches order_total for Tier 2 amount+date reconciliation
+    existing_sum = round(sum(float(it["item_total"]) for it in extracted_items), 2)
+    if order_total > 0 and existing_sum <= 0:
+        if len(extracted_items) == 1:
+            extracted_items[0]["item_total"] = order_total
+        else:
+            # Try to find per-item prices near each product name in text
+            for it in extracted_items:
+                snippet_pos = combined_text.lower().find(it["product_name"][:28].lower())
+                if snippet_pos >= 0:
+                    window = combined_text[snippet_pos : snippet_pos + 260]
+                    if not ORDER_TOTAL_RE.search(window[:80]):
+                        mp = PRICE_TOKEN_RE.search(window)
+                        if mp:
+                            it["item_total"] = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
+            priced_sum = round(sum(float(it["item_total"]) for it in extracted_items), 2)
+            # If individual prices weren't exact, assign full order_total to first item (sum == order_total for Tier 2!)
+            if abs(priced_sum - order_total) > 0.05:
+                for i, it in enumerate(extracted_items):
+                    it["item_total"] = order_total if i == 0 else 0.0
+
+    return [
+        {
+            "order_id": order_id,
+            "order_date": order_date,
+            "product_name": it["product_name"],
+            "asin": it["asin"],
+            "website": website,
+            "quantity": 1.0,
+            "item_total": round(float(it["item_total"]), 2),
+            "currency": "EUR",
+        }
+        for it in extracted_items
+    ]
+
+
+class AmazonImapConnector:
+    def __init__(self, database: Database | None = None):
+        self.db = database or default_db
+
+    def get_config_raw(self) -> dict[str, Any]:
+        return {
+            "enabled": (self.db.get_setting("amazon_imap_enabled", "false") or "false").lower() == "true",
+            "host": (self.db.get_setting("amazon_imap_host", "") or "").strip(),
+            "port": int(self.db.get_setting("amazon_imap_port", "993") or "993"),
+            "username": (self.db.get_setting("amazon_imap_username", "") or "").strip(),
+            "password": self.db.get_setting("amazon_imap_password", "") or "",
+            "folder": (self.db.get_setting("amazon_imap_folder", "INBOX") or "INBOX").strip() or "INBOX",
+            "last_sync": self.db.get_setting("amazon_imap_last_sync", "") or "",
+            "last_status": self.db.get_setting("amazon_imap_last_status", "") or "",
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        cfg = self.get_config_raw()
+        configured = bool(cfg["host"] and cfg["username"] and cfg["password"])
+        with self.db.session() as conn:
+            total_orders = conn.execute("SELECT COUNT(*) FROM amazon_orders").fetchone()[0]
+            matched_orders = conn.execute(
+                "SELECT COUNT(*) FROM amazon_orders WHERE matched_transaction_id IS NOT NULL"
+            ).fetchone()[0]
+        return {
+            "enabled": cfg["enabled"] and configured,
+            "configured": configured,
+            "host": cfg["host"],
+            "port": cfg["port"],
+            "username": cfg["username"],
+            "password_configured": bool(cfg["password"]),
+            "folder": cfg["folder"],
+            "last_sync": cfg["last_sync"] or None,
+            "last_status": cfg["last_status"] or None,
+            "total_orders": int(total_orders),
+            "matched_orders": int(matched_orders),
+            "unmatched_orders": int(total_orders - matched_orders),
+        }
+
+    def save_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        host: str | None = None,
+        port: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        if enabled is not None:
+            self.db.set_setting("amazon_imap_enabled", "true" if enabled else "false")
+        if host is not None:
+            self.db.set_setting("amazon_imap_host", host.strip())
+        if port is not None:
+            self.db.set_setting("amazon_imap_port", str(max(1, min(65535, int(port)))))
+        if username is not None:
+            self.db.set_setting("amazon_imap_username", username.strip())
+        if password is not None and password != "":
+            self.db.set_setting("amazon_imap_password", password)
+        if folder is not None:
+            self.db.set_setting("amazon_imap_folder", folder.strip() or "INBOX")
+        return self.get_status()
+
+    def clear_password(self) -> dict[str, Any]:
+        self.db.set_setting("amazon_imap_password", "")
+        self.db.set_setting("amazon_imap_enabled", "false")
+        return self.get_status()
+
+    @staticmethod
+    def _quote_folder(folder: str) -> str:
+        f = folder.strip() or "INBOX"
+        if f.startswith('"') and f.endswith('"'):
+            return f
+        if any(ch in f for ch in (" ", "[", "]", "/", "&")):
+            return '"' + f.replace('"', '\\"') + '"'
+        return f
+
+    def _open_imap(self, cfg: dict[str, Any]) -> imaplib.IMAP4_SSL:
+        if not cfg["host"] or not cfg["username"] or not cfg["password"]:
+            raise AmazonImapError("Configuration IMAP incomplète (serveur, e-mail et mot de passe d'application requis).")
+        try:
+            conn = imaplib.IMAP4_SSL(cfg["host"], int(cfg["port"]), timeout=25)
+        except Exception as exc:
+            raise AmazonImapError(f"Impossible de joindre {cfg['host']}:{cfg['port']} ({exc})") from exc
+
+        try:
+            conn.login(cfg["username"], cfg["password"])
+        except imaplib.IMAP4.error as exc:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+            raise AmazonImapError(
+                "Échec d'authentification IMAP. Vérifie l'adresse e-mail et utilise un « Mot de passe d'application » "
+                f"(Gmail / iCloud / GMX) : {exc}"
+            ) from exc
+
+        folder_arg = self._quote_folder(cfg["folder"])
+        typ, data = conn.select(folder_arg, readonly=True)
+        if typ != "OK":
+            try:
+                conn.logout()
+            except Exception:
+                pass
+            raise AmazonImapError(f"Dossier IMAP introuvable : {cfg['folder']}")
+        return conn
+
+    def test_connection(self) -> dict[str, Any]:
+        cfg = self.get_config_raw()
+        conn = self._open_imap(cfg)
+        try:
+            typ, data = conn.status(self._quote_folder(cfg["folder"]), "(MESSAGES)")
+            msg_count = None
+            if typ == "OK" and data and data[0]:
+                m = re.search(r"MESSAGES\s+(\d+)", data[0].decode("utf-8", errors="ignore"))
+                if m:
+                    msg_count = int(m.group(1))
+        finally:
+            try:
+                conn.close()
+                conn.logout()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "host": cfg["host"],
+            "folder": cfg["folder"],
+            "messages_count": msg_count,
+            "message": f"Connexion IMAP réussie ({cfg['host']} / {cfg['folder']}"
+            + (f" — {msg_count} e-mails" if msg_count is not None else "")
+            + ").",
+        }
+
+    def sync_orders(self, days_back: int = 90, max_emails: int = 250) -> dict[str, Any]:
+        cfg = self.get_config_raw()
+        conn = self._open_imap(cfg)
+
+        since_dt = date.today() - timedelta(days=max(1, int(days_back)))
+        since_imap = f"{since_dt.day:02d}-{IMAP_MONTHS[since_dt.month - 1]}-{since_dt.year}"
+
+        emails_scanned = 0
+        orders_found_ids: set[str] = set()
+        parsed_items: list[dict[str, Any]] = []
+
+        try:
+            # Search emails from Amazon since `since_imap`
+            typ, data = conn.search(None, "SINCE", since_imap, "FROM", '"amazon"')
+            if typ != "OK":
+                typ, data = conn.search(None, "FROM", '"amazon"')
+            uid_list = (data[0].split() if (typ == "OK" and data and data[0]) else [])
+            # Most recent emails first, bounded by max_emails
+            uid_list = list(reversed(uid_list))[:max_emails]
+
+            for msg_num in uid_list:
+                typ_f, msg_data = conn.fetch(msg_num, "(RFC822)")
+                if typ_f != "OK" or not msg_data:
+                    continue
+                raw_bytes = None
+                for part in msg_data:
+                    if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                        raw_bytes = bytes(part[1])
+                        break
+                if not raw_bytes:
+                    continue
+                emails_scanned += 1
+                try:
+                    em = email.message_from_bytes(raw_bytes)
+                    items = parse_amazon_email_message(em)
+                    for it in items:
+                        orders_found_ids.add(it["order_id"])
+                        parsed_items.append(it)
+                except Exception as exc:
+                    logger.debug("Erreur parsing mail Amazon %s: %s", msg_num, exc)
+        finally:
+            try:
+                conn.close()
+                conn.logout()
+            except Exception:
+                pass
+
+        # Upsert into amazon_orders (deduped cleanly; enriches missing item_total / asin if already present)
+        now = utc_now_iso()
+        imported = 0
+        skipped = 0
+
+        with self.db.session() as db_conn:
+            for item in parsed_items:
+                # Check if same order_id + same ASIN (or same product prefix) already stored
+                existing = None
+                if item["asin"]:
+                    existing = db_conn.execute(
+                        "SELECT id, asin, item_total FROM amazon_orders WHERE order_id = ? AND UPPER(COALESCE(asin, '')) = ?",
+                        (item["order_id"], item["asin"].upper()),
+                    ).fetchone()
+                if not existing:
+                    existing = db_conn.execute(
+                        "SELECT id, asin, item_total FROM amazon_orders WHERE order_id = ? AND LOWER(product_name) = ?",
+                        (item["order_id"], item["product_name"].lower()),
+                    ).fetchone()
+
+                if existing:
+                    skipped += 1
+                    # Enrich missing ASIN or missing amount (e.g. shipment mail followed by order-confirm mail)
+                    new_asin = existing["asin"] or item["asin"]
+                    new_amt = float(existing["item_total"] or 0.0)
+                    if new_amt <= 0 and item["item_total"] > 0:
+                        new_amt = item["item_total"]
+                    if new_asin != existing["asin"] or new_amt != float(existing["item_total"] or 0.0):
+                        db_conn.execute(
+                            "UPDATE amazon_orders SET asin = ?, item_total = ?, website = COALESCE(NULLIF(website, ''), ?) WHERE id = ?",
+                            (new_asin, new_amt, item["website"], existing["id"]),
+                        )
+                    continue
+
+                h = make_hash(
+                    "amz_imap",
+                    item["order_id"],
+                    item["asin"] or item["product_name"].lower()[:60],
+                )
+                cur = db_conn.execute(
+                    """
+                    INSERT OR IGNORE INTO amazon_orders
+                        (order_id, order_date, product_name, asin, website, quantity, item_total, currency, dedup_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["order_id"],
+                        item["order_date"],
+                        item["product_name"],
+                        item["asin"],
+                        item["website"],
+                        item["quantity"],
+                        item["item_total"],
+                        item["currency"],
+                        h,
+                        now,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    imported += 1
+                else:
+                    skipped += 1
+
+        rec = reconcile_amazon_orders(self.db)
+        msg_summary = (
+            f"{emails_scanned} e-mail(s) analysé(s), {len(orders_found_ids)} commande(s), "
+            f"{imported} article(s) ajouté(s), {rec['matched_transactions']} transaction(s) enrichie(s)."
+        )
+        self.db.set_setting("amazon_imap_last_sync", now)
+        self.db.set_setting("amazon_imap_last_status", msg_summary)
+        self.db.log_sync_run(
+            source="amazon_imap",
+            status="success",
+            items_imported=imported,
+            items_skipped=skipped,
+            message=msg_summary,
+            details={"emails_scanned": emails_scanned, "orders_found": len(orders_found_ids), **rec},
+        )
+        return {
+            "emails_scanned": emails_scanned,
+            "orders_found": len(orders_found_ids),
+            "imported": imported,
+            "skipped": skipped,
+            "message": msg_summary,
+            **rec,
+        }

@@ -7,7 +7,7 @@ export async function renderSync() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = "";
 
-  const [ebStatus, ebConns, accounts, categories, rules, syncRuns, aiStatus] = await Promise.all([
+  const [ebStatus, ebConns, accounts, categories, rules, syncRuns, aiStatus, amzImap] = await Promise.all([
     api.ebStatus(),
     api.ebConnections(),
     api.accounts(),
@@ -15,6 +15,7 @@ export async function renderSync() {
     api.rules(),
     api.syncRuns(),
     api.aiStatus(),
+    api.amazonImapStatus(),
   ]);
 
   const checkAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
@@ -180,18 +181,110 @@ export async function renderSync() {
     </div>
 
     <div class="card" style="margin-bottom:20px;">
-      <div class="section-header">
-        <h3>5. Enrichissement & Catégorisation Amazon (.csv)</h3>
+      <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h3 style="margin:0;">5. Enrichissement & Catégorisation Amazon (E-mails IMAP auto + CSV)</h3>
+          <div class="muted" style="font-size:0.78rem;margin-top:2px;">
+            ${amzImap.total_orders || 0} article(s) en base (${amzImap.matched_orders || 0} rapproché(s), ${amzImap.unmatched_orders || 0} en attente)
+          </div>
+        </div>
         <button class="btn btn-secondary btn-sm" id="btn-amazon-reconcile">↻ Re-rapprocher avec DKB / PayPal</button>
       </div>
-      <p class="muted" style="font-size:0.83rem;margin-top:0;">
-        Importe ton export CSV Amazon (<strong>RGPD officiel</strong> <code>Retail.OrderHistory.1.csv</code> ou extension <strong>Amazon Order History Reporter</strong>).
-        HAFinance associe automatiquement les achats Amazon aux débits DKB / PayPal (par n° de commande ou montant ± date), remplace le libellé générique par le <strong>nom des articles</strong> et catégorise automatiquement.
-      </p>
-      <form id="form-amazon-csv" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-        <input type="file" name="file" accept=".csv,.txt" required style="flex:1 1 260px;" />
-        <button class="btn btn-sm" type="submit">📦 Importer & Rapprocher Amazon CSV</button>
-      </form>
+
+      <div class="step-box" style="margin-top:12px;margin-bottom:14px;">
+        <div class="section-header" style="margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong>📧 Synchronisation automatique via e-mails de confirmation Amazon (IMAP lecture seule)</strong>
+            <div class="muted" style="font-size:0.78rem;margin-top:2px;">
+              Lit uniquement les confirmations de commande Amazon (sans jamais marquer lu ni modifier tes e-mails) pour inscrire le <strong>nom exact des articles</strong> dans le libellé de tes transactions Enable Banking.
+            </div>
+          </div>
+          <span class="badge ${amzImap.enabled ? "badge-savings" : amzImap.configured ? "badge-checking" : ""}">
+            ${amzImap.enabled ? "✅ Synchro auto active" : amzImap.configured ? "⏸ Configuré (manuel)" : "⚙️ Non configuré"}
+          </span>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;align-items:center;">
+          <span class="muted" style="font-size:0.76rem;">Pré-remplir :</span>
+          <button type="button" class="btn btn-ghost btn-sm btn-imap-preset" data-host="imap.gmail.com" data-port="993" data-folder="INBOX">Gmail</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-imap-preset" data-host="imap.mail.me.com" data-port="993" data-folder="INBOX">iCloud</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-imap-preset" data-host="imap.gmx.net" data-port="993" data-folder="INBOX">GMX</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-imap-preset" data-host="imap.web.de" data-port="993" data-folder="INBOX">Web.de</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-imap-preset" data-host="outlook.office365.com" data-port="993" data-folder="INBOX">Outlook</button>
+        </div>
+
+        <form id="form-amazon-imap-config" style="margin-bottom:10px;">
+          <div class="form-grid">
+            <div class="field">
+              <label>Serveur IMAP (SSL/TLS)</label>
+              <input name="host" value="${esc(amzImap.host || "")}" placeholder="imap.gmail.com" required />
+            </div>
+            <div class="field" style="max-width:110px;">
+              <label>Port</label>
+              <input type="number" name="port" value="${esc(amzImap.port || 993)}" min="1" max="65535" required />
+            </div>
+            <div class="field">
+              <label>Adresse e-mail</label>
+              <input type="email" name="username" value="${esc(amzImap.username || "")}" placeholder="prenom.nom@gmail.com" required />
+            </div>
+            <div class="field">
+              <label>Mot de passe d'application (stocké localement)</label>
+              <input type="password" name="password" placeholder="${amzImap.password_configured ? "•••••••• (laisser vide pour conserver)" : "Mot de passe d'application 16 car."}" autocomplete="new-password" />
+            </div>
+            <div class="field">
+              <label>Dossier IMAP (ex. INBOX ou Amazon)</label>
+              <input name="folder" value="${esc(amzImap.folder || "INBOX")}" placeholder="INBOX" />
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;">
+            <label style="display:flex;align-items:center;gap:7px;font-size:0.82rem;cursor:pointer;">
+              <input type="checkbox" name="enabled" ${amzImap.enabled ? "checked" : ""} style="width:auto;" />
+              <span>Synchroniser automatiquement les e-mails Amazon à chaque synchro DKB</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sm" type="submit">💾 Enregistrer</button>
+              ${amzImap.configured ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-amazon-imap-test">🔌 Tester</button>` : ""}
+              ${amzImap.password_configured ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-amazon-imap-clear">🗑 Effacer mdp</button>` : ""}
+            </div>
+          </div>
+        </form>
+
+        ${
+          amzImap.configured
+            ? `
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border);">
+            <select id="amazon-imap-days" style="width:auto;min-width:165px;">
+              <option value="30">30 derniers jours</option>
+              <option value="90" selected>90 derniers jours</option>
+              <option value="365">12 derniers mois</option>
+              <option value="730">2 dernières années</option>
+            </select>
+            <button type="button" class="btn btn-success btn-sm" id="btn-amazon-imap-sync">📧 Synchroniser les e-mails Amazon maintenant</button>
+            ${
+              amzImap.last_sync
+                ? `<span class="muted" style="font-size:0.78rem;">Dernière synchro : ${esc(fmtDateTime(amzImap.last_sync))}${amzImap.last_status ? ` — ${esc(amzImap.last_status)}` : ""}</span>`
+                : ""
+            }
+          </div>`
+            : `<div class="muted" style="font-size:0.77rem;padding-top:8px;border-top:1px solid var(--border);">
+                💡 <strong>Astuce sécurité (Gmail / iCloud) :</strong> active la double authentification puis crée un <em>Mot de passe d'application</em> dédié à HAFinance (ne saisis jamais ton mot de passe principal). Pour Gmail, si tu archives tes mails Amazon, tu peux aussi indiquer le dossier <code>[Gmail]/All Mail</code> ou un libellé dédié <code>Amazon</code>.
+              </div>`
+        }
+      </div>
+
+      <details>
+        <summary style="cursor:pointer;font-size:0.84rem;font-weight:600;color:var(--text-muted);">
+          📦 Alternative manuelle : Importer un export CSV Amazon (RGPD ou Order History Reporter)
+        </summary>
+        <p class="muted" style="font-size:0.82rem;margin:8px 0;">
+          Importe ton export CSV Amazon (<strong>RGPD officiel</strong> <code>Retail.OrderHistory.1.csv</code> ou extension <strong>Amazon Order History Reporter</strong>).
+          HAFinance associe automatiquement les achats Amazon aux débits DKB / PayPal et remplace le libellé générique par le <strong>nom des articles</strong>.
+        </p>
+        <form id="form-amazon-csv" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <input type="file" name="file" accept=".csv,.txt" required style="flex:1 1 260px;" />
+          <button class="btn btn-secondary btn-sm" type="submit">📦 Importer & Rapprocher Amazon CSV</button>
+        </form>
+      </details>
     </div>
 
     <div class="card" style="margin-bottom:20px;">
@@ -665,6 +758,76 @@ export async function renderSync() {
       renderSync();
     } catch (err) {
       toast(err.message, "error");
+    }
+  });
+
+  document.querySelectorAll(".btn-imap-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const form = document.getElementById("form-amazon-imap-config");
+      if (!form) return;
+      form.querySelector('input[name="host"]').value = btn.dataset.host || "";
+      form.querySelector('input[name="port"]').value = btn.dataset.port || "993";
+      form.querySelector('input[name="folder"]').value = btn.dataset.folder || "INBOX";
+      form.querySelector('input[name="username"]')?.focus();
+    });
+  });
+
+  document.getElementById("form-amazon-imap-config")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const pwd = String(fd.get("password") || "");
+    const payload = {
+      host: String(fd.get("host") || "").trim(),
+      port: Number(fd.get("port") || 993),
+      username: String(fd.get("username") || "").trim(),
+      folder: String(fd.get("folder") || "INBOX").trim() || "INBOX",
+      enabled: Boolean(e.target.querySelector('input[name="enabled"]')?.checked),
+    };
+    if (pwd) payload.password = pwd;
+    try {
+      await api.amazonImapSaveConfig(payload);
+      toast("Configuration Amazon IMAP enregistrée !", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-amazon-imap-test")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Test…";
+    try {
+      const res = await api.amazonImapTest();
+      toast(res.message || "Connexion IMAP réussie !", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🔌 Tester";
+    }
+  });
+
+  document.getElementById("btn-amazon-imap-clear")?.addEventListener("click", async () => {
+    if (!window.confirm("Supprimer le mot de passe IMAP enregistré et désactiver la synchro auto ?")) return;
+    await api.amazonImapClearPassword();
+    toast("Mot de passe IMAP effacé.", "info");
+    renderSync();
+  });
+
+  document.getElementById("btn-amazon-imap-sync")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const days = Number(document.getElementById("amazon-imap-days")?.value || 90);
+    btn.disabled = true;
+    btn.textContent = "Analyse des e-mails…";
+    try {
+      const res = await api.amazonImapSync(days);
+      toast(res.message || "Synchronisation Amazon IMAP terminée !", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+      btn.disabled = false;
+      btn.textContent = "📧 Synchroniser les e-mails Amazon maintenant";
     }
   });
 

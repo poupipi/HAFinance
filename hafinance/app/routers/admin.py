@@ -10,7 +10,9 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
+from app.connectors.amazon_imap import AmazonImapConnector, AmazonImapError
 from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
+from app.importers.amazon_csv import reconcile_amazon_orders
 from app.routers import compute_summary, get_db, publish_ha_sensors, record_snapshot
 from app.services.ai_categorizer import AICategorizerError, GeminiCategorizerService
 from app.services.demo_seed import clear_demo_data, seed_demo_data
@@ -51,6 +53,15 @@ class EnableBankingAuthStart(BaseModel):
 
 class EnableBankingAuthComplete(BaseModel):
     code_or_url: str
+
+
+class AmazonImapConfigPayload(BaseModel):
+    enabled: bool | None = None
+    host: str | None = None
+    port: int | None = None
+    username: str | None = None
+    password: str | None = None
+    folder: str | None = None
 
 
 
@@ -232,11 +243,53 @@ def eb_sync(request: Request, days_back: int = 90, force_full: bool = False) -> 
             psu_user_agent=psu_ua,
         )
         LoanService(get_db()).sync_detected_events_for_all_loans()
+        try:
+            amz_imap = AmazonImapConnector(get_db())
+            if amz_imap.get_status()["enabled"]:
+                res["amazon_imap"] = amz_imap.sync_orders(days_back=30)
+            else:
+                reconcile_amazon_orders(get_db())
+        except Exception as exc:
+            res["amazon_imap_error"] = str(exc)
         summary = compute_summary()
         record_snapshot(summary)
         publish_ha_sensors(summary)
         return res
     except EnableBankingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ------------------------------------------------------------------
+# Amazon IMAP Auto-Enrichment (Read-Only Mail Connector)
+# ------------------------------------------------------------------
+@router.get("/api/amazon/imap/status")
+def amazon_imap_status() -> dict[str, Any]:
+    return AmazonImapConnector(get_db()).get_status()
+
+
+@router.post("/api/amazon/imap/config")
+def amazon_imap_save_config(payload: AmazonImapConfigPayload) -> dict[str, Any]:
+    return AmazonImapConnector(get_db()).save_config(**payload.model_dump())
+
+
+@router.delete("/api/amazon/imap/password")
+def amazon_imap_clear_password() -> dict[str, Any]:
+    return AmazonImapConnector(get_db()).clear_password()
+
+
+@router.post("/api/amazon/imap/test")
+def amazon_imap_test() -> dict[str, Any]:
+    try:
+        return AmazonImapConnector(get_db()).test_connection()
+    except AmazonImapError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/amazon/imap/sync")
+def amazon_imap_sync(days_back: int = Query(90, ge=1, le=3650)) -> dict[str, Any]:
+    try:
+        return AmazonImapConnector(get_db()).sync_orders(days_back=days_back)
+    except AmazonImapError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

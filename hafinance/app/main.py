@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from app import __version__
 from app.config import settings
+from app.connectors.amazon_imap import AmazonImapConnector
 from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
 from app.database import db, make_hash, utc_now_iso
 from app.importers.amazon_csv import import_and_reconcile_amazon_csv, reconcile_amazon_orders
@@ -118,6 +119,15 @@ def scheduled_bank_sync() -> None:
             LoanService(db).sync_detected_events_for_all_loans()
         except Exception as exc:
             logger.exception("Erreur job synchro Enable Banking: %s", exc)
+
+    try:
+        amz_imap = AmazonImapConnector(db)
+        if amz_imap.get_status()["enabled"]:
+            amz_imap.sync_orders(days_back=30)
+        else:
+            reconcile_amazon_orders(db)
+    except Exception as exc:
+        logger.warning("Erreur job synchro Amazon IMAP: %s", exc)
 
     expiring = eb.get_expiring_connections(within_days=7)
     for item in expiring:

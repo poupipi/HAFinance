@@ -266,6 +266,12 @@ export const api = {
     }),
   importAmazonCsv: (file) => uploadFileChunked(file, "amazon_csv"),
   reconcileAmazon: () => apiRequest("api/amazon/reconcile", { method: "POST" }),
+  amazonImapStatus: () => apiRequest("api/amazon/imap/status"),
+  amazonImapSaveConfig: (payload) => apiRequest("api/amazon/imap/config", { method: "POST", body: payload }),
+  amazonImapClearPassword: () => apiRequest("api/amazon/imap/password", { method: "DELETE" }),
+  amazonImapTest: () => apiRequest("api/amazon/imap/test", { method: "POST" }),
+  amazonImapSync: (daysBack = 90) =>
+    apiRequest(`api/amazon/imap/sync?days_back=${encodeURIComponent(daysBack)}`, { method: "POST" }),
 
   loans: () => apiRequest("api/loans"),
   createLoan: (payload) => apiRequest("api/loans", { method: "POST", body: payload }),
