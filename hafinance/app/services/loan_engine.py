@@ -162,6 +162,7 @@ def compute_amortization_schedule(
         yearly[yr]["remaining_balance"] = row["remaining_balance"]
 
     return {
+        "source": "schedule",
         "current_balance": round(current_balance, 2),
         "initial_principal": round(initial_principal, 2),
         "progress_pct": progress_pct,
@@ -182,6 +183,211 @@ def compute_amortization_schedule(
     }
 
 
+def compute_bank_backed_schedule(
+    initial_principal: float,
+    annual_interest_rate: float,
+    fallback_monthly_payment: float,
+    start_date_str: str,
+    matched_transactions: list[dict[str, Any]],
+    future_events: list[dict[str, Any]] | None = None,
+    as_of: date | None = None,
+    max_months: int = 480,
+    fixed_rate_end_date: str | None = None,
+) -> dict[str, Any]:
+    """Compute exact loan KPIs from detected bank transactions + project future amortization from that exact balance.
+
+    Guarantees that `current_balance` ALWAYS equals the last `remaining_balance` of the detected bank transactions.
+    """
+    today = as_of or date.today()
+    fixed_end = (
+        datetime.strptime(fixed_rate_end_date[:10], "%Y-%m-%d").date()
+        if fixed_rate_end_date
+        else None
+    )
+
+    init_prin = round(float(initial_principal), 2)
+    rate = float(annual_interest_rate)
+
+    # 1. Exact historical figures exclusively from matched bank transactions
+    current_balance = round(float(matched_transactions[-1]["remaining_balance"]), 2)
+    principal_paid_to_date = round(max(0.0, init_prin - current_balance), 2)
+    sondertilgung_to_date = round(
+        sum(float(it["amount"]) for it in matched_transactions if it["kind"] == "sondertilgung"),
+        2,
+    )
+    interest_paid_to_date = 0.0
+    yearly: dict[str, dict[str, Any]] = {}
+    past_payments: list[dict[str, Any]] = []
+
+    installments = [it for it in matched_transactions if it["kind"] == "installment"]
+    effective_payment = float(installments[-1]["amount"]) if installments else float(fallback_monthly_payment)
+    last_inst_str = installments[-1]["booking_date"] if installments else matched_transactions[-1]["booking_date"]
+    last_inst_date = datetime.strptime(str(last_inst_str)[:10], "%Y-%m-%d").date()
+    last_tx_date = datetime.strptime(str(matched_transactions[-1]["booking_date"])[:10], "%Y-%m-%d").date()
+
+    balance_at_fixed_end: float | None = current_balance if fixed_end is not None else None
+
+    for idx, it in enumerate(matched_transactions, start=1):
+        it_date_str = str(it["booking_date"])[:10]
+        it_date = datetime.strptime(it_date_str, "%Y-%m-%d").date()
+        yr = it_date_str[:4]
+        it_int = float(it["interest"]) if it.get("interest") is not None else 0.0
+        if it["kind"] == "installment" and it.get("interest") is None:
+            # Estimate interest portion when bank description didn't include explicit ZINSEN
+            it_prin_est = float(it["principal"]) if it.get("principal") is not None else 0.0
+            it_int = max(0.0, round(float(it["amount"]) - it_prin_est, 2))
+        interest_paid_to_date = round(interest_paid_to_date + it_int, 2)
+
+        it_prin = float(it["principal"]) if it.get("principal") is not None else 0.0
+        is_st = it["kind"] == "sondertilgung"
+        it_bal = round(float(it["remaining_balance"]), 2)
+
+        if yr not in yearly:
+            yearly[yr] = {
+                "year": yr,
+                "interest": 0.0,
+                "principal": 0.0,
+                "sondertilgung": 0.0,
+                "remaining_balance": it_bal,
+            }
+        yearly[yr]["interest"] = round(yearly[yr]["interest"] + it_int, 2)
+        if is_st:
+            yearly[yr]["sondertilgung"] = round(yearly[yr]["sondertilgung"] + float(it["amount"]), 2)
+        else:
+            yearly[yr]["principal"] = round(yearly[yr]["principal"] + it_prin, 2)
+        yearly[yr]["remaining_balance"] = it_bal
+
+        if fixed_end is not None and it_date <= fixed_end:
+            balance_at_fixed_end = it_bal
+
+        past_payments.append(
+            {
+                "month": idx,
+                "date": it_date_str,
+                "payment": round(float(it["amount"]), 2),
+                "interest": round(it_int, 2),
+                "principal": 0.0 if is_st else round(it_prin, 2),
+                "sondertilgung": round(float(it["amount"]), 2) if is_st else 0.0,
+                "remaining_balance": it_bal,
+                "annual_rate": rate,
+                "is_past": True,
+            }
+        )
+
+    # 2. Future amortization projection starting from exact bank `current_balance`
+    sorted_future = sorted(future_events or [], key=lambda e: str(e.get("event_date", "")))
+    event_idx = 0
+    balance = current_balance
+    payment = effective_payment
+    remaining_interest = 0.0
+    future_sondertilgung = 0.0
+    next_payments: list[dict[str, Any]] = []
+    remaining_months = 0
+    payoff_date = last_tx_date.isoformat()
+
+    for step in range(1, max_months + 1):
+        if balance <= 0.01:
+            break
+        pay_date = _add_months(last_inst_date, step)
+
+        extra_repayment = 0.0
+        while event_idx < len(sorted_future):
+            ev = sorted_future[event_idx]
+            ev_date = datetime.strptime(str(ev["event_date"])[:10], "%Y-%m-%d").date()
+            if ev_date <= pay_date:
+                etype = ev.get("event_type")
+                if etype == "sondertilgung":
+                    amt = min(balance, max(0.0, float(ev.get("amount") or 0.0)))
+                    balance = round(max(0.0, balance - amt), 2)
+                    extra_repayment += amt
+                elif etype == "rate_change" and ev.get("new_value") is not None:
+                    rate = float(ev["new_value"])
+                elif etype == "payment_change" and ev.get("new_value") is not None:
+                    payment = float(ev["new_value"])
+                event_idx += 1
+            else:
+                break
+
+        monthly_interest = round(balance * (rate / 100.0) / 12.0, 2)
+        if payment <= monthly_interest and balance > 0:
+            principal_part = 0.0
+            actual_payment = monthly_interest
+        else:
+            principal_part = round(min(balance, payment - monthly_interest), 2)
+            actual_payment = round(monthly_interest + principal_part, 2)
+
+        balance = round(max(0.0, balance - principal_part), 2)
+        remaining_interest = round(remaining_interest + monthly_interest, 2)
+        future_sondertilgung = round(future_sondertilgung + extra_repayment, 2)
+        remaining_months = step
+        payoff_date = pay_date.isoformat()
+
+        yr = payoff_date[:4]
+        if yr not in yearly:
+            yearly[yr] = {
+                "year": yr,
+                "interest": 0.0,
+                "principal": 0.0,
+                "sondertilgung": 0.0,
+                "remaining_balance": balance,
+            }
+        yearly[yr]["interest"] = round(yearly[yr]["interest"] + monthly_interest, 2)
+        yearly[yr]["principal"] = round(yearly[yr]["principal"] + principal_part, 2)
+        yearly[yr]["sondertilgung"] = round(yearly[yr]["sondertilgung"] + extra_repayment, 2)
+        yearly[yr]["remaining_balance"] = balance
+
+        if fixed_end is not None and pay_date <= fixed_end:
+            balance_at_fixed_end = balance
+
+        if len(next_payments) < 12:
+            next_payments.append(
+                {
+                    "month": len(past_payments) + step,
+                    "date": payoff_date,
+                    "payment": actual_payment,
+                    "interest": monthly_interest,
+                    "principal": principal_part,
+                    "sondertilgung": round(extra_repayment, 2),
+                    "remaining_balance": balance,
+                    "annual_rate": rate,
+                    "is_past": False,
+                }
+            )
+
+    if fixed_end is not None and balance <= 0.01 and datetime.strptime(payoff_date, "%Y-%m-%d").date() <= fixed_end:
+        balance_at_fixed_end = 0.0
+
+    total_interest_all = round(interest_paid_to_date + remaining_interest, 2)
+    total_sondertilgung_all = round(sondertilgung_to_date + future_sondertilgung, 2)
+    progress_pct = (
+        round(((init_prin - current_balance) / init_prin) * 100.0, 2)
+        if init_prin > 0
+        else 100.0
+    )
+
+    return {
+        "source": "bank",
+        "bank_transactions_count": len(matched_transactions),
+        "current_balance": current_balance,
+        "initial_principal": init_prin,
+        "progress_pct": progress_pct,
+        "interest_paid_to_date": round(interest_paid_to_date, 2),
+        "principal_paid_to_date": principal_paid_to_date,
+        "sondertilgung_to_date": sondertilgung_to_date,
+        "total_sondertilgung": total_sondertilgung_all,
+        "remaining_interest": remaining_interest,
+        "total_interest": total_interest_all,
+        "balance_at_fixed_end": round(balance_at_fixed_end, 2) if balance_at_fixed_end is not None else None,
+        "payoff_date": payoff_date,
+        "remaining_months": remaining_months,
+        "monthly_payment": round(effective_payment, 2),
+        "current_rate": round(float(annual_interest_rate), 4),
+        "yearly_summary": [yearly[k] for k in sorted(yearly.keys())],
+        "past_payments": past_payments,
+        "next_payments": next_payments,
+    }
+
+
 class LoanService:
     def __init__(self, database: Database | None = None):
         self.db = database or default_db
@@ -191,21 +397,32 @@ class LoanService:
             loans = conn.execute("SELECT * FROM loans ORDER BY id ASC").fetchall()
             result = []
             for loan in loans:
-                events = [
-                    dict(e)
-                    for e in conn.execute(
-                        "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
-                        (loan["id"],),
-                    ).fetchall()
-                ]
-                calc = compute_amortization_schedule(
-                    initial_principal=loan["initial_principal"],
-                    annual_interest_rate=loan["annual_interest_rate"],
-                    monthly_payment=loan["monthly_payment"],
-                    start_date_str=loan["start_date"],
-                    events=events,
-                    fixed_rate_end_date=loan["fixed_rate_end_date"],
-                )
+                detected_items, discovered_contracts = self._detect_bank_transactions(conn, loan)
+                if detected_items:
+                    calc = compute_bank_backed_schedule(
+                        initial_principal=loan["initial_principal"],
+                        annual_interest_rate=loan["annual_interest_rate"],
+                        fallback_monthly_payment=loan["monthly_payment"],
+                        start_date_str=loan["start_date"],
+                        matched_transactions=detected_items,
+                        fixed_rate_end_date=loan["fixed_rate_end_date"],
+                    )
+                else:
+                    events = [
+                        dict(e)
+                        for e in conn.execute(
+                            "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
+                            (loan["id"],),
+                        ).fetchall()
+                    ]
+                    calc = compute_amortization_schedule(
+                        initial_principal=loan["initial_principal"],
+                        annual_interest_rate=loan["annual_interest_rate"],
+                        monthly_payment=loan["monthly_payment"],
+                        start_date_str=loan["start_date"],
+                        events=events,
+                        fixed_rate_end_date=loan["fixed_rate_end_date"],
+                    )
                 # Keep linked liability account balance synchronized (stored as negative value)
                 if loan["account_id"]:
                     conn.execute(
@@ -213,7 +430,9 @@ class LoanService:
                         (-abs(calc["current_balance"]), utc_now_iso(), loan["account_id"]),
                     )
                 item = dict(loan)
-                item["events"] = events
+                item["events"] = []
+                item["matched_transactions"] = detected_items
+                item["discovered_contracts"] = sorted(discovered_contracts)
                 item["computed"] = calc
                 result.append(item)
         return result
@@ -235,13 +454,18 @@ class LoanService:
             loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
             if not loan:
                 return None
-            base_events = [
-                dict(e)
-                for e in conn.execute(
-                    "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
-                    (loan_id,),
-                ).fetchall()
-            ]
+            detected_items, _ = self._detect_bank_transactions(conn, loan)
+            base_events = (
+                []
+                if detected_items
+                else [
+                    dict(e)
+                    for e in conn.execute(
+                        "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
+                        (loan_id,),
+                    ).fetchall()
+                ]
+            )
 
         today = as_of or date.today()
         fixed_end_str = loan["fixed_rate_end_date"]
@@ -259,30 +483,36 @@ class LoanService:
                     }
                 )
 
+        def _run_calc(ev_list: list[dict[str, Any]]) -> dict[str, Any]:
+            if detected_items:
+                return compute_bank_backed_schedule(
+                    initial_principal=loan["initial_principal"],
+                    annual_interest_rate=loan["annual_interest_rate"],
+                    fallback_monthly_payment=loan["monthly_payment"],
+                    start_date_str=loan["start_date"],
+                    matched_transactions=detected_items,
+                    future_events=ev_list,
+                    as_of=today,
+                    fixed_rate_end_date=fixed_end_str,
+                )
+            return compute_amortization_schedule(
+                initial_principal=loan["initial_principal"],
+                annual_interest_rate=loan["annual_interest_rate"],
+                monthly_payment=loan["monthly_payment"],
+                start_date_str=loan["start_date"],
+                events=[*base_events, *ev_list],
+                as_of=today,
+                fixed_rate_end_date=fixed_end_str,
+            )
+
         # Baseline with current rate kept forever (for refinancing impact comparison)
-        baseline_same_rate = compute_amortization_schedule(
-            initial_principal=loan["initial_principal"],
-            annual_interest_rate=loan["annual_interest_rate"],
-            monthly_payment=loan["monthly_payment"],
-            start_date_str=loan["start_date"],
-            events=base_events,
-            as_of=today,
-            fixed_rate_end_date=fixed_end_str,
-        )
+        baseline_same_rate = _run_calc([])
 
         # Baseline with simulated post-fixed-rate (apples-to-apples benchmark)
-        baseline = compute_amortization_schedule(
-            initial_principal=loan["initial_principal"],
-            annual_interest_rate=loan["annual_interest_rate"],
-            monthly_payment=loan["monthly_payment"],
-            start_date_str=loan["start_date"],
-            events=[*base_events, *post_fixed_events],
-            as_of=today,
-            fixed_rate_end_date=fixed_end_str,
-        )
+        baseline = _run_calc(post_fixed_events)
 
         # Build simulated future events
-        sim_events: list[dict[str, Any]] = [*base_events, *post_fixed_events]
+        sim_events: list[dict[str, Any]] = [*post_fixed_events]
         next_month = _add_months(today, 1)
 
         if one_time_sondertilgung > 0:
@@ -322,15 +552,7 @@ class LoanService:
                     }
                 )
 
-        simulated = compute_amortization_schedule(
-            initial_principal=loan["initial_principal"],
-            annual_interest_rate=loan["annual_interest_rate"],
-            monthly_payment=loan["monthly_payment"],
-            start_date_str=loan["start_date"],
-            events=sim_events,
-            as_of=today,
-            fixed_rate_end_date=fixed_end_str,
-        )
+        simulated = _run_calc(sim_events)
 
         interest_saved = round(baseline["total_interest"] - simulated["total_interest"], 2)
         months_saved = max(0, int(baseline["remaining_months"]) - int(simulated["remaining_months"]))
@@ -415,47 +637,36 @@ class LoanService:
                 ibans.add(m.group(1))
         return ibans
 
-    def detect_transactions_for_loan(self, loan_id: int) -> dict[str, Any] | None:
-        """Scan bank transactions linked by loan IBAN and/or contract keyword to detect
-        installments (Zinsen/Tilgung), payment changes, intercalary interest, and Sondertilgungen.
-        """
-        with self.db.session() as conn:
-            loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
-            if not loan:
-                return None
-            existing_events = [
-                dict(e)
-                for e in conn.execute(
-                    "SELECT * FROM loan_events WHERE loan_id = ? ORDER BY event_date ASC",
-                    (loan_id,),
-                ).fetchall()
-            ]
+    def _detect_bank_transactions(
+        self,
+        conn: Any,
+        loan: Any,
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        """Scan checking/savings transactions for a loan and return (detected_items, discovered_contracts)."""
+        start_dt = datetime.strptime(str(loan["start_date"])[:10], "%Y-%m-%d").date()
+        lookback_start = (start_dt - timedelta(days=35)).isoformat()
 
-            start_dt = datetime.strptime(str(loan["start_date"])[:10], "%Y-%m-%d").date()
-            lookback_start = (start_dt - timedelta(days=35)).isoformat()
+        params: list[Any] = [lookback_start]
+        if loan["linked_checking_account_id"]:
+            acc_filter_sql = " AND t.account_id = ?"
+            params.append(int(loan["linked_checking_account_id"]))
+        else:
+            acc_filter_sql = " AND a.account_type IN ('checking', 'savings')"
 
-            params: list[Any] = [lookback_start]
-            acc_filter_sql = ""
-            if loan["linked_checking_account_id"]:
-                acc_filter_sql = " AND t.account_id = ?"
-                params.append(int(loan["linked_checking_account_id"]))
-            else:
-                acc_filter_sql = " AND a.account_type IN ('checking', 'savings')"
-
-            rows = conn.execute(
-                f"""
-                SELECT
-                    t.id, t.account_id, a.name AS account_name, t.booking_date,
-                    t.amount, t.counterparty, t.description, t.raw_json
-                FROM transactions t
-                JOIN accounts a ON t.account_id = a.id
-                WHERE t.amount < 0
-                  AND t.booking_date >= ?
-                  {acc_filter_sql}
-                ORDER BY t.booking_date ASC, t.id ASC
-                """,
-                params,
-            ).fetchall()
+        rows = conn.execute(
+            f"""
+            SELECT
+                t.id, t.account_id, a.name AS account_name, t.booking_date,
+                t.amount, t.counterparty, t.description, t.raw_json
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            WHERE t.amount < 0
+              AND t.booking_date >= ?
+              {acc_filter_sql}
+            ORDER BY t.booking_date ASC, t.id ASC
+            """,
+            params,
+        ).fetchall()
 
         loan_iban_clean = "".join(str(loan["loan_iban"] or "").split()).upper()
         keyword = str(loan["match_keyword"] or "").strip()
@@ -482,7 +693,6 @@ class LoanService:
                 if keyword_low and not generic_kw and keyword_low in blob_low:
                     kw_hit = True
                 elif generic_kw:
-                    # Generic keyword ('ING') -> require explicit mortgage markers to avoid false positives
                     has_bank = (not keyword_low) or (keyword_low in blob_low) or ("ing-diba" in blob_low) or ("ing diba" in blob_low)
                     has_loan_marker = any(m in blob_low for m in ("zinsen", "tilgung", "sondertilgung", "darlehen", "baufinanz"))
                     if has_bank and has_loan_marker:
@@ -490,7 +700,6 @@ class LoanService:
 
             if iban_hit or kw_hit:
                 direct_matched_ids.add(int(r["id"]))
-                # Auto-discover 8-12 digit ING loan contract number from matched description
                 m_ct = re.search(r"(?:ing-?diba(?:\s+ag)?|darlehen)\s+(\d{8,12})\b", desc, re.IGNORECASE)
                 if m_ct:
                     discovered_contracts.add(m_ct.group(1))
@@ -540,10 +749,10 @@ class LoanService:
                 running_bal = round(max(0.0, running_bal - amt), 2)
             elif abs(amt - base_monthly) <= max(2.0, base_monthly * 0.02):
                 kind = "installment"
-                interest = None
-                principal = None
                 est_int = round(running_bal * (annual_rate / 100.0) / 12.0, 2)
                 est_prin = max(0.0, round(amt - est_int, 2))
+                interest = None
+                principal = None
                 running_bal = round(max(0.0, running_bal - est_prin), 2)
             else:
                 kind = "sondertilgung"
@@ -567,57 +776,37 @@ class LoanService:
                 }
             )
 
-        # Detect missing loan_events (payment changes & Sondertilgungen)
-        def _has_similar_event(etype: str, dt_str: str, val: float, tol_val: float = 1.0, tol_days: int = 40) -> bool:
-            target_dt = datetime.strptime(dt_str[:10], "%Y-%m-%d").date()
-            for ev in existing_events:
-                if ev["event_type"] != etype:
-                    continue
-                ev_dt = datetime.strptime(str(ev["event_date"])[:10], "%Y-%m-%d").date()
-                ev_val = float(ev["amount"] if etype == "sondertilgung" else (ev["new_value"] or 0.0))
-                if abs((ev_dt - target_dt).days) <= tol_days and abs(ev_val - val) <= tol_val:
-                    return True
-            return False
+        return detected_items, discovered_contracts
 
-        proposed_events: list[dict[str, Any]] = []
-        running_payment = base_monthly
-        for item in detected_items:
-            if item["kind"] == "installment":
-                if abs(item["amount"] - running_payment) >= 0.50:
-                    if not _has_similar_event("payment_change", item["booking_date"], item["amount"], tol_val=0.50):
-                        proposed_events.append(
-                            {
-                                "event_date": item["booking_date"],
-                                "event_type": "payment_change",
-                                "amount": 0.0,
-                                "new_value": item["amount"],
-                                "notes": f"Mensualité détectée ({running_payment:.2f} € → {item['amount']:.2f} €)",
-                                "tx_id": item["tx_id"],
-                            }
-                        )
-                    running_payment = item["amount"]
-            elif item["kind"] == "sondertilgung":
-                if not _has_similar_event("sondertilgung", item["booking_date"], item["amount"], tol_val=1.0, tol_days=5):
-                    proposed_events.append(
-                        {
-                            "event_date": item["booking_date"],
-                            "event_type": "sondertilgung",
-                            "amount": item["amount"],
-                            "new_value": None,
-                            "notes": f"Sondertilgung détectée ({item['booking_date']})",
-                            "tx_id": item["tx_id"],
-                        }
-                    )
+    def detect_transactions_for_loan(self, loan_id: int) -> dict[str, Any] | None:
+        """Return bank transactions matched to a loan and exact bank-driven reconciliation metrics."""
+        with self.db.session() as conn:
+            loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+            if not loan:
+                return None
+            detected_items, discovered_contracts = self._detect_bank_transactions(conn, loan)
 
-        # Compute exact real reconciliation from parsed Zinsen/Tilgung + Sondertilgungen
-        computed = compute_amortization_schedule(
-            initial_principal=loan["initial_principal"],
-            annual_interest_rate=loan["annual_interest_rate"],
-            monthly_payment=loan["monthly_payment"],
-            start_date_str=loan["start_date"],
-            events=existing_events,
-            fixed_rate_end_date=loan["fixed_rate_end_date"],
-        )
+        loan_iban_clean = "".join(str(loan["loan_iban"] or "").split()).upper()
+        keyword = str(loan["match_keyword"] or "").strip()
+
+        if detected_items:
+            computed = compute_bank_backed_schedule(
+                initial_principal=loan["initial_principal"],
+                annual_interest_rate=loan["annual_interest_rate"],
+                fallback_monthly_payment=loan["monthly_payment"],
+                start_date_str=loan["start_date"],
+                matched_transactions=detected_items,
+                fixed_rate_end_date=loan["fixed_rate_end_date"],
+            )
+        else:
+            computed = compute_amortization_schedule(
+                initial_principal=loan["initial_principal"],
+                annual_interest_rate=loan["annual_interest_rate"],
+                monthly_payment=loan["monthly_payment"],
+                start_date_str=loan["start_date"],
+                events=[],
+                fixed_rate_end_date=loan["fixed_rate_end_date"],
+            )
 
         installments = [it for it in detected_items if it["kind"] == "installment"]
         sondertilgungen = [it for it in detected_items if it["kind"] == "sondertilgung"]
@@ -627,17 +816,12 @@ class LoanService:
         real_tilgung = round(sum(float(it["principal"] or 0.0) for it in installments), 2) if all_have_tilgung else None
         real_st = round(sum(float(it["amount"]) for it in sondertilgungen), 2)
         real_interest = round(sum(float(it["interest"] or 0.0) for it in detected_items if it["interest"] is not None), 2)
-        real_principal_paid = round((real_tilgung or 0.0) + real_st, 2) if all_have_tilgung else None
-        real_remaining = (
-            round(float(loan["initial_principal"]) - real_principal_paid, 2)
-            if real_principal_paid is not None
+        real_principal_paid = (
+            round(float(loan["initial_principal"]) - float(detected_items[-1]["remaining_balance"]), 2)
+            if detected_items
             else None
         )
-        diff_eur = (
-            round(real_remaining - float(computed["current_balance"]), 2)
-            if real_remaining is not None
-            else None
-        )
+        real_remaining = float(detected_items[-1]["remaining_balance"]) if detected_items else None
 
         return {
             "loan_id": loan_id,
@@ -645,7 +829,7 @@ class LoanService:
             "match_keyword": keyword,
             "discovered_contracts": sorted(discovered_contracts),
             "matched_transactions": detected_items,
-            "proposed_events": proposed_events,
+            "proposed_events": [],
             "reconciliation": {
                 "matched_count": len(detected_items),
                 "installments_count": len(installments),
@@ -658,42 +842,11 @@ class LoanService:
                 "real_interest_paid": real_interest,
                 "real_remaining_balance": real_remaining,
                 "computed_remaining_balance": computed["current_balance"],
-                "diff_eur": diff_eur,
+                "diff_eur": 0.0 if real_remaining is not None else None,
             },
         }
 
     def sync_detected_events_for_all_loans(self) -> int:
-        """Auto-apply newly detected bank Sondertilgungen & payment changes on bank-linked loans."""
-        with self.db.session() as conn:
-            linked_loans = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id FROM loans WHERE COALESCE(TRIM(loan_iban), '') != '' OR linked_checking_account_id IS NOT NULL"
-                ).fetchall()
-            ]
-        total_added = 0
-        for loan in linked_loans:
-            det = self.detect_transactions_for_loan(int(loan["id"]))
-            props = (det or {}).get("proposed_events") or []
-            if not props:
-                continue
-            with self.db.session() as conn:
-                for ev in props:
-                    conn.execute(
-                        """
-                        INSERT INTO loan_events (loan_id, event_date, event_type, amount, new_value, notes)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            int(loan["id"]),
-                            ev["event_date"],
-                            ev["event_type"],
-                            float(ev.get("amount") or 0.0),
-                            ev.get("new_value"),
-                            ev.get("notes") or "",
-                        ),
-                    )
-                    total_added += 1
-        if total_added > 0:
-            self.get_all_loans_with_schedule()
-        return total_added
+        """Refresh bank-driven loan account balances after a bank synchronization."""
+        self.get_all_loans_with_schedule()
+        return 0

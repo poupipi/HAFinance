@@ -78,23 +78,22 @@ export async function renderLoans() {
   const loansCards = loans
     .map((loan) => {
       const c = loan.computed;
-      const eventsHtml = loan.events.length
-        ? loan.events
-            .map(
-              (ev) => `
-          <div class="account-row">
-            <div>
-              <strong>${esc(fmtDate(ev.event_date))}</strong> — <span class="badge">${esc(ev.event_type)}</span>
-              <span class="muted">${esc(ev.notes)}</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:10px;">
-              <strong>${ev.event_type === "sondertilgung" ? fmtEur(ev.amount) : ev.new_value}</strong>
-              <button class="btn btn-danger btn-sm btn-del-loan-ev" data-id="${ev.id}">×</button>
-            </div>
+      const isBankDriven = c.source === "bank";
+      const matchedTxs = loan.matched_transactions || [];
+      const instCount = matchedTxs.filter((t) => t.kind === "installment").length;
+      const stCount = matchedTxs.filter((t) => t.kind === "sondertilgung").length;
+      const ioCount = matchedTxs.filter((t) => t.kind === "interest_only").length;
+      const discoveredTxt = loan.discovered_contracts?.length
+        ? ` • Contrat(s) : ${esc(loan.discovered_contracts.join(", "))}`
+        : "";
+
+      const bankStatusHtml = isBankDriven
+        ? `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.82rem;">
+            <span class="badge badge-savings">🏦 Piloté exclusivement par les relevés bancaires (${matchedTxs.length} op.)</span>
+            <span class="muted">${instCount} mensualité(s), ${stCount} Sondertilgung(en), ${ioCount} intercalaire(s)${discoveredTxt}</span>
           </div>`
-            )
-            .join("")
-        : `<div class="muted" style="font-size:0.84rem;">Aucune Sondertilgung / modification enregistrée.</div>`;
+        : `<div class="muted" style="font-size:0.82rem;">Aucune transaction bancaire rapprochée pour le moment. Renseigne l'IBAN du crédit ou le n° de contrat puis clique sur <strong>🔄 Enregistrer & Actualiser</strong>.</div>`;
 
       return `
       <div class="card" style="margin-bottom:20px;">
@@ -110,14 +109,28 @@ export async function renderLoans() {
         </div>
 
         <div class="kpi-grid" style="margin-top:12px;">
-          <div class="step-box"><div class="kpi-label">Capital restant dû</div><div style="font-size:1.35rem;font-weight:700;" class="negative">${fmtEur(c.current_balance)}</div></div>
-          <div class="step-box"><div class="kpi-label">Capital remboursé (${c.progress_pct}%)</div><div style="font-size:1.35rem;font-weight:700;" class="positive">${fmtEur(c.principal_paid_to_date)}</div></div>
-          <div class="step-box"><div class="kpi-label">Intérêts payés / restants</div><div style="font-size:1.05rem;font-weight:700;">${fmtEur(c.interest_paid_to_date)} <span class="muted">/ ${fmtEur(c.remaining_interest)}</span></div></div>
-          <div class="step-box"><div class="kpi-label">Fin estimée</div><div style="font-size:1.25rem;font-weight:700;">${esc(fmtDate(c.payoff_date))}</div><div class="muted" style="font-size:0.76rem;">${Math.floor(c.remaining_months / 12)} ans ${c.remaining_months % 12} mois</div></div>
+          <div class="step-box">
+            <div class="kpi-label">Capital restant dû</div>
+            <div style="font-size:1.35rem;font-weight:700;" class="negative">${fmtEur(c.current_balance)}</div>
+            <div class="muted" style="font-size:0.74rem;">${isBankDriven ? `Exact d'après ${matchedTxs.length} op. bancaire(s)` : "Échéancier initial (en attente de relevés)"}</div>
+          </div>
+          <div class="step-box">
+            <div class="kpi-label">Capital remboursé (${c.progress_pct}%)</div>
+            <div style="font-size:1.35rem;font-weight:700;" class="positive">${fmtEur(c.principal_paid_to_date)}</div>
+            <div class="muted" style="font-size:0.74rem;">${c.sondertilgung_to_date > 0 ? `dont ${fmtEur(c.sondertilgung_to_date)} de Sondertilgung` : "Sur capital initial " + fmtEur(c.initial_principal)}</div>
+          </div>
+          <div class="step-box">
+            <div class="kpi-label">Intérêts payés / restants</div>
+            <div style="font-size:1.05rem;font-weight:700;">${fmtEur(c.interest_paid_to_date)} <span class="muted">/ ${fmtEur(c.remaining_interest)}</span></div>
+          </div>
+          <div class="step-box">
+            <div class="kpi-label">Fin estimée</div>
+            <div style="font-size:1.25rem;font-weight:700;">${esc(fmtDate(c.payoff_date))}</div>
+            <div class="muted" style="font-size:0.76rem;">${Math.floor(c.remaining_months / 12)} ans ${c.remaining_months % 12} mois</div>
+          </div>
         </div>
 
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.progress_pct)}%"></div></div>
-        <div id="loan-pending-banner-${loan.id}" class="hidden" style="margin-top:12px;"></div>
 
         <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
           <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
@@ -163,11 +176,11 @@ export async function renderLoans() {
           </div>
         </div>
 
-        <div class="step-box" style="margin:18px 0;border:1px solid var(--border);">
+        <div class="step-box" style="margin:18px 0 0;border:1px solid var(--border);">
           <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
             <div>
-              <h3 style="margin:0;font-size:0.98rem;">🔗 Liaison bancaire & Détection automatique des paiements</h3>
-              <div class="muted" style="font-size:0.78rem;">Retrouve automatiquement mensualités (Zinsen/Tilgung), hausses de mensualité et Sondertilgungen depuis tes comptes bancaires.</div>
+              <h3 style="margin:0;font-size:0.98rem;">🔗 Liaison bancaire (source unique des paiements)</h3>
+              <div class="muted" style="font-size:0.78rem;">Le capital restant dû, les mensualités, leurs évolutions et les Sondertilgungen sont calculés exclusivement à partir de tes transactions bancaires détectées.</div>
             </div>
           </div>
           <form class="form-loan-link" data-loan-id="${loan.id}" style="margin-bottom:10px;">
@@ -193,36 +206,13 @@ export async function renderLoans() {
                 <input name="match_keyword" value="${esc(loan.match_keyword || "ING")}" placeholder="ING ou n° contrat 10 chiffres" />
               </div>
               <div class="field" style="display:flex;align-items:flex-end;gap:6px;">
-                <button class="btn btn-sm full-width" type="submit">🔄 Enregistrer & Détecter</button>
+                <button class="btn btn-sm full-width" type="submit">🔄 Enregistrer & Actualiser</button>
               </div>
             </div>
           </form>
           <div class="loan-detect-result" id="loan-detect-result-${loan.id}">
-            <div class="muted" style="font-size:0.82rem;">Clique sur <strong>🔄 Enregistrer & Détecter</strong> pour rapprocher tes transactions bancaires réelles.</div>
+            ${bankStatusHtml}
           </div>
-        </div>
-
-        <div>
-          <h3 style="margin:0 0 8px;font-size:0.95rem;">Événements enregistrés dans l'échéancier</h3>
-          ${eventsHtml}
-          <details style="margin-top:10px;">
-            <summary style="cursor:pointer;font-size:0.78rem;color:var(--text-muted);">⚙️ Ajout manuel (cas exceptionnel : changement de taux, compte non connecté…)</summary>
-            <form class="form-loan-event step-box" data-loan-id="${loan.id}" style="margin-top:8px;margin-bottom:0;">
-              <div class="form-grid">
-                <div class="field"><label>Date</label><input type="date" name="event_date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
-                <div class="field"><label>Type</label>
-                  <select name="event_type">
-                    <option value="sondertilgung">Sondertilgung (€)</option>
-                    <option value="payment_change">Nouvelle mensualité (€)</option>
-                    <option value="rate_change">Nouveau taux (%)</option>
-                  </select>
-                </div>
-                <div class="field"><label>Montant / Valeur</label><input type="number" step="any" name="value" placeholder="5000" required /></div>
-                <div class="field"><label>Note</label><input name="notes" placeholder="Sondertilgung / nouveau taux" /></div>
-              </div>
-              <button class="btn btn-sm" type="submit">Enregistrer</button>
-            </form>
-          </details>
         </div>
       </div>`;
     })
@@ -349,35 +339,10 @@ export async function renderLoans() {
     renderLoans();
   });
 
-  document.querySelectorAll(".form-loan-event").forEach((form) => {
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const etype = fd.get("event_type");
-      const val = Number(fd.get("value"));
-      await api.addLoanEvent(form.dataset.loanId, {
-        event_date: fd.get("event_date"),
-        event_type: etype,
-        amount: etype === "sondertilgung" ? val : 0,
-        new_value: etype !== "sondertilgung" ? val : null,
-        notes: fd.get("notes") || "",
-      });
-      toast("Événement ajouté à l'échéancier !", "success");
-      renderLoans();
-    });
-  });
-
   document.querySelectorAll(".btn-del-loan").forEach((b) =>
     b.addEventListener("click", async () => {
       await api.deleteLoan(b.dataset.id);
       toast("Crédit supprimé.", "success");
-      renderLoans();
-    })
-  );
-  document.querySelectorAll(".btn-del-loan-ev").forEach((b) =>
-    b.addEventListener("click", async () => {
-      await api.deleteLoanEvent(b.dataset.id);
-      toast("Événement supprimé.", "success");
       renderLoans();
     })
   );
@@ -749,6 +714,12 @@ export async function renderLoans() {
     }
   };
 
+  // Seed matched bank transactions immediately from GET /api/loans so chart & table stay 100% synced with top KPIs
+  loans.forEach((loan) => {
+    const st = getLoanUi(loan.id);
+    st.matchedTxs = loan.matched_transactions || [];
+  });
+
   document.querySelectorAll(".form-loan-sim").forEach((form) => {
     form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -773,134 +744,6 @@ export async function renderLoans() {
     })
   );
 
-  // Loan bank transaction detection & reconciliation runner
-  const runLoanDetect = async (loanId) => {
-    const out = document.getElementById(`loan-detect-result-${loanId}`);
-    if (!out) return;
-    out.innerHTML = `<div class="muted" style="font-size:0.82rem;">Analyse des transactions bancaires en cours…</div>`;
-    try {
-      const data = await api.detectLoanTransactions(loanId);
-      const rec = data.reconciliation;
-      const txs = data.matched_transactions || [];
-      const props = data.proposed_events || [];
-
-      const st = getLoanUi(loanId);
-      st.matchedTxs = txs;
-      if (st.sim) {
-        renderLoanSimAndHistory(loanId);
-      }
-
-      const pendingBanner = document.getElementById(`loan-pending-banner-${loanId}`);
-      if (pendingBanner) {
-        if (props.length) {
-          const summaryTxt = props
-            .map((p) => {
-              const lbl = p.event_type === "sondertilgung" ? "Sondertilgung" : "Nouvelle mensualité";
-              const amt = p.event_type === "sondertilgung" ? p.amount : p.new_value;
-              return `${lbl} ${fmtEur(amt)} (${fmtDate(p.event_date)})`;
-            })
-            .join(" • ");
-          pendingBanner.classList.remove("hidden");
-          pendingBanner.innerHTML = `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:10px;border:1px solid rgba(16,185,129,0.5);background:rgba(16,185,129,0.1);">
-              <div style="font-size:0.84rem;">
-                <strong>⚡ ${props.length} événement(s) bancaire(s) détecté(s) non intégré(s) au capital restant dû :</strong>
-                <span class="muted" style="margin-left:4px;">${esc(summaryTxt)}</span>
-              </div>
-              <button type="button" class="btn btn-success btn-sm btn-apply-loan-detected-top" data-loan-id="${loanId}">✅ Intégrer au capital restant dû</button>
-            </div>`;
-        } else {
-          pendingBanner.classList.add("hidden");
-          pendingBanner.innerHTML = "";
-        }
-      }
-
-      if (!txs.length) {
-        out.innerHTML = `<div class="muted" style="font-size:0.83rem;">Aucune transaction bancaire trouvée avec ces critères. Renseigne l'IBAN du crédit ou le numéro de contrat (ex. les 10 chiffres figurant dans tes libellés ING) puis clique sur <strong>🔄 Enregistrer & Détecter</strong>.</div>`;
-        return;
-      }
-
-      const diff = rec.diff_eur;
-      const diffBadge =
-        diff === null
-          ? `<span class="badge">Ventilation Zinsen/Tilgung partielle</span>`
-          : Math.abs(diff) < 0.05
-          ? `<span class="badge badge-savings">✅ Exact au centime près (écart 0,00 €)</span>`
-          : `<span class="badge badge-loan">Écart banque vs échéancier : ${diff > 0 ? "+" : ""}${fmtEur(diff)}</span>`;
-
-      const discoveredTxt = data.discovered_contracts?.length
-        ? `<span class="badge" style="margin-left:6px;">Contrat(s) détecté(s) : ${esc(data.discovered_contracts.join(", "))}</span>`
-        : "";
-
-      const propsHtml = props.length
-        ? `
-        <div class="step-box" style="margin:10px 0;border-color:rgba(16,185,129,0.45);">
-          <div class="section-header" style="margin-bottom:8px;flex-wrap:wrap;gap:8px;">
-            <strong style="font-size:0.86rem;">✨ ${props.length} événement(s) détecté(s) non encore dans l'échéancier</strong>
-            <button type="button" class="btn btn-sm btn-apply-loan-detected" data-loan-id="${loanId}">✅ Tout ajouter à l'échéancier</button>
-          </div>
-          ${props
-            .map(
-              (p) => `
-            <div class="account-row" style="padding:5px 0;">
-              <div>
-                <strong>${esc(fmtDate(p.event_date))}</strong> —
-                <span class="badge ${p.event_type === "sondertilgung" ? "badge-savings" : ""}">${p.event_type === "sondertilgung" ? "Sondertilgung" : "Nouvelle mensualité"}</span>
-                <span class="muted" style="font-size:0.8rem;">${esc(p.notes)}</span>
-              </div>
-              <strong>${fmtEur(p.event_type === "sondertilgung" ? p.amount : p.new_value)}</strong>
-            </div>`
-            )
-            .join("")}
-        </div>`
-        : `<div class="muted" style="font-size:0.8rem;margin:8px 0;">✓ Tous les changements de mensualité et Sondertilgungen détectés sont déjà enregistrés dans l'échéancier.</div>`;
-
-      out.innerHTML = `
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-          ${diffBadge}
-          ${discoveredTxt}
-        </div>
-        <div class="kpi-grid" style="margin-bottom:10px;">
-          <div class="step-box">
-            <div class="kpi-label">Restschuld réel (relevés banque)</div>
-            <div style="font-size:1.18rem;font-weight:700;" class="negative">${rec.real_remaining_balance !== null ? fmtEur(rec.real_remaining_balance) : "—"}</div>
-            <div class="muted" style="font-size:0.74rem;">vs échéancier : ${fmtEur(rec.computed_remaining_balance)}</div>
-          </div>
-          <div class="step-box">
-            <div class="kpi-label">Capital réellement remboursé</div>
-            <div style="font-size:1.15rem;font-weight:700;" class="positive">${rec.real_principal_paid !== null ? fmtEur(rec.real_principal_paid) : "—"}</div>
-            <div class="muted" style="font-size:0.74rem;">Tilgung ${rec.real_tilgung_paid !== null ? fmtEur(rec.real_tilgung_paid) : "—"} + ST ${fmtEur(rec.real_sondertilgung_paid)}</div>
-          </div>
-          <div class="step-box">
-            <div class="kpi-label">Intérêts réels payés (Zinsen)</div>
-            <div style="font-size:1.15rem;font-weight:700;">${fmtEur(rec.real_interest_paid)}</div>
-            <div class="muted" style="font-size:0.74rem;">${rec.installments_count} mensualité(s), ${rec.sondertilgungen_count} ST, ${rec.interest_only_count} intercalaire(s)</div>
-          </div>
-        </div>
-        ${propsHtml}
-      `;
-
-      const applyDetected = async () => {
-        const toSend = props.map((p) => ({
-          event_date: p.event_date,
-          event_type: p.event_type,
-          amount: p.amount || 0,
-          new_value: p.new_value ?? null,
-          notes: p.notes || "",
-        }));
-        const res = await api.applyLoanDetectedEvents(loanId, toSend);
-        toast(`${res.added} événement(s) ajouté(s) à l'échéancier !`, "success");
-        renderLoans();
-      };
-      out.querySelector(".btn-apply-loan-detected")?.addEventListener("click", applyDetected);
-      document
-        .querySelector(`#loan-pending-banner-${loanId} .btn-apply-loan-detected-top`)
-        ?.addEventListener("click", applyDetected);
-    } catch (err) {
-      out.innerHTML = `<div class="negative">${esc(err.message)}</div>`;
-    }
-  };
-
   document.querySelectorAll(".form-loan-link").forEach((form) => {
     const loanId = form.dataset.loanId;
     form.addEventListener("submit", async (e) => {
@@ -912,11 +755,9 @@ export async function renderLoans() {
         loan_iban: fd.get("loan_iban") || "",
         match_keyword: fd.get("match_keyword") || "",
       });
-      toast("Liaison bancaire enregistrée — analyse en cours…", "success");
-      runLoanDetect(loanId);
+      toast("Liaison bancaire enregistrée — capital restant dû actualisé !", "success");
+      renderLoans();
     });
-    // Auto-run detection immediately on load so user sees real vs computed right away!
-    runLoanDetect(loanId);
   });
 }
 

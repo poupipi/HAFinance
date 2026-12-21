@@ -1599,6 +1599,13 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
             },
         ).json()
 
+        # Bank-first loan engine: computed KPIs MUST immediately match bank transactions with ZERO diff and ZERO manual events!
+        assert loan["computed"]["source"] == "bank"
+        assert loan["computed"]["current_balance"] == pytest.approx(467302.64, rel=1e-5)
+        assert loan["computed"]["principal_paid_to_date"] == pytest.approx(7697.36, rel=1e-5)
+        assert loan["computed"]["sondertilgung_to_date"] == pytest.approx(3000.0, rel=1e-5)
+        assert loan["computed"]["monthly_payment"] == pytest.approx(2525.42, rel=1e-5)
+
         det = client.get(f"/api/loans/{loan['id']}/detect-transactions").json()
         assert det["discovered_contracts"] == ["1111222233"]
         rec = det["reconciliation"]
@@ -1606,9 +1613,11 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
         assert rec["interest_only_count"] == 1
         assert rec["installments_count"] == 6
         assert rec["sondertilgungen_count"] == 1
-        # Exact sum of Tilgung (692.71+694.66+696.62+698.58+709.00+1205.79 = 4697.36) + 3000 = 7697.36
         assert rec["real_principal_paid"] == pytest.approx(7697.36, rel=1e-5)
         assert rec["real_remaining_balance"] == pytest.approx(467302.64, rel=1e-5)
+        assert rec["computed_remaining_balance"] == pytest.approx(467302.64, rel=1e-5)
+        assert rec["diff_eur"] == 0.0
+        assert det["proposed_events"] == []
 
         # Running remaining_balance per executed transaction for interactive chart plotting
         mt = det["matched_transactions"]
@@ -1616,48 +1625,28 @@ def test_loan_bank_transaction_detection_and_reconciliation(tmp_path: Path, monk
         assert mt[1]["remaining_balance"] == pytest.approx(474307.29, rel=1e-5)
         assert mt[-1]["remaining_balance"] == pytest.approx(467302.64, rel=1e-5)
 
-        # Simulation endpoint also exposes baseline.past_payments fallback
+        # Simulation endpoint starts from exact bank balance
         sim = client.post(f"/api/loans/{loan['id']}/simulate", json={"annual_sondertilgung": 5000}).json()
+        assert sim["baseline"]["current_balance"] == pytest.approx(467302.64, rel=1e-5)
         assert "past_payments" in sim["baseline"]
         assert isinstance(sim["baseline"]["past_payments"], list)
 
-        # Should propose 2 missing events: Sondertilgung (3000) + payment_change (2525.42)
-        prop_types = sorted(p["event_type"] for p in det["proposed_events"])
-        assert prop_types == ["payment_change", "sondertilgung"]
+        # Adding a new bank Sondertilgung transaction MUST immediately reduce top KPI & linked account balance
+        with test_db.session() as conn:
+            conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, status, raw_json, created_at) "
+                "VALUES (?, 't8_st', '2026-12-18', -5000.00, 'EUR', 'ING', 'ING-DIBA AG 1111222233 Sondertilgung', 'BOOK', ?, '2026-12-18T00:00:00Z')",
+                (dkb_id, _json.dumps({"creditor_account": {"iban": "DE44500105175407324931"}})),
+            )
 
-        # Apply proposed events in 1 click and verify no duplicate proposals remain
-        ap = client.post(
-            f"/api/loans/{loan['id']}/apply-detected-events",
-            json={"events": [{k: v for k, v in p.items() if k != "tx_id"} for p in det["proposed_events"]]},
-        ).json()
-        assert ap["added"] == 2
-        det_after = client.get(f"/api/loans/{loan['id']}/detect-transactions").json()
-        assert det_after["proposed_events"] == []
-
-        # Mid-month Sondertilgung (after last installment, <= today, before next installment)
-        # MUST immediately reduce current_balance & principal_paid_to_date!
-        from app.services.loan_engine import compute_amortization_schedule
-        from datetime import date
-
-        base_mid = compute_amortization_schedule(
-            initial_principal=475000.0,
-            annual_interest_rate=3.38,
-            monthly_payment=2030.63,
-            start_date_str="2026-02-28",
-            events=[],
-            as_of=date(2026, 12, 21),
-        )
-        with_mid_st = compute_amortization_schedule(
-            initial_principal=475000.0,
-            annual_interest_rate=3.38,
-            monthly_payment=2030.63,
-            start_date_str="2026-02-28",
-            events=[{"event_date": "2026-12-18", "event_type": "sondertilgung", "amount": 5000.0}],
-            as_of=date(2026, 12, 21),
-        )
-        assert with_mid_st["current_balance"] == pytest.approx(base_mid["current_balance"] - 5000.0, abs=0.01)
-        assert with_mid_st["sondertilgung_to_date"] == pytest.approx(5000.0, abs=0.01)
-        assert with_mid_st["principal_paid_to_date"] == pytest.approx(base_mid["principal_paid_to_date"] + 5000.0, abs=0.01)
+        loans_after = client.get("/api/loans").json()
+        la = next(l for l in loans_after if l["id"] == loan["id"])
+        assert la["computed"]["current_balance"] == pytest.approx(462302.64, rel=1e-5)
+        assert la["matched_transactions"][-1]["remaining_balance"] == pytest.approx(462302.64, rel=1e-5)
+        assert la["computed"]["sondertilgung_to_date"] == pytest.approx(8000.0, rel=1e-5)
+        accs = client.get("/api/accounts").json()
+        loan_acc = next(a for a in accs if a["id"] == la["account_id"])
+        assert loan_acc["balance"] == pytest.approx(-462302.64, rel=1e-5)
 
 
 def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -210,6 +210,9 @@ def patch_loan(loan_id: int, payload: LoanPatch) -> dict[str, Any]:
             (name, fixed_end or None, linked_acc, loan_iban, match_kw, notes, loan_id),
         )
     all_loans = LoanService(get_db()).get_all_loans_with_schedule()
+    summary = compute_summary()
+    record_snapshot(summary)
+    publish_ha_sensors(summary)
     return next((l for l in all_loans if l["id"] == loan_id), {"updated": True})
 
 
