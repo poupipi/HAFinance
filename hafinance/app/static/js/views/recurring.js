@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { fmtDate, fmtEur } from "../charts.js";
+import { fmtDate, fmtEur, renderDonutChart } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 import { openTransactionModal } from "./tx_modal.js";
 import { openCreateRecurringModal } from "./recurring_modal.js";
@@ -208,6 +208,72 @@ export async function renderRecurring() {
     ? renderConfirmedTables(confirmedIncomes, true)
     : "";
 
+  // Category breakdown of active fixed expenses normalized to monthly equivalent
+  const catBuckets = new Map();
+  (data.confirmed || []).forEach((r) => {
+    const monthly = Number(r.monthly_equivalent || 0);
+    if (monthly <= 0) return;
+    const key = r.category_name || "Non catégorisé";
+    if (!catBuckets.has(key)) {
+      catBuckets.set(key, {
+        name: key,
+        color: r.category_color || "#64748b",
+        total: 0,
+        count: 0,
+      });
+    }
+    const b = catBuckets.get(key);
+    b.total = Math.round((b.total + monthly) * 100) / 100;
+    b.count += 1;
+  });
+  const fixedCatBreakdown = Array.from(catBuckets.values()).sort((a, b) => b.total - a.total);
+  const fixedCatTotal = fixedCatBreakdown.reduce((acc, c) => acc + c.total, 0);
+
+  const fixedDonutCardHtml = fixedCatBreakdown.length
+    ? `
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header" style="margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+        <div>
+          <h2 style="margin:0;">🍩 Répartition des coûts fixes par catégorie (lissé au mois)</h2>
+          <div class="muted" style="font-size:0.8rem;">Inclut les abonnements hebdomadaires (×52/12), mensuels, trimestriels (÷3) et annuels (÷12)</div>
+        </div>
+        <span class="badge badge-checking">${fixedCatBreakdown.length} catégorie(s) • ${fmtEur(fixedCatTotal)}/mois</span>
+      </div>
+      <div class="grid-2" style="align-items:center;">
+        <div class="step-box" style="margin-bottom:0;">
+          ${renderDonutChart(
+            fixedCatBreakdown.map((c) => ({ name: esc(c.name), total: c.total, color: c.color })),
+            "Fixes / mois"
+          )}
+        </div>
+        <div class="step-box" style="margin-bottom:0;max-height:260px;overflow-y:auto;">
+          ${fixedCatBreakdown
+            .map((c) => {
+              const pct = fixedCatTotal > 0 ? ((c.total / fixedCatTotal) * 100).toFixed(1) : "0.0";
+              return `
+              <div class="account-row" style="padding:7px 0;">
+                <div style="flex:1;min-width:0;">
+                  <div style="display:flex;align-items:center;gap:7px;">
+                    <span class="dot" style="background:${esc(c.color)}"></span>
+                    <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.name)}</strong>
+                    <span class="badge">${c.count}</span>
+                  </div>
+                  <div class="progress-track" style="height:5px;margin:5px 0 2px;">
+                    <div class="progress-fill" style="width:${Math.min(100, Number(pct))}%;background:${esc(c.color)};"></div>
+                  </div>
+                </div>
+                <div style="text-align:right;margin-left:12px;white-space:nowrap;">
+                  <div class="num negative" style="font-weight:700;">-${fmtEur(c.total)}/mois</div>
+                  <div class="muted" style="font-size:0.74rem;">${pct}% • ${fmtEur(c.total * 12)}/an</div>
+                </div>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      </div>
+    </div>`
+    : "";
+
   const confirmedTablesHtml = data.confirmed.length
     ? renderConfirmedTables(data.confirmed, false)
     : `<div class="card" style="margin-bottom:20px;">
@@ -319,6 +385,8 @@ export async function renderRecurring() {
         <div class="kpi-sub">Hebdomadaires, mensuels, trimestriels, annuels</div>
       </div>
     </div>
+
+    ${fixedDonutCardHtml}
 
     <div class="card" style="margin-bottom:20px;">
       <div class="section-header">
