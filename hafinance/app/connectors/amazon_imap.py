@@ -474,9 +474,9 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
                 continue
             m_sec_tot = ORDER_TOTAL_RE.search(chunk)
             sec_total = round(abs(parse_german_number(m_sec_tot.group(1))), 2) if m_sec_tot else 0.0
-            # If single-item section has shipping included in Summe/Total (e.g. 4.29 item + 4.29 shipping = 8.58 Summe),
-            # use sec_total as item_total so bank debit matching hits the exact charged amount!
-            if len(p_items) == 1 and sec_total > 0 and sec_total >= p_items[0][2]:
+            # If single-item section has Summe/Total (captures both shipping fees AND coupon/promo discounts,
+            # e.g. 4.29 + 4.29 shipping = 8.58 OR 45.99 - 20% coupon = 36.79), use sec_total as item_total!
+            if len(p_items) == 1 and sec_total > 0:
                 title, qty, _ = p_items[0]
                 all_sec_items.append((sec_oid, title, qty, sec_total, sec_total))
             else:

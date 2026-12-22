@@ -501,6 +501,9 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
             if not rem_items:
                 continue
 
+            # Pass 1A: Exact amount matches first (full order total, single item price, or subset sum)
+            #          so discounted/coupon items don't get skipped before exact-price siblings are resolved!
+            unmatched_oid_txs: list[dict[str, Any]] = []
             for tx in oid_txs:
                 if tx["id"] in used_tx_ids:
                     continue
@@ -513,11 +516,9 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                 chosen: list[dict[str, Any]] | None = None
                 method = "order_id"
 
-                # 1a. Single remaining item OR exact full remaining order total
-                if len(rem_items) == 1 or (rem_total > 0 and abs(rem_total - tx_amt) <= 0.05):
+                if rem_total > 0 and abs(rem_total - tx_amt) <= 0.05:
                     chosen = rem_items
                 else:
-                    # 1b. Exact single-item price match (split shipment!)
                     single_hit = next(
                         (it for it in rem_items if float(it["item_total"] or 0.0) > 0 and abs(float(it["item_total"]) - tx_amt) <= 0.05),
                         None,
@@ -526,7 +527,6 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                         chosen = [single_hit]
                         method = "order_id_item_amount"
                     elif len(rem_items) <= 12:
-                        # 1c. Exact multi-item subset sum match (e.g. 2 of 3 items shipped together!)
                         priced = [it for it in rem_items if float(it["item_total"] or 0.0) > 0]
                         for r_len in range(2, min(len(priced), 6) + 1):
                             hit_combo = None
@@ -539,14 +539,28 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                                 method = "order_id_subset_amount"
                                 break
 
-                # 1d. Fallback: if only 1 bank tx exists for this order_id, assign all remaining items
-                if chosen is None and len(oid_txs) == 1:
-                    chosen = rem_items
-
                 if chosen:
                     apply_match(tx, chosen, method)
                     for it in chosen:
                         used_item_ids.add(it["id"])
+                else:
+                    unmatched_oid_txs.append(tx)
+
+            # Pass 1B: Residual matching for coupon-discounted / shipping-adjusted items on the same order_id!
+            rem_items = [it for it in by_order[oid] if it["id"] not in used_item_ids]
+            unmatched_oid_txs = [tx for tx in unmatched_oid_txs if tx["id"] not in used_tx_ids]
+            if len(unmatched_oid_txs) == 1 and rem_items:
+                # Single remaining debit carrying this exact order_id -> gets all remaining unmatched item(s)!
+                apply_match(unmatched_oid_txs[0], rem_items, "order_id_residual")
+                for it in rem_items:
+                    used_item_ids.add(it["id"])
+            elif len(unmatched_oid_txs) > 1 and len(unmatched_oid_txs) == len(rem_items):
+                # Pair remaining debits & items in sorted amount order (handles multiple discounted shipments!)
+                sorted_txs = sorted(unmatched_oid_txs, key=lambda t: abs(float(t["amount"])))
+                sorted_its = sorted(rem_items, key=lambda it: float(it["item_total"] or 0.0))
+                for tx, it in zip(sorted_txs, sorted_its):
+                    apply_match(tx, [it], "order_id_residual_pair")
+                    used_item_ids.add(it["id"])
 
             if all(it["id"] in used_item_ids for it in by_order[oid]):
                 matched_order_ids.add(oid)

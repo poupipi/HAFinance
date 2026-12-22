@@ -2612,6 +2612,34 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
         assert "Buntlack Pink 125ml" in d_ref["description"]
         assert d_ref["amazon_match"]["item_links"][0]["url"] == "https://www.amazon.de/dp/B0DDDDDDDD"
 
+        # 7. Coupon-discounted item in a multi-item split order (45.99€ list price -> 36.79€ bank debit
+        #    arriving BEFORE exact-price sibling!) MUST match via Pass 1B residual!
+        with test_db.session() as conn:
+            # Newest tx is the discounted 36.79€ item (processed FIRST in booking_date DESC order!)
+            disc_tx = conn.execute(
+                "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, 'eb_disc_1', 'h_eb_disc_1', '2026-12-06', -36.79, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-9999999-8888888 AMZN Mktp DE', ?, 'BOOK', '2026-12-06T10:00:00Z')",
+                (acc_id, uncat_id),
+            ).lastrowid
+            sib_tx = conn.execute(
+                "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, 'eb_disc_2', 'h_eb_disc_2', '2026-12-04', -24.99, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-9999999-8888888 AMZN Mktp DE', ?, 'BOOK', '2026-12-04T10:00:00Z')",
+                (acc_id, uncat_id),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO amazon_orders (order_id, order_date, product_name, asin, website, quantity, item_total, currency, dedup_hash, created_at) "
+                "VALUES ('028-9999999-8888888', '2026-12-02', 'Kids Instant Camera Violet', 'B0FFFFFFFF', 'amazon.de', 1, 45.99, 'EUR', 'h_disc_cam', '2026-12-02T08:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO amazon_orders (order_id, order_date, product_name, asin, website, quantity, item_total, currency, dedup_hash, created_at) "
+                "VALUES ('028-9999999-8888888', '2026-12-02', 'Monster Truck Toy', 'B0GGGGGGGG', 'amazon.de', 1, 24.99, 'EUR', 'h_disc_toy', '2026-12-02T08:00:00Z')"
+            )
+
+        rec_disc = client.post("/api/amazon/reconcile").json()
+        assert rec_disc["matched_transactions"] == 2
+        assert "Kids Instant Camera Violet" in client.get(f"/api/transactions/{disc_tx}").json()["description"]
+        assert "Monster Truck Toy" in client.get(f"/api/transactions/{sib_tx}").json()["description"]
+
 
 
 
