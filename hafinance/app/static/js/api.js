@@ -183,6 +183,7 @@ export const api = {
   harmonizeCategoryColors: () => apiRequest("api/categories/harmonize-colors", { method: "POST" }),
   rules: () => apiRequest("api/rules"),
   createRule: (payload) => apiRequest("api/rules", { method: "POST", body: payload }),
+  patchRule: (id, payload) => apiRequest(`api/rules/${id}`, { method: "PATCH", body: payload }),
   deleteRule: (id) => apiRequest(`api/rules/${id}`, { method: "DELETE" }),
   applySingleRule: (id, onlyUncategorized = false) =>
     apiRequest(`api/rules/${id}/apply?only_uncategorized=${onlyUncategorized ? "true" : "false"}`, { method: "POST" }),

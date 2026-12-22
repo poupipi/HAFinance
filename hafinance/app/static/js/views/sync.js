@@ -1131,27 +1131,107 @@ export async function renderSync() {
       if (ind) ind.textContent = rf.sortCol === col ? (rf.sortDir === "desc" ? "▼" : "▲") : "";
     });
 
-    tbody.innerHTML = list.length
-      ? list
-          .map(
-            (r) => `
-          <tr>
-            <td><strong>${esc(r.name)}</strong></td>
-            <td><code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code></td>
-            <td><span class="badge">${esc(r.category_name)}</span></td>
-            <td class="num"><button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle">🗑</button></td>
-          </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="4" class="muted" style="text-align:center;padding:16px;">${rules.length ? "Aucune règle ne correspond aux filtres." : "Aucune règle définie."}</td></tr>`;
+    let editingRuleId = null;
 
-    tbody.querySelectorAll(".btn-del-rule").forEach((b) =>
-      b.addEventListener("click", async () => {
-        await api.deleteRule(b.dataset.id);
-        toast("Règle supprimée.", "success");
-        renderSync();
-      })
-    );
+    const drawRulesRows = () => {
+      tbody.innerHTML = list.length
+        ? list
+            .map((r) => {
+              if (editingRuleId === r.id) {
+                const editCatOpts = categories
+                  .map((c) => `<option value="${c.id}" ${c.id === r.category_id ? "selected" : ""}>${esc(c.name)}</option>`)
+                  .join("");
+                return `
+                  <tr data-edit-rule-id="${r.id}" style="background:rgba(59,130,246,0.08);">
+                    <td><input type="text" class="edit-rule-name" value="${esc(r.name)}" style="padding:5px 8px;font-size:0.82rem;width:100%;" /></td>
+                    <td>
+                      <div style="display:flex;gap:6px;align-items:center;">
+                        <input type="text" class="edit-rule-pattern" value="${esc(r.pattern)}" style="padding:5px 8px;font-size:0.8rem;font-family:monospace;flex:1;" />
+                        <label style="display:inline-flex;align-items:center;gap:4px;font-size:0.75rem;white-space:nowrap;cursor:pointer;" title="Interpréter le motif comme une expression régulière">
+                          <input type="checkbox" class="edit-rule-regex" ${r.is_regex ? "checked" : ""} style="width:auto;" />
+                          <span>Regex</span>
+                        </label>
+                      </div>
+                    </td>
+                    <td><select class="edit-rule-cat" style="padding:5px 8px;font-size:0.82rem;width:100%;">${editCatOpts}</select></td>
+                    <td class="num" style="white-space:nowrap;">
+                      <button type="button" class="btn btn-success btn-sm btn-save-rule" data-id="${r.id}" title="Enregistrer (Entrée)" style="padding:4px 9px;">✓</button>
+                      <button type="button" class="btn btn-ghost btn-sm btn-cancel-rule" title="Annuler (Échap)" style="padding:4px 8px;">✕</button>
+                    </td>
+                  </tr>`;
+              }
+              return `
+                <tr>
+                  <td><strong>${esc(r.name)}</strong></td>
+                  <td>
+                    <code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code>
+                    ${r.is_regex ? `<span class="badge" style="font-size:0.68rem;margin-left:4px;opacity:0.8;">regex</span>` : ""}
+                  </td>
+                  <td><span class="badge">${esc(r.category_name)}</span></td>
+                  <td class="num" style="white-space:nowrap;">
+                    <button type="button" class="btn btn-secondary btn-sm btn-edit-rule" data-id="${r.id}" title="Modifier cette règle" style="padding:4px 8px;margin-right:4px;">✏️</button>
+                    <button type="button" class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle" style="padding:4px 8px;">🗑</button>
+                  </td>
+                </tr>`;
+            })
+            .join("")
+        : `<tr><td colspan="4" class="muted" style="text-align:center;padding:16px;">${rules.length ? "Aucune règle ne correspond aux filtres." : "Aucune règle définie."}</td></tr>`;
+
+      tbody.querySelectorAll(".btn-edit-rule").forEach((b) =>
+        b.addEventListener("click", () => {
+          editingRuleId = Number(b.dataset.id);
+          drawRulesRows();
+          tbody.querySelector(`tr[data-edit-rule-id="${editingRuleId}"] .edit-rule-name`)?.focus();
+        })
+      );
+
+      const editRow = tbody.querySelector("tr[data-edit-rule-id]");
+      if (editRow) {
+        const saveEdit = async () => {
+          const id = Number(editRow.dataset.editRuleId);
+          const name = editRow.querySelector(".edit-rule-name")?.value.trim() || "";
+          const pattern = editRow.querySelector(".edit-rule-pattern")?.value.trim() || "";
+          const category_id = Number(editRow.querySelector(".edit-rule-cat")?.value);
+          const is_regex = Boolean(editRow.querySelector(".edit-rule-regex")?.checked);
+          try {
+            await api.patchRule(id, { name, pattern, category_id, is_regex });
+            toast(`Règle "${name}" mise à jour !`, "success");
+            renderSync();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        };
+        editRow.querySelector(".btn-save-rule")?.addEventListener("click", saveEdit);
+        editRow.querySelector(".btn-cancel-rule")?.addEventListener("click", () => {
+          editingRuleId = null;
+          drawRulesRows();
+        });
+        editRow.querySelector(".edit-rule-pattern")?.addEventListener("input", (ev) => {
+          const chk = editRow.querySelector(".edit-rule-regex");
+          if (chk && String(ev.target.value).includes("|")) chk.checked = true;
+        });
+        editRow.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            saveEdit();
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            editingRuleId = null;
+            drawRulesRows();
+          }
+        });
+      }
+
+      tbody.querySelectorAll(".btn-del-rule").forEach((b) =>
+        b.addEventListener("click", async () => {
+          await api.deleteRule(b.dataset.id);
+          toast("Règle supprimée.", "success");
+          renderSync();
+        })
+      );
+    };
+
+    drawRulesRows();
   };
 
   const renderCategoriesTable = () => {

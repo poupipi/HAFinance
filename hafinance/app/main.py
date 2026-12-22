@@ -1727,6 +1727,81 @@ def create_rule(payload: RuleCreate) -> dict[str, Any]:
     return dict(row)
 
 
+class RulePatch(BaseModel):
+    name: str | None = None
+    pattern: str | None = None
+    category_id: int | None = None
+    match_field: str | None = None
+    priority: int | None = None
+    is_regex: bool | None = None
+    enabled: bool | None = None
+
+
+@app.patch("/api/rules/{rule_id}")
+def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
+    import re as _re
+
+    with db.session() as conn:
+        existing = conn.execute("SELECT * FROM categorization_rules WHERE id = ?", (rule_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Règle introuvable.")
+
+        next_name = existing["name"] if payload.name is None else payload.name.strip()
+        if not next_name:
+            raise HTTPException(status_code=400, detail="Le nom de la règle ne peut pas être vide.")
+
+        next_pattern = existing["pattern"] if payload.pattern is None else payload.pattern.strip()
+        if len(next_pattern) < 2:
+            raise HTTPException(status_code=400, detail="Le motif de la règle doit contenir au moins 2 caractères.")
+
+        next_is_regex = bool(existing["is_regex"]) if payload.is_regex is None else bool(payload.is_regex)
+        if next_is_regex:
+            try:
+                _re.compile(next_pattern)
+            except _re.error as exc:
+                raise HTTPException(status_code=400, detail=f"Expression régulière invalide : {exc}") from exc
+
+        next_cat_id = existing["category_id"] if payload.category_id is None else int(payload.category_id)
+        cat_row = conn.execute("SELECT id FROM categories WHERE id = ?", (next_cat_id,)).fetchone()
+        if not cat_row:
+            raise HTTPException(status_code=400, detail="Catégorie introuvable.")
+
+        next_match_field = existing["match_field"] if payload.match_field is None else payload.match_field
+        if next_match_field not in ("any", "counterparty", "description"):
+            raise HTTPException(status_code=400, detail="Champ de correspondance invalide.")
+
+        next_priority = existing["priority"] if payload.priority is None else int(payload.priority)
+        next_enabled = int(existing["enabled"]) if payload.enabled is None else (1 if payload.enabled else 0)
+
+        conn.execute(
+            """
+            UPDATE categorization_rules
+            SET name = ?, pattern = ?, match_field = ?, category_id = ?, priority = ?, is_regex = ?, enabled = ?
+            WHERE id = ?
+            """,
+            (
+                next_name,
+                next_pattern,
+                next_match_field,
+                next_cat_id,
+                next_priority,
+                1 if next_is_regex else 0,
+                next_enabled,
+                rule_id,
+            ),
+        )
+        row = conn.execute(
+            """
+            SELECT r.*, c.name AS category_name, c.color AS category_color
+            FROM categorization_rules r
+            JOIN categories c ON r.category_id = c.id
+            WHERE r.id = ?
+            """,
+            (rule_id,),
+        ).fetchone()
+    return dict(row)
+
+
 @app.delete("/api/rules/{rule_id}")
 def delete_rule(rule_id: int) -> dict[str, Any]:
     with db.session() as conn:

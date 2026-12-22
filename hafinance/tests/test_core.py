@@ -3521,6 +3521,66 @@ def test_ai_auto_categorize_only_new_uncategorized_after_sync(tmp_path: Path, mo
     assert run_row is not None and run_row["items_imported"] == 1
 
 
+def test_patch_categorization_rule_updates_and_validates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """PATCH /api/rules/{id} edits name, pattern, category_id, and is_regex with validation."""
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "patch_rule.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 1000, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        tx_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'r-tx1', '2026-12-10', -12.5, 'EUR', 'BOULANGERIE PAUL', 'Croissants', ?, 'BOOK', '2026-12-10T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"]),
+        ).lastrowid
+
+    with TestClient(main_mod.app) as client:
+        r_new = client.post(
+            "/api/rules",
+            json={"name": "Boulangerie", "pattern": "BAECKEREI", "category_id": cats["Courses & Alimentation"]},
+        )
+        assert r_new.status_code == 200
+        rule_id = r_new.json()["id"]
+
+        # Invalid short pattern & invalid regex rejected
+        assert client.patch(f"/api/rules/{rule_id}", json={"pattern": "X"}).status_code == 400
+        assert client.patch(f"/api/rules/{rule_id}", json={"pattern": "[unclosed", "is_regex": True}).status_code == 400
+        assert client.patch("/api/rules/999999", json={"name": "Ghost"}).status_code == 404
+
+        # Valid edit: update name, regex pattern, and category
+        r_upd = client.patch(
+            f"/api/rules/{rule_id}",
+            json={
+                "name": "Boulangeries FR/DE",
+                "pattern": "BAECKEREI|PAUL",
+                "category_id": cats["Restaurants & Sorties"],
+                "is_regex": True,
+            },
+        )
+        assert r_upd.status_code == 200
+        upd = r_upd.json()
+        assert upd["name"] == "Boulangeries FR/DE"
+        assert upd["pattern"] == "BAECKEREI|PAUL"
+        assert upd["is_regex"] == 1
+        assert upd["category_name"] == "Restaurants & Sorties"
+
+        # Applying the edited rule matches BOULANGERIE PAUL
+        r_apply = client.post(f"/api/rules/{rule_id}/apply?only_uncategorized=true")
+        assert r_apply.status_code == 200
+        assert r_apply.json()["updated"] == 1
+
+    with test_db.session() as conn:
+        tx_cat = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_id,)).fetchone()[0]
+    assert tx_cat == cats["Restaurants & Sorties"]
+
+
 
 
 
