@@ -501,9 +501,11 @@ class EnableBankingConnector:
         psu_user_agent: str | None = None,
     ) -> dict[str, Any]:
         from app.services.categorizer import CategorizerService
+        from app.services.tx_types import TransactionTypeService
 
         started_at = utc_now_iso()
         categorizer = CategorizerService(self.db)
+        tx_type_svc = TransactionTypeService(self.db)
         fallback_date_from = (datetime.now(timezone.utc) - timedelta(days=days_back)).date().isoformat()
         psu_headers: dict[str, str] = {}
         if psu_ip:
@@ -569,12 +571,19 @@ class EnableBankingConnector:
                             account_id=norm["account_id"],
                             raw_json=norm["raw_json"],
                         )
+                        tx_type = tx_type_svc.classify_single(
+                            account_id=norm["account_id"],
+                            amount=norm["amount"],
+                            counterparty=norm["counterparty"],
+                            description=norm["description"],
+                            raw_json=norm["raw_json"],
+                        )
                         cur = conn.execute(
                             """
                             INSERT OR IGNORE INTO transactions
                                 (account_id, external_id, dedup_hash, booking_date, value_date,
-                                 amount, currency, counterparty, description, category_id, status, raw_json, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 amount, currency, counterparty, description, category_id, tx_type, status, raw_json, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 norm["account_id"],
@@ -587,6 +596,7 @@ class EnableBankingConnector:
                                 norm["counterparty"],
                                 norm["description"],
                                 cat_id,
+                                tx_type,
                                 norm["status"],
                                 norm["raw_json"],
                                 now,
@@ -606,9 +616,9 @@ class EnableBankingConnector:
 
         if total_imported > 0:
             try:
-                categorizer.classify_account_transfers(only_uncategorized=True)
+                tx_type_svc.recompute_all(only_missing=False)
             except Exception:
-                logger.exception("Erreur détection virements internes post-synchro")
+                logger.exception("Erreur recalcul tx_type post-synchro")
 
         if not errors:
             status = "success"

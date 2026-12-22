@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     counterparty TEXT DEFAULT '',
     description TEXT DEFAULT '',
     category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    tx_type TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'BOOK',
     notes TEXT DEFAULT '',
     is_demo INTEGER NOT NULL DEFAULT 0,
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE INDEX IF NOT EXISTS idx_tx_account_date ON transactions(account_id, booking_date DESC);
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(booking_date DESC);
 CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_id);
+CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(tx_type);
 
 CREATE TABLE IF NOT EXISTS securities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -330,6 +332,9 @@ class Database:
             tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
             if "notes" not in tx_cols:
                 conn.execute("ALTER TABLE transactions ADD COLUMN notes TEXT DEFAULT ''")
+            if "tx_type" not in tx_cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN tx_type TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(tx_type)")
             amz_cols = {r["name"] for r in conn.execute("PRAGMA table_info(amazon_orders)").fetchall()}
             if "asin" not in amz_cols:
                 conn.execute("ALTER TABLE amazon_orders ADD COLUMN asin TEXT DEFAULT ''")

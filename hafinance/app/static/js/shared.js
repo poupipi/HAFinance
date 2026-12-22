@@ -47,6 +47,7 @@ export const state = {
   txFilters: {
     account_id: "",
     category_ids: [],
+    tx_types: [],
     period: "",
     date_from: "",
     date_to: "",
@@ -106,6 +107,26 @@ export function setBanner(html) {
 
 export function accountTypeLabel(t) {
   return { checking: "Courant", savings: "Épargne", investment: "Bourse", loan: "Crédit" }[t] || t;
+}
+
+export const TX_TYPE_LIST = [
+  { key: "achat", label: "Achat / Dépense", short: "Achat", icon: "🛒", color: "#ef4444" },
+  { key: "entree", label: "Entrée / Revenu", short: "Entrée", icon: "💰", color: "#10b981" },
+  { key: "virement_interne", label: "Virement interne", short: "Virement", icon: "🔁", color: "#94a3b8" },
+  { key: "achat_actions", label: "Achat actions / ETF", short: "Achat titres", icon: "📈", color: "#22c55e" },
+  { key: "vente_actions", label: "Vente actions / ETF", short: "Vente titres", icon: "💹", color: "#14b8a6" },
+  { key: "remboursement_credit", label: "Remboursement crédit", short: "Crédit", icon: "🏠", color: "#f97316" },
+];
+
+export const TX_TYPE_META = Object.fromEntries(TX_TYPE_LIST.map((t) => [t.key, t]));
+
+export function txTypeBadgeHtml(txType, compact = false) {
+  const m = TX_TYPE_META[txType];
+  if (!m) return "";
+  const txt = compact ? `${m.icon} ${m.short}` : `${m.icon} ${m.label}`;
+  const pad = compact ? "1px 6px" : "2px 8px";
+  const fz = compact ? "0.69rem" : "0.75rem";
+  return `<span class="badge" title="Type automatique : ${esc(m.label)} (non modifiable)" style="background:${hexToRgba(m.color, 0.14)};border:1px solid ${hexToRgba(m.color, 0.42)};color:var(--text);padding:${pad};font-size:${fz};white-space:nowrap;">${esc(txt)}</span>`;
 }
 
 export function parseHexColor(hex) {

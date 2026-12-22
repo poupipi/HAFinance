@@ -124,7 +124,7 @@ class CashflowForecastService:
                 WHERE t.account_id IN ({ph})
                   AND t.amount > 0
                   AND t.booking_date >= ?
-                  AND COALESCE(c.kind, 'income') != 'transfer'
+                  AND NOT (t.tx_type IN ('virement_interne', 'vente_actions') OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'income') = 'transfer'))
                 ORDER BY t.booking_date ASC
                 """,
                 [*sorted(account_ids), cutoff],
@@ -209,7 +209,7 @@ class CashflowForecastService:
                 LEFT JOIN categories c ON t.category_id = c.id
                 WHERE t.account_id = ?
                   AND t.booking_date >= ?
-                  AND COALESCE(c.kind, 'expense') = 'transfer'
+                  AND (t.tx_type = 'virement_interne' OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'expense') = 'transfer'))
                   AND t.amount != 0
                 ORDER BY t.booking_date ASC
                 """,

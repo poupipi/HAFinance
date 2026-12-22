@@ -2916,26 +2916,25 @@ def test_recurring_income_bonus_asymmetric_tolerance(tmp_path: Path, monkeypatch
 
 
 def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Transfers between two registered checking/savings accounts -> 'Virements internes';
-    transfers from checking -> registered investment account (by IBAN or Depotnummer) -> 'Épargne & Investissement';
-    external accounts (spouse, loan) are NEVER misclassified as internal transfers."""
+    """Automatic system `tx_type` classifies all 6 transaction types strictly from account IBANs / metadata
+    without EVER overwriting user-customizable categories, supports filtering via /api/transactions?tx_types=...,
+    and drives Analytics transfer/investment exclusion independently of categories."""
     import json as _json
     import app.main as main_mod
-    from app.services.categorizer import CategorizerService
+    import app.routers as routers_mod
+    from app.services.tx_types import TransactionTypeService
 
     test_db = Database(tmp_path / "auto_transfers.db")
     test_db.init_db()
     monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(routers_mod, "_db_override", test_db, raising=False)
 
     with test_db.session() as conn:
         cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
-        transfer_cid = cats["Virements internes"]
-        inv_cid = cats["Épargne & Investissement"]
-        loan_cid = cats["Logement & Crédit"]
         inc_cid = cats["Salaire & Revenus"]
         uncat_cid = cats["Non catégorisé"]
 
-        # Two registered checking accounts + 1 investment (IBAN) + 1 investment (Depotnummer) + 1 loan account
+        # Two checking + 1 savings (ING Extra-Konto) + 2 investment (IBAN & Depotnummer) + 1 loan account
         acc_perso = conn.execute(
             "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
             "VALUES ('Compte Perso', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 2000, 1, '2026-01-01T00:00:00Z')"
@@ -2943,6 +2942,10 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
         acc_commun = conn.execute(
             "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
             "VALUES ('Compte Commun', 'DKB', 'checking', 'DE44500105175407324931', 'EUR', 4000, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        acc_extra = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('ING Extra-Konto', 'ING', 'savings', 'DE55500105175555111122', 'EUR', 1000, 1, '2026-01-01T00:00:00Z')"
         ).lastrowid
         conn.execute(
             "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
@@ -2957,64 +2960,95 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
             "VALUES ('ING Credit', 'ING', 'loan', 'DE12500105170648489890', 'EUR', -300000, 1, '2026-01-01T00:00:00Z')"
         )
 
-    # 1. Instant match_category_id checks (used during live Enable Banking sync)
-    cat_svc = CategorizerService(test_db)
-    # Perso -> Commun (both checking IBANs!) => Virements internes
+    # 1. Instant TransactionTypeService.classify_single checks
+    tt_svc = TransactionTypeService(test_db)
+    # Checking <-> Checking => virement_interne
     assert (
-        cat_svc.match_category_id(
-            "Compte Commun",
-            "PMNT ponctuel",
-            -175.0,
+        tt_svc.classify_single(
             account_id=acc_perso,
-            raw_json=_json.dumps(
-                {
-                    "debtor_account": {"iban": "DE89370400440532013000"},
-                    "creditor_account": {"iban": "DE44500105175407324931"},
-                }
-            ),
+            amount=-175.0,
+            counterparty="Compte Commun",
+            description="PMNT ponctuel",
+            raw_json=_json.dumps({"debtor_account": {"iban": "DE89370400440532013000"}, "creditor_account": {"iban": "DE44500105175407324931"}}),
         )
-        == transfer_cid
+        == "virement_interne"
     )
-    # Commun <- Perso (credit leg, both checking IBANs!) => Virements internes
+    # Checking -> Savings (Extra-Konto) & Savings -> Checking => virement_interne
     assert (
-        cat_svc.match_category_id(
-            "Perso",
-            "PMNT ponctuel",
-            175.0,
+        tt_svc.classify_single(
+            account_id=acc_perso,
+            amount=-500.0,
+            counterparty="ING Extra-Konto",
+            raw_json=_json.dumps({"creditor_account": {"iban": "DE55500105175555111122"}}),
+        )
+        == "virement_interne"
+    )
+    assert (
+        tt_svc.classify_single(
+            account_id=acc_extra,
+            amount=-200.0,
+            counterparty="DKB Perso",
+            raw_json=_json.dumps({"creditor_account": {"iban": "DE89370400440532013000"}}),
+        )
+        == "virement_interne"
+    )
+    # Extra-Konto -> Wertpapierkauf (posting_text!) => achat_actions
+    assert (
+        tt_svc.classify_single(
+            account_id=acc_extra,
+            amount=-300.0,
+            counterparty="ING",
+            description="ISIN IE00B4L5Y983",
+            raw_json=_json.dumps({"source": "ing_fints", "posting_text": "Wertpapierkauf"}),
+        )
+        == "achat_actions"
+    )
+    # Wertpapiergutschrift -> Extra-Konto => vente_actions
+    assert (
+        tt_svc.classify_single(
+            account_id=acc_extra,
+            amount=1200.0,
+            counterparty="ING",
+            description="Verkauf ETF",
+            raw_json=_json.dumps({"source": "ing_fints", "posting_text": "Wertpapiergutschrift"}),
+        )
+        == "vente_actions"
+    )
+    # Dividends / interest on Extra-Konto => entree (NOT vente_actions!)
+    assert (
+        tt_svc.classify_single(
+            account_id=acc_extra,
+            amount=18.50,
+            counterparty="ING",
+            description="Zinsabrechnung Q4",
+            raw_json=_json.dumps({"source": "ing_fints", "posting_text": "Zinsgutschrift"}),
+        )
+        == "entree"
+    )
+    # Checking -> Loan IBAN => remboursement_credit
+    assert (
+        tt_svc.classify_single(
             account_id=acc_commun,
-            raw_json=_json.dumps(
-                {
-                    "debtor_account": {"iban": "DE89370400440532013000"},
-                    "creditor_account": {"iban": "DE44500105175407324931"},
-                }
-            ),
+            amount=-2525.42,
+            counterparty="ING",
+            description="Virement mensuel",
+            raw_json=_json.dumps({"creditor_account": {"iban": "DE12500105170648489890"}}),
         )
-        == transfer_cid
+        == "remboursement_credit"
     )
-    # Perso -> Investment account by IBAN => Épargne & Investissement
+    # External debit => achat; external credit => entree
+    assert tt_svc.classify_single(account_id=acc_commun, amount=-45.0, counterparty="REWE", description="Courses") == "achat"
     assert (
-        cat_svc.match_category_id(
-            "SG Bourse",
-            "Alimentation CTO",
-            -500.0,
-            account_id=acc_perso,
-            raw_json=_json.dumps({"creditor_account": {"iban": "FR7630003012340001234567890"}}),
+        tt_svc.classify_single(
+            account_id=acc_commun,
+            amount=1200.0,
+            counterparty="Conjoint",
+            raw_json=_json.dumps({"debtor_account": {"iban": "DE99500105170000111222"}}),
         )
-        == inv_cid
-    )
-    # Perso -> Investment account by Depotnummer in description => Épargne & Investissement
-    assert (
-        cat_svc.match_category_id(
-            "ING Bank",
-            "Umbuchung Depot 8020999888",
-            -300.0,
-            account_id=acc_perso,
-        )
-        == inv_cid
+        == "entree"
     )
 
     with test_db.session() as conn:
-        # 2. Retroactive API /api/rules/detect-account-transfers across existing DB rows
         def add_tx(acc: int, dh: str, dt: str, amt: float, cp: str, desc: str, cid: int, raw: dict | None = None) -> int:
             return conn.execute(
                 "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, raw_json, status, created_at) "
@@ -3022,7 +3056,7 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
                 (acc, dh, dt, amt, cp, desc, cid, _json.dumps(raw) if raw else None),
             ).lastrowid
 
-        # Previously misclassified +3900€ on Commun (from Perso IBAN) -> must become Virements internes!
+        # +3900€ on Commun has custom income category (inc_cid) -> tx_type MUST be virement_interne, category MUST STAY inc_cid!
         tx_int_in = add_tx(
             acc_commun, "i1", "2026-11-30", 3900.0, "Perso", "PMNT", inc_cid,
             {"debtor_account": {"iban": "DE89370400440532013000"}, "creditor_account": {"iban": "DE44500105175407324931"}},
@@ -3031,20 +3065,24 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
             acc_perso, "i2", "2026-11-30", -3900.0, "Commun", "PMNT", uncat_cid,
             {"debtor_account": {"iban": "DE89370400440532013000"}, "creditor_account": {"iban": "DE44500105175407324931"}},
         )
-        # Legacy one-off transfer without IBAN -> mirror-pair fallback catches BOTH sides!
-        tx_mir_out = add_tx(acc_perso, "m1", "2026-10-12", -240.0, "Umbuchung", "Remboursement courses", uncat_cid)
-        tx_mir_in = add_tx(acc_commun, "m2", "2026-10-13", 240.0, "Perso", "Remboursement courses", inc_cid)
-        # Outgoing transfer to registered CTO IBAN -> must become Épargne & Investissement!
-        tx_inv = add_tx(
-            acc_perso, "b1", "2026-11-05", -600.0, "SG", "Virement CTO", uncat_cid,
-            {"creditor_account": {"iban": "FR7630003012340001234567890"}},
+        # Legacy one-off transfer without IBAN -> mirror-pair fallback sets tx_type=virement_interne without altering category!
+        tx_mir_out = add_tx(acc_perso, "m1", "2026-10-12", -240.0, "Umbuchung", "Remboursement", uncat_cid)
+        tx_mir_in = add_tx(acc_commun, "m2", "2026-10-13", 240.0, "Perso", "Remboursement", inc_cid)
+        # Securities purchase & sale on Extra-Konto
+        tx_buy_etf = add_tx(
+            acc_extra, "b1", "2026-11-05", -600.0, "ING", "ETF World", uncat_cid,
+            {"source": "ing_fints", "posting_text": "Wertpapierkauf"},
         )
-        # External spouse contribution (external IBAN NOT registered) -> MUST stay Salaire & Revenus!
+        tx_sell_etf = add_tx(
+            acc_extra, "b2", "2026-11-10", 800.0, "ING", "ETF World", uncat_cid,
+            {"source": "ing_fints", "posting_text": "Wertpapiergutschrift"},
+        )
+        # External spouse contribution (entree) + external supermarket purchase (achat) + loan repayment
         tx_ext = add_tx(
             acc_commun, "e1", "2026-11-28", 1200.0, "Conjoint", "Participation foyer", inc_cid,
             {"debtor_account": {"iban": "DE99500105170000111222"}},
         )
-        # Mortgage payment / Sondertilgung (uncategorized!) to registered LOAN account IBAN -> MUST become Logement & Crédit!
+        tx_shop = add_tx(acc_commun, "s1", "2026-11-15", -95.0, "REWE", "Courses", uncat_cid)
         tx_loan = add_tx(
             acc_commun, "l1", "2026-11-30", -2525.42, "ING", "Virement mensuel", uncat_cid,
             {"creditor_account": {"iban": "DE12500105170648489890"}},
@@ -3078,23 +3116,38 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
         loan2_reloaded = next(l for l in loans_now if l["id"] == loan_created["id"])
         assert loan2_reloaded["loan_iban"] == "DE77500105170000111122"
 
-        res = client.post("/api/rules/detect-account-transfers")
+        # Recompute types -> sets tx_type on all 9 rows, NEVER overwrites custom categories!
+        res = client.post("/api/transactions/recompute-types")
         assert res.status_code == 200
-        body = res.json()
-        assert body["internal_transfers_iban"] == 2
-        assert body["internal_transfers_mirror"] == 2
-        assert body["investment_transfers"] == 1
-        assert body["loan_transfers"] == 1
-        assert body["updated"] == 6
+        counts = res.json()["counts"]
+        assert counts["virement_interne"] == 4
+        assert counts["achat_actions"] == 1
+        assert counts["vente_actions"] == 1
+        assert counts["remboursement_credit"] == 1
+        assert counts["achat"] == 1
+        assert counts["entree"] == 1
 
-        assert client.get(f"/api/transactions/{tx_int_in}").json()["category_id"] == transfer_cid
-        assert client.get(f"/api/transactions/{tx_int_out}").json()["category_id"] == transfer_cid
-        assert client.get(f"/api/transactions/{tx_mir_out}").json()["category_id"] == transfer_cid
-        assert client.get(f"/api/transactions/{tx_mir_in}").json()["category_id"] == transfer_cid
-        assert client.get(f"/api/transactions/{tx_inv}").json()["category_id"] == inv_cid
-        assert client.get(f"/api/transactions/{tx_loan}").json()["category_id"] == loan_cid
-        # Protected: external spouse income untouched!
-        assert client.get(f"/api/transactions/{tx_ext}").json()["category_id"] == inc_cid
+        d_int_in = client.get(f"/api/transactions/{tx_int_in}").json()
+        assert d_int_in["tx_type"] == "virement_interne"
+        assert d_int_in["category_id"] == inc_cid  # Custom category 100% preserved!
+        assert client.get(f"/api/transactions/{tx_int_out}").json()["tx_type"] == "virement_interne"
+        assert client.get(f"/api/transactions/{tx_mir_out}").json()["tx_type"] == "virement_interne"
+        assert client.get(f"/api/transactions/{tx_mir_in}").json()["tx_type"] == "virement_interne"
+        assert client.get(f"/api/transactions/{tx_buy_etf}").json()["tx_type"] == "achat_actions"
+        assert client.get(f"/api/transactions/{tx_sell_etf}").json()["tx_type"] == "vente_actions"
+        assert client.get(f"/api/transactions/{tx_loan}").json()["tx_type"] == "remboursement_credit"
+        assert client.get(f"/api/transactions/{tx_shop}").json()["tx_type"] == "achat"
+        assert client.get(f"/api/transactions/{tx_ext}").json()["tx_type"] == "entree"
+
+        # Multi-type filter on GET /api/transactions?tx_types=...
+        r_flt = client.get("/api/transactions?tx_types=achat_actions,vente_actions").json()
+        assert r_flt["total"] == 2
+        assert {it["id"] for it in r_flt["items"]} == {tx_buy_etf, tx_sell_etf}
+
+        # Analytics excludes virement_interne by tx_type EVEN THOUGH tx_int_in has custom category inc_cid!
+        an_all = client.get("/api/analytics?period=all&exclude_transfers=true&exclude_investments=true").json()
+        assert an_all["summary"]["total_income"] == pytest.approx(1200.0)  # Only tx_ext (0 double counting of 3900€ or 800€ sale!)
+        assert an_all["summary"]["total_expenses"] == pytest.approx(2525.42 + 95.0)  # Only loan + REWE (0 internal or ETF buy!)
 
 
 def test_ing_fints_extra_konto_and_direkt_depot_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -3273,18 +3326,17 @@ def test_ing_fints_extra_konto_and_direkt_depot_sync(tmp_path: Path, monkeypatch
         assert r_s1["trades_added"] == 1
         assert r_s1["depots"][0]["account_id"] == depot_acc_id  # Routed to existing account by Depotnummer!
 
-        # Verify Extra-Konto transactions auto-categorized: DKB->Extra-Konto = Virements internes (credit leg),
-        # ETF buy = Épargne & Investissement, and outgoing DKB (checking) -> Extra-Konto (savings) debit = Épargne & Investissement!
+        # Verify Extra-Konto transactions get exact automatic tx_type:
+        # DKB->Extra-Konto = virement_interne, Wertpapierkauf = achat_actions!
         extra_id = r_s1["cash_accounts"][0]["account_id"]
         extra_txs = client.get(f"/api/transactions?account_id={extra_id}").json()["items"]
         tx_in = next(t for t in extra_txs if t["amount"] > 0)
         tx_buy = next(t for t in extra_txs if t["amount"] < 0)
-        assert tx_in["category_id"] == transfer_cid
-        assert tx_buy["category_id"] == inv_cid
+        assert tx_in["tx_type"] == "virement_interne"
+        assert tx_buy["tx_type"] == "achat_actions"
 
-        # Outgoing checking (DKB) -> savings (ING Extra-Konto) debit MUST classify as Épargne & Investissement!
-        from app.services.categorizer import CategorizerService as _CatSvc
-
+        # Outgoing checking (DKB) -> savings (ING Extra-Konto) debit is tx_type='virement_interne'
+        # (categories remain user-customizable and untouched by recompute-types!)
         with test_db.session() as conn:
             dkb_id = conn.execute("SELECT id FROM accounts WHERE name = 'DKB Perso'").fetchone()["id"]
             uncat_cid = cats["Non catégorisé"]
@@ -3294,21 +3346,12 @@ def test_ing_fints_extra_konto_and_direkt_depot_sync(tmp_path: Path, monkeypatch
                 (dkb_id, uncat_cid, '{"creditor_account":{"iban":"DE55500105175555111122"}}'),
             ).lastrowid
 
-        assert (
-            _CatSvc(test_db).match_category_id(
-                "ING Extra-Konto",
-                "Epargne mensuelle",
-                -500.0,
-                account_id=dkb_id,
-                raw_json='{"creditor_account":{"iban":"DE55500105175555111122"}}',
-            )
-            == inv_cid
-        )
-        det_tr = client.post("/api/rules/detect-account-transfers").json()
-        assert det_tr["investment_transfers"] == 1
-        assert client.get(f"/api/transactions/{dkb_to_extra_tx}").json()["category_id"] == inv_cid
-        # Credit leg on Extra-Konto stays Virements internes (no artificial income inflation!)
-        assert client.get(f"/api/transactions/{tx_in['id']}").json()["category_id"] == transfer_cid
+        det_tr = client.post("/api/transactions/recompute-types").json()
+        assert det_tr["counts"]["virement_interne"] == 2
+        assert det_tr["counts"]["achat_actions"] == 1
+        d_dkb_ex = client.get(f"/api/transactions/{dkb_to_extra_tx}").json()
+        assert d_dkb_ex["tx_type"] == "virement_interne"
+        assert d_dkb_ex["category_id"] == uncat_cid  # User category never overwritten!
 
         pf1 = client.get(f"/api/investments/portfolio?account_id={depot_acc_id}").json()
         assert len(pf1["holdings"]) == 1

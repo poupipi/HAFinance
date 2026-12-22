@@ -332,7 +332,7 @@ class RecurringService:
             JOIN accounts a ON t.account_id = a.id
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.amount < 0
-              AND COALESCE(c.kind, 'expense') != 'transfer'
+              AND NOT (t.tx_type = 'virement_interne' OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'expense') = 'transfer'))
         """
         params: list[Any] = []
         if since_date:
@@ -352,7 +352,7 @@ class RecurringService:
             JOIN accounts a ON t.account_id = a.id
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.amount > 0
-              AND COALESCE(c.kind, 'income') != 'transfer'
+              AND NOT (t.tx_type = 'virement_interne' OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'income') = 'transfer'))
         """
         params: list[Any] = []
         if since_date:
@@ -796,7 +796,7 @@ class RecurringService:
                         FROM transactions t
                         LEFT JOIN categories c ON t.category_id = c.id
                         WHERE t.amount > 0
-                          AND COALESCE(c.kind, 'expense') != 'transfer'
+                          AND NOT (t.tx_type = 'virement_interne' OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'expense') = 'transfer'))
                         """
                     ).fetchall()
                 ]
@@ -868,7 +868,7 @@ class RecurringService:
             cat_kind = tx.get("category_kind") or tx.get("cat_kind") or "expense"
             cat_name = tx.get("category_name") or tx.get("cat_name") or ""
 
-            if cat_kind == "transfer":
+            if tx.get("tx_type") == "virement_interne" or (not tx.get("tx_type") and cat_kind == "transfer"):
                 continue
 
             raw_json_val = tx["raw_json"] if "raw_json" in tx else raw_json_by_id.get(int(tid), "")

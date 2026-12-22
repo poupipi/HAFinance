@@ -155,9 +155,9 @@ def get_analytics(
         base_clauses.append("t.account_id = ?")
         base_params.append(account_id)
     if exclude_transfers:
-        base_clauses.append("COALESCE(c.kind, 'expense') != 'transfer'")
+        base_clauses.append("NOT (t.tx_type = 'virement_interne' OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'expense') = 'transfer'))")
     if exclude_investments:
-        base_clauses.append("COALESCE(c.kind, 'expense') != 'investment'")
+        base_clauses.append("NOT (t.tx_type IN ('achat_actions', 'vente_actions') OR (COALESCE(t.tx_type, '') = '' AND COALESCE(c.kind, 'expense') = 'investment'))")
 
     clauses = list(base_clauses)
     params = list(base_params)

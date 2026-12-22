@@ -36,6 +36,7 @@ from app.services.interest_rates import InterestRateService
 from app.services.loan_engine import LoanService
 from app.services.market_prices import MarketPriceService
 from app.services.recurring import RecurringService
+from app.services.tx_types import TX_TYPE_VALUES, TransactionTypeService
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -164,6 +165,10 @@ def scheduled_market_sync() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    try:
+        TransactionTypeService(db).recompute_all(only_missing=True)
+    except Exception as exc:
+        logger.warning("Erreur calcul initial tx_type: %s", exc)
     _publish_ha_sensors(_compute_summary_numbers())
     if not scheduler.running:
         scheduler.add_job(
@@ -574,6 +579,11 @@ def patch_account(account_id: int, payload: AccountPatch) -> dict[str, Any]:
                 (new_name, new_iban, account_id),
             )
         row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    if "iban" in data:
+        try:
+            TransactionTypeService(db).recompute_all(only_missing=False)
+        except Exception as exc:
+            logger.warning("Erreur recalcul tx_type après mise à jour IBAN: %s", exc)
     return dict(row)
 
 
@@ -591,6 +601,8 @@ def list_transactions(
     account_id: int | None = None,
     category_id: int | None = None,
     category_ids: str | None = None,
+    tx_type: str | None = None,
+    tx_types: str | None = None,
     month: str | None = None,
     period: str | None = None,
     date_from: str | None = None,
@@ -633,6 +645,21 @@ def list_transactions(
             params.extend(non_zero)
         elif include_null:
             clauses.append("t.category_id IS NULL")
+
+    parsed_tx_types: list[str] = []
+    if tx_types:
+        for tok in str(tx_types).split(","):
+            t_clean = tok.strip().lower()
+            if t_clean in TX_TYPE_VALUES and t_clean not in parsed_tx_types:
+                parsed_tx_types.append(t_clean)
+    elif tx_type:
+        t_clean = str(tx_type).strip().lower()
+        if t_clean in TX_TYPE_VALUES:
+            parsed_tx_types.append(t_clean)
+    if parsed_tx_types:
+        ph_t = ",".join("?" for _ in parsed_tx_types)
+        clauses.append(f"t.tx_type IN ({ph_t})")
+        params.extend(parsed_tx_types)
 
     df = (date_from or "").strip()[:10]
     dt = (date_to or "").strip()[:10]
@@ -717,7 +744,8 @@ def list_transactions(
                 SELECT
                     t.id, t.account_id, a.name AS account_name, a.institution,
                     t.booking_date, t.value_date, t.amount, t.currency,
-                    t.counterparty, t.description, COALESCE(t.notes, '') AS notes, t.status,
+                    t.counterparty, t.description, COALESCE(t.notes, '') AS notes,
+                    COALESCE(t.tx_type, '') AS tx_type, t.status,
                     t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
                     COALESCE(c.color, '#64748b') AS category_color,
                     COALESCE(c.kind, 'expense') AS category_kind
@@ -808,6 +836,8 @@ def export_transactions_csv(
     account_id: int | None = None,
     category_id: int | None = None,
     category_ids: str | None = None,
+    tx_type: str | None = None,
+    tx_types: str | None = None,
     month: str | None = None,
     period: str | None = None,
     date_from: str | None = None,
@@ -827,6 +857,8 @@ def export_transactions_csv(
         account_id=account_id,
         category_id=category_id,
         category_ids=category_ids,
+        tx_type=tx_type,
+        tx_types=tx_types,
         month=month,
         period=period,
         date_from=date_from,
@@ -862,6 +894,7 @@ def export_transactions_csv(
         "libelle",
         "montant",
         "devise",
+        "type",
         "categorie",
         "cout_fixe",
         "abonnement",
@@ -881,6 +914,7 @@ def export_transactions_csv(
             t["description"],
             f"{float(t['amount']):.2f}".replace(".", ","),
             t["currency"],
+            t.get("tx_type") or "",
             t["category_name"],
             "Oui" if t.get("is_fixed") else "Non",
             t.get("recurring_name") or "",
@@ -901,6 +935,8 @@ def export_transactions_anonymized_csv(
     account_id: int | None = None,
     category_id: int | None = None,
     category_ids: str | None = None,
+    tx_type: str | None = None,
+    tx_types: str | None = None,
     month: str | None = None,
     period: str | None = None,
     date_from: str | None = None,
@@ -920,6 +956,8 @@ def export_transactions_anonymized_csv(
         account_id=account_id,
         category_id=category_id,
         category_ids=category_ids,
+        tx_type=tx_type,
+        tx_types=tx_types,
         month=month,
         period=period,
         date_from=date_from,
@@ -1174,6 +1212,7 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
                 t.external_id, t.dedup_hash, t.booking_date, t.value_date,
                 t.amount, t.currency, t.counterparty, t.description,
                 COALESCE(t.notes, '') AS notes,
+                COALESCE(t.tx_type, '') AS tx_type,
                 t.status, t.is_demo, t.raw_json, t.created_at,
                 t.category_id, COALESCE(c.name, 'Non catégorisé') AS category_name,
                 COALESCE(c.color, '#64748b') AS category_color,
@@ -1700,11 +1739,16 @@ def apply_rules(only_uncategorized: bool = True) -> dict[str, Any]:
     return {"updated": updated}
 
 
+@app.post("/api/transactions/recompute-types")
+def recompute_transaction_types() -> dict[str, Any]:
+    """Recompute automatic system `tx_type` for all transactions without modifying user categories."""
+    return TransactionTypeService(db).recompute_all(only_missing=False)
+
+
 @app.post("/api/rules/detect-account-transfers")
 def detect_account_transfers(only_uncategorized: bool = False) -> dict[str, Any]:
-    """Detect & classify internal transfers between registered checking/savings accounts
-    and outgoing transfers to registered investment accounts."""
-    return CategorizerService(db).classify_account_transfers(only_uncategorized=only_uncategorized)
+    """Recompute automatic system `tx_type` across all transactions (categories stay untouched)."""
+    return TransactionTypeService(db).recompute_all(only_missing=only_uncategorized)
 
 
 @app.post("/api/rules/learn-from-history")
@@ -1862,6 +1906,7 @@ def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str
 
     txs = parse_bank_csv(raw)
     categorizer = CategorizerService(db)
+    tx_type_svc = TransactionTypeService(db)
     imported = 0
     skipped = 0
     now = utc_now_iso()
@@ -1882,12 +1927,18 @@ def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str
                 tx["amount"],
                 account_id=account_id,
             )
+            tx_type = tx_type_svc.classify_single(
+                account_id=account_id,
+                amount=tx["amount"],
+                counterparty=tx["counterparty"],
+                description=tx["description"],
+            )
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO transactions
                     (account_id, dedup_hash, booking_date, value_date, amount, currency,
-                     counterparty, description, category_id, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?)
+                     counterparty, description, category_id, tx_type, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?)
                 """,
                 (
                     account_id,
@@ -1899,6 +1950,7 @@ def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str
                     tx["counterparty"],
                     tx["description"],
                     cat_id,
+                    tx_type,
                     now,
                 ),
             )
@@ -1908,7 +1960,7 @@ def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str
                 skipped += 1
 
     if imported > 0:
-        categorizer.classify_account_transfers(only_uncategorized=True)
+        tx_type_svc.recompute_all(only_missing=False)
 
     db.log_sync_run(
         source="bank_csv",
@@ -1937,6 +1989,7 @@ def _process_finanzguru_xlsx_bytes(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     categorizer = CategorizerService(db)
+    tx_type_svc = TransactionTypeService(db)
     imported = 0
     skipped = 0
     accounts_created = 0
@@ -2009,19 +2062,11 @@ def _process_finanzguru_xlsx_bytes(
                 skipped += 1
                 continue
 
-            cat_id = categorizer.match_account_transfer_only(
-                target_account_id,
-                tx["counterparty"],
-                tx["description"],
-                tx["amount"],
-                counterparty_iban=tx.get("counterparty_iban"),
+            cat_id = (
+                cat_name_to_id.get(tx["mapped_category"])
+                if tx["mapped_category"]
+                else None
             )
-            if not cat_id:
-                cat_id = (
-                    cat_name_to_id.get(tx["mapped_category"])
-                    if tx["mapped_category"]
-                    else None
-                )
             if not cat_id:
                 cat_id = categorizer.match_category_id(
                     tx["counterparty"],
@@ -2030,6 +2075,13 @@ def _process_finanzguru_xlsx_bytes(
                     account_id=target_account_id,
                     counterparty_iban=tx.get("counterparty_iban"),
                 )
+            tx_type = tx_type_svc.classify_single(
+                account_id=target_account_id,
+                amount=tx["amount"],
+                counterparty=tx["counterparty"],
+                description=tx["description"],
+                counterparty_iban=tx.get("counterparty_iban"),
+            )
 
             h = make_hash(
                 "fg_xlsx",
@@ -2057,8 +2109,8 @@ def _process_finanzguru_xlsx_bytes(
                 """
                 INSERT OR IGNORE INTO transactions
                     (account_id, dedup_hash, booking_date, value_date, amount, currency,
-                     counterparty, description, category_id, status, raw_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?, ?)
+                     counterparty, description, category_id, tx_type, status, raw_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?, ?)
                 """,
                 (
                     target_account_id,
@@ -2070,6 +2122,7 @@ def _process_finanzguru_xlsx_bytes(
                     tx["counterparty"],
                     tx["description"],
                     cat_id,
+                    tx_type,
                     _json.dumps(
                         {
                             "source": "finanzguru_xlsx",
@@ -2096,7 +2149,7 @@ def _process_finanzguru_xlsx_bytes(
                 skipped += 1
 
     if imported > 0:
-        categorizer.classify_account_transfers(only_uncategorized=True)
+        tx_type_svc.recompute_all(only_missing=False)
 
     msg = f"{imported} opération(s) Finanzguru importée(s), {skipped} doublon(s)"
     if accounts_created:

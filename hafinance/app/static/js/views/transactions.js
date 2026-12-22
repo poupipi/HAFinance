@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { fmtDate, fmtEur, fmtMonth, renderDonutChart } from "../charts.js";
-import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
+import { TX_TYPE_LIST, TX_TYPE_META, accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast, txTypeBadgeHtml } from "../shared.js";
 import { openTransactionModal } from "./tx_modal.js";
 import { openCreateRecurringModal } from "./recurring_modal.js";
 
@@ -54,6 +54,29 @@ export async function renderTransactions() {
   const selectedCatSet = new Set(selectedCatIds);
   const selectedCats = selectedCatIds.map((id) => catById.get(id)).filter(Boolean);
 
+  const selectedTxTypes = (state.txFilters.tx_types || []).filter((k) => Boolean(TX_TYPE_META[k]));
+  const selectedTxTypeSet = new Set(selectedTxTypes);
+  const multiTypeOptsHtml = TX_TYPE_LIST.map((tm) => {
+    const checked = selectedTxTypeSet.has(tm.key);
+    return `
+      <label class="multi-cat-opt" style="${checked ? `background:${hexToRgba(tm.color, 0.16)};` : ""}">
+        <input type="checkbox" class="tx-type-multi-chk" value="${tm.key}" ${checked ? "checked" : ""} />
+        <span>${tm.icon}</span>
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(tm.label)}</span>
+      </label>`;
+  }).join("");
+  let multiTypeTriggerHtml = `<span>Tous les types</span>`;
+  if (selectedTxTypes.length === 1) {
+    const tm = TX_TYPE_META[selectedTxTypes[0]];
+    multiTypeTriggerHtml = `<span style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${tm.icon} <strong>${esc(tm.short)}</strong></span>`;
+  } else if (selectedTxTypes.length > 1) {
+    const icons = selectedTxTypes
+      .slice(0, 3)
+      .map((k) => TX_TYPE_META[k].icon)
+      .join("");
+    multiTypeTriggerHtml = `<span style="display:inline-flex;align-items:center;gap:5px;">${icons} <strong>${selectedTxTypes.length} types</strong></span>`;
+  }
+
   const catGroupsSpec = [
     ["expense", "Dépenses"],
     ["income", "Revenus"],
@@ -101,6 +124,14 @@ export async function renderTransactions() {
       <span class="filter-chip">
         📅 ${esc(dfLbl)} → ${esc(dtLbl)}
         <button type="button" id="btn-clear-date-range" title="Retirer la plage de dates">×</button>
+      </span>`);
+  }
+  for (const tk of selectedTxTypes) {
+    const tm = TX_TYPE_META[tk];
+    activeChips.push(`
+      <span class="filter-chip" style="background:${hexToRgba(tm.color, 0.14)};border-color:${hexToRgba(tm.color, 0.45)};">
+        ${tm.icon} ${esc(tm.label)}
+        <button type="button" class="btn-rm-type-chip" data-tx-type="${esc(tk)}" title="Retirer ce type">×</button>
       </span>`);
   }
   for (const c of selectedCats) {
@@ -161,8 +192,11 @@ export async function renderTransactions() {
             <div class="muted" style="font-size:0.77rem;max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.description)}</div>
             ${t.notes ? `<div style="font-size:0.75rem;color:var(--primary, #60a5fa);margin-top:2px;max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(t.notes)}">📝 ${esc(t.notes)}</div>` : ""}
           </td>
-          <td style="width:205px;">
-            <div class="muted" style="font-size:0.73rem;margin-bottom:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:195px;">${esc(t.account_name)}</div>
+          <td style="width:215px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:3px;">
+              <span class="muted" style="font-size:0.73rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:125px;" title="${esc(t.account_name)}">${esc(t.account_name)}</span>
+              ${txTypeBadgeHtml(t.tx_type, true)}
+            </div>
             <select class="tx-cat-select" data-tx-id="${t.id}" style="width:100%;min-width:165px;padding:4px 7px;font-size:0.8rem;${categorySelectStyle(rowCat)}">
               ${selectOpts}
             </select>
@@ -388,6 +422,19 @@ export async function renderTransactions() {
           <div class="date-range-panel hidden" id="tx-date-range-panel"></div>
         </div>
         <select id="tx-acc-filter"><option value="">Tous les comptes</option>${accOpts}</select>
+        <div class="multi-cat-wrap" id="tx-type-multi-wrap">
+          <button type="button" class="multi-cat-trigger" id="tx-type-multi-btn" title="${selectedTxTypes.length ? esc(selectedTxTypes.map((k) => TX_TYPE_META[k].label).join(", ")) : "Filtrer par type automatique (Virement interne, Achat, Entrée, Actions, Crédit)"}">
+            ${multiTypeTriggerHtml}
+            <span style="opacity:0.7;font-size:0.75rem;">▾</span>
+          </button>
+          <div class="multi-cat-panel hidden" id="tx-type-multi-panel">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:2px 4px 8px;border-bottom:1px solid var(--border);margin-bottom:4px;">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-type-multi-clear" style="padding:3px 8px;font-size:0.75rem;">Tout décocher</button>
+              <button type="button" class="btn btn-sm" id="btn-type-multi-apply" style="padding:3px 10px;font-size:0.75rem;">✓ Appliquer</button>
+            </div>
+            ${multiTypeOptsHtml}
+          </div>
+        </div>
         <div class="multi-cat-wrap" id="tx-cat-multi-wrap">
           <button type="button" class="multi-cat-trigger" id="tx-cat-multi-btn" style="${multiCatTriggerStyle}" title="${selectedCats.length ? esc(selectedCats.map((c) => c.name).join(", ")) : "Choisir une ou plusieurs catégories"}">
             ${multiCatTriggerHtml}
@@ -449,6 +496,8 @@ export async function renderTransactions() {
 
   const readCheckedCategories = () =>
     Array.from(document.querySelectorAll(".tx-cat-multi-chk:checked")).map((chk) => chk.value);
+  const readCheckedTxTypes = () =>
+    Array.from(document.querySelectorAll(".tx-type-multi-chk:checked")).map((chk) => chk.value);
 
   const applyFilter = (source = "") => {
     state.txFilters.search = document.getElementById("tx-search").value;
@@ -468,6 +517,7 @@ export async function renderTransactions() {
     }
     state.txFilters.account_id = document.getElementById("tx-acc-filter").value;
     state.txFilters.category_ids = readCheckedCategories();
+    state.txFilters.tx_types = readCheckedTxTypes();
     state.txFilters.direction = document.getElementById("tx-dir-filter").value;
     state.txFilters.fixed_filter = document.getElementById("tx-fixed-filter").value;
     state.txFilters.amazon_filter = document.getElementById("tx-amazon-filter").value;
@@ -480,7 +530,7 @@ export async function renderTransactions() {
   document.getElementById("btn-tx-filter")?.addEventListener("click", () => applyFilter());
   document.getElementById("btn-tx-reset")?.addEventListener("click", () => {
     state.txFilters = {
-      account_id: "", category_ids: [], period: "", date_from: "", date_to: "", search: "",
+      account_id: "", category_ids: [], tx_types: [], period: "", date_from: "", date_to: "", search: "",
       direction: "", fixed_filter: "all", amazon_filter: "all", min_amount: "", max_amount: "", sort: "date_desc", limit: 100, offset: 0,
     };
     renderTransactions();
@@ -630,7 +680,11 @@ export async function renderTransactions() {
   });
   drPanel?.addEventListener("click", (e) => e.stopPropagation());
 
-  // Multi-category dropdown toggle & click-outside auto-apply
+  // Multi-type & multi-category dropdown toggles & click-outside auto-apply
+  const mtWrap = document.getElementById("tx-type-multi-wrap");
+  const mtPanel = document.getElementById("tx-type-multi-panel");
+  const mtBtn = document.getElementById("tx-type-multi-btn");
+  let mtDirty = false;
   const mcWrap = document.getElementById("tx-cat-multi-wrap");
   const mcPanel = document.getElementById("tx-cat-multi-panel");
   const mcBtn = document.getElementById("tx-cat-multi-btn");
@@ -638,9 +692,35 @@ export async function renderTransactions() {
   if (window._hfMultiCatOutsideHandler) {
     document.removeEventListener("click", window._hfMultiCatOutsideHandler);
   }
+  mtBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    drPanel?.classList.add("hidden");
+    mcPanel?.classList.add("hidden");
+    const willClose = !mtPanel.classList.contains("hidden");
+    mtPanel.classList.toggle("hidden");
+    if (willClose && mtDirty) applyFilter();
+  });
+  mtPanel?.addEventListener("click", (e) => e.stopPropagation());
+  mtPanel?.querySelectorAll(".tx-type-multi-chk").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      mtDirty = true;
+    });
+  });
+  document.getElementById("btn-type-multi-clear")?.addEventListener("click", () => {
+    mtPanel?.querySelectorAll(".tx-type-multi-chk").forEach((chk) => {
+      chk.checked = false;
+    });
+    mtDirty = true;
+    applyFilter();
+  });
+  document.getElementById("btn-type-multi-apply")?.addEventListener("click", () => {
+    mtPanel?.classList.add("hidden");
+    applyFilter();
+  });
   mcBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
     drPanel?.classList.add("hidden");
+    mtPanel?.classList.add("hidden");
     const willClose = !mcPanel.classList.contains("hidden");
     mcPanel.classList.toggle("hidden");
     if (willClose && mcDirty) applyFilter();
@@ -666,12 +746,25 @@ export async function renderTransactions() {
     if (drWrap && !drWrap.contains(e.target) && drPanel && !drPanel.classList.contains("hidden")) {
       drPanel.classList.add("hidden");
     }
+    if (mtWrap && !mtWrap.contains(e.target) && mtPanel && !mtPanel.classList.contains("hidden")) {
+      mtPanel.classList.add("hidden");
+      if (mtDirty) applyFilter();
+    }
     if (mcWrap && !mcWrap.contains(e.target) && mcPanel && !mcPanel.classList.contains("hidden")) {
       mcPanel.classList.add("hidden");
       if (mcDirty) applyFilter();
     }
   };
   document.addEventListener("click", window._hfMultiCatOutsideHandler);
+
+  document.querySelectorAll(".btn-rm-type-chip").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const rmType = String(btn.dataset.txType);
+      state.txFilters.tx_types = (state.txFilters.tx_types || []).filter((k) => k !== rmType);
+      state.txFilters.offset = 0;
+      renderTransactions();
+    })
+  );
 
   document.getElementById("btn-clear-date-range")?.addEventListener("click", () => {
     state.txFilters.date_from = "";

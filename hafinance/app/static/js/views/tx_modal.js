@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { fmtDate, fmtDateTime, fmtEur } from "../charts.js";
-import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
+import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast, txTypeBadgeHtml } from "../shared.js";
 
 export function flattenRawFields(obj, prefix = "", out = []) {
   if (!obj || typeof obj !== "object") return out;
@@ -195,6 +195,7 @@ export async function openTransactionModal(txId) {
         <div style="min-width:0;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <h3 style="margin:0;font-size:1.08rem;word-break:break-word;">${esc(tx.counterparty || "Transaction sans tiers")}</h3>
+            ${txTypeBadgeHtml(tx.tx_type, false)}
             ${srcBadge}
             <span class="badge">${esc(tx.status || "BOOK")}</span>
             ${tx.is_fixed ? `<span class="badge badge-savings">🔁 Fixe</span>` : `<span class="badge">⚡ Variable</span>`}
@@ -241,7 +242,11 @@ export async function openTransactionModal(txId) {
             <div class="detail-value">${esc(fmtDate(tx.booking_date))} ${tx.value_date && tx.value_date !== tx.booking_date ? `<span class="muted">(valeur : ${esc(fmtDate(tx.value_date))})</span>` : ""}</div>
           </div>
           <div class="detail-item">
-            <div class="detail-label">Catégorie</div>
+            <div class="detail-label">Type système (automatique, lecture seule)</div>
+            <div class="detail-value">${txTypeBadgeHtml(tx.tx_type, false) || `<span class="muted">—</span>`}</div>
+          </div>
+          <div class="detail-item">
+            <div class="detail-label">Catégorie (personnalisable)</div>
             <div class="detail-value" style="display:flex;flex-direction:column;gap:6px;">
               <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;${categorySelectStyle(modalCat)}">${catOpts}</select>
               <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-create-rule" style="align-self:flex-start;padding:3px 8px;font-size:0.76rem;" title="Créer une règle automatique pour classer ce tiers et les futurs achats similaires">

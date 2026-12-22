@@ -29,6 +29,7 @@ from app.database import Database, db as default_db, make_hash, utc_now_iso
 from app.importers.ing_depot_csv import ETF_KEYWORDS, _find_account_by_depot_number
 from app.services.categorizer import CategorizerService
 from app.services.market_prices import MarketPriceService
+from app.services.tx_types import TransactionTypeService
 
 logger = logging.getLogger(__name__)
 
@@ -886,6 +887,7 @@ class IngFinTSConnector:
                 account_id = int(cur.lastrowid)
                 categorizer.invalidate_cache()
 
+            tx_type_svc = TransactionTypeService(self.db)
             imported = 0
             skipped = 0
             for raw_tx in raw_transactions or []:
@@ -900,12 +902,20 @@ class IngFinTSConnector:
                     raw_json=norm["raw_json"],
                     counterparty_iban=norm["counterparty_iban"],
                 )
+                tx_type = tx_type_svc.classify_single(
+                    account_id=account_id,
+                    amount=norm["amount"],
+                    counterparty=norm["counterparty"],
+                    description=norm["description"],
+                    raw_json=norm["raw_json"],
+                    counterparty_iban=norm["counterparty_iban"],
+                )
                 cur_tx = conn.execute(
                     """
                     INSERT OR IGNORE INTO transactions
                         (account_id, dedup_hash, booking_date, value_date, amount, currency,
-                         counterparty, description, category_id, status, raw_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?, ?)
+                         counterparty, description, category_id, tx_type, status, raw_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BOOK', ?, ?)
                     """,
                     (
                         account_id,
@@ -917,6 +927,7 @@ class IngFinTSConnector:
                         norm["counterparty"],
                         norm["description"],
                         cat_id,
+                        tx_type,
                         norm["raw_json"],
                         now,
                     ),
@@ -1021,9 +1032,9 @@ class IngFinTSConnector:
 
         if total_tx_imported > 0:
             try:
-                categorizer.classify_account_transfers(only_uncategorized=True)
+                TransactionTypeService(self.db).recompute_all(only_missing=False)
             except Exception:
-                logger.exception("Erreur classification virements post-ING FinTS")
+                logger.exception("Erreur recalcul tx_type post-ING FinTS")
 
         if depot_results:
             try:

@@ -445,12 +445,9 @@ class CategorizerService:
         cp_fold = _fold(cp)
         desc_fold = _fold(desc)
 
-        # 0. Exact own-account transfer detection (checking<->checking IBANs & checking->investment)
-        acc_tr_cid, _ = self._match_account_transfer(
-            account_id, cp, desc, amount, raw_json, counterparty_iban, ctx
-        )
-        if acc_tr_cid is not None:
-            return acc_tr_cid
+        # Note: Automatic system `tx_type` (virement_interne / achat_actions / vente_actions /
+        # remboursement_credit / achat / entree) is strictly managed by TransactionTypeService
+        # and intentionally decoupled from user-customizable categories!
 
         # 1. Sign- & description-aware structural bank signatures
         struct_cid = self._match_structural(cp_fold, desc_fold, amount, cats_by_lower)

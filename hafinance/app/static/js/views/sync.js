@@ -574,7 +574,7 @@ export async function renderSync() {
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h3>Règles de catégorisation auto (${rules.length})</h3>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="btn btn-sm" id="btn-detect-transfers" title="Classer automatiquement : courant ↔ courant (Virements internes), courant → épargne ou bourse (Épargne & Investissement), et courant → crédit (Logement & Crédit)">🔁 Virements, Épargne & Crédit</button>
+            <button class="btn btn-sm" id="btn-detect-transfers" title="Recalculer le type automatique (Virement interne, Achat/Vente actions, Remboursement crédit, Achat, Entrée) sur tout l'historique sans toucher à tes catégories">🔁 Recalculer les types auto</button>
             <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
             <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
           </div>
@@ -1482,15 +1482,12 @@ export async function renderSync() {
 
   document.getElementById("btn-detect-transfers")?.addEventListener("click", async () => {
     try {
-      const res = await api.detectAccountTransfers();
-      if (res.updated > 0) {
-        toast(
-          `${res.updated} opération(s) classée(s) : ${res.internal_transfers} virement(s) interne(s), ${res.investment_transfers} Bourse, ${res.loan_transfers || 0} Crédit immobilier !`,
-          "success"
-        );
-      } else {
-        toast("Tous les virements (internes, bourse et crédit immobilier) sont déjà correctement classés.", "info");
-      }
+      const res = await api.recomputeTxTypes();
+      const c = res.counts || {};
+      toast(
+        `Types recalculés (${res.updated} mis à jour, 0 catégorie modifiée) : ${c.virement_interne || 0} virements internes, ${c.achat_actions || 0} achats titres, ${c.vente_actions || 0} ventes titres, ${c.remboursement_credit || 0} crédit.`,
+        "success"
+      );
       renderSync();
     } catch (err) {
       toast(err.message, "error");

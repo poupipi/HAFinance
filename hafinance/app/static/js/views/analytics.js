@@ -306,9 +306,9 @@ export async function renderAnalytics() {
           <input type="checkbox" id="an-ex-transfers" ${f.exclude_transfers ? "checked" : ""} style="width:auto;" />
           Exclure virements internes
         </label>
-        <label style="display:flex;align-items:center;gap:7px;font-size:0.84rem;cursor:pointer;">
+        <label style="display:flex;align-items:center;gap:7px;font-size:0.84rem;cursor:pointer;" title="Filtre automatiquement sur le type système 'achat_actions / vente_actions' (indépendant de tes catégories)">
           <input type="checkbox" id="an-ex-investments" ${f.exclude_investments ? "checked" : ""} style="width:auto;" />
-          Exclure épargne / investissements
+          Exclure achats / ventes d'actions
         </label>
       </div>
       ${anRangeChipHtml}
