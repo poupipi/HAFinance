@@ -775,6 +775,10 @@ body.light .loan-tx-row.is-highlighted {
   transform: rotate(-90deg);
 }
 
+.filters-bar > .period-nav-group,
+.filters-bar > .period-range-badge {
+  flex: 0 0 auto;
+}
 .period-nav-group {
   display: inline-flex;
   align-items: stretch;
@@ -783,14 +787,16 @@ body.light .loan-tx-row.is-highlighted {
   background: var(--bg);
   overflow: hidden;
   flex-shrink: 0;
+  max-width: 100%;
 }
 .period-nav-group .period-nav-btn {
+  flex: 0 0 auto;
   border: none;
   border-radius: 0;
   background: transparent;
   color: var(--text);
   padding: 0 11px;
-  min-width: 34px;
+  min-width: 36px;
   font-size: 0.85rem;
   font-weight: 700;
   cursor: pointer;
@@ -804,7 +810,7 @@ body.light .loan-tx-row.is-highlighted {
   color: var(--primary);
 }
 .period-nav-group .period-nav-btn:disabled {
-  opacity: 0.32;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 .period-nav-group select {
@@ -813,8 +819,9 @@ body.light .loan-tx-row.is-highlighted {
   border-right: 1px solid var(--border);
   border-radius: 0;
   background: transparent;
+  flex: 1 1 auto;
   width: auto;
-  min-width: 155px;
+  min-width: 125px;
   padding: 8px 10px;
 }
 .period-nav-group select:focus {
