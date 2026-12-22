@@ -691,11 +691,13 @@ class AmazonImapConnector:
             + ").",
         }
 
-    def sync_orders(self, days_back: int = 90, max_emails: int = 600) -> dict[str, Any]:
+    def sync_orders(self, days_back: int = 90, max_emails: int | None = None) -> dict[str, Any]:
         cfg = self.get_config_raw()
         conn = self._open_imap(cfg)
 
-        since_dt = date.today() - timedelta(days=max(1, int(days_back)))
+        eff_days = max(1, int(days_back))
+        eff_max = max_emails if max_emails is not None else (1500 if eff_days >= 365 else 600)
+        since_dt = date.today() - timedelta(days=eff_days)
         since_imap = f"{since_dt.day:02d}-{IMAP_MONTHS[since_dt.month - 1]}-{since_dt.year}"
 
         emails_scanned = 0
@@ -703,26 +705,51 @@ class AmazonImapConnector:
         parsed_items: list[dict[str, Any]] = []
 
         try:
-            # Search emails from Amazon since `since_imap`
-            typ, data = conn.search(None, "SINCE", since_imap, "FROM", '"amazon"')
-            if typ != "OK":
-                typ, data = conn.search(None, "FROM", '"amazon"')
-            all_uids = data[0].split() if (typ == "OK" and data and data[0]) else []
-            # Most recent emails first
-            all_uids = list(reversed(all_uids))[:2500]
+            # Target order & refund confirmation senders directly on the IMAP server so multi-year
+            # syncs skip thousands of Delivered / Out-for-delivery / tracking / promo emails!
+            targeted_senders = (
+                '"bestellbestaetigung@amazon"',
+                '"auto-confirm@amazon"',
+                '"commande@amazon"',
+                '"payments-messages@amazon"',
+                '"digital-no-reply@amazon"',
+                '"order-confirm@amazon"',
+            )
+            uid_seen: set[bytes] = set()
+            all_uids: list[bytes] = []
+            for sender_q in targeted_senders:
+                try:
+                    typ_s, data_s = conn.search(None, "SINCE", since_imap, "FROM", sender_q)
+                    if typ_s == "OK" and data_s and data_s[0]:
+                        for u in data_s[0].split():
+                            if u not in uid_seen:
+                                uid_seen.add(u)
+                                all_uids.append(u)
+                except Exception:
+                    continue
+
+            # Fallback to broad FROM "amazon" search if targeted searches returned nothing
+            if not all_uids:
+                typ, data = conn.search(None, "SINCE", since_imap, "FROM", '"amazon"')
+                if typ != "OK":
+                    typ, data = conn.search(None, "FROM", '"amazon"')
+                all_uids = data[0].split() if (typ == "OK" and data and data[0]) else []
+
+            # Sort newest first (numeric sequence numbers descending)
+            all_uids.sort(key=lambda u: int(u) if u.isdigit() else 0, reverse=True)
 
             # Phase 1: Lightweight header pre-filter to skip Delivered / Out-for-delivery / promos
             #          and prioritize order confirmations (bestellbestaetigung / auto-confirm / commande) first!
             priority_uids: list[bytes] = []
             secondary_uids: list[bytes] = []
             order_sender_re = re.compile(
-                r"bestellbestaetigung|auto-confirm|commande|digital-no-reply|order-confirm",
+                r"bestellbestaetigung|auto-confirm|commande|digital-no-reply|order-confirm|payments-messages",
                 re.IGNORECASE,
             )
             skip_sender_re = re.compile(r"shipment-tracking|store-news|marketing|no-reply@amazon", re.IGNORECASE)
 
-            for i in range(0, len(all_uids), 80):
-                batch = all_uids[i : i + 80]
+            for i in range(0, len(all_uids), 120):
+                batch = all_uids[i : i + 120]
                 seq_set = b",".join(batch).decode("ascii")
                 try:
                     typ_h, hdr_data = conn.fetch(seq_set, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
@@ -747,12 +774,12 @@ class AmazonImapConnector:
                     s_hdr = _decode_mime_header(h_msg.get("Subject"))
                     if SKIP_SUBJECT_RE.search(s_hdr) or skip_sender_re.search(f_hdr):
                         continue
-                    if order_sender_re.search(f_hdr) or re.match(r"^\s*(?:ordered|bestellt|bestellbest|votre\s+commande|ihre\s+amazon)", s_hdr, re.IGNORECASE):
+                    if order_sender_re.search(f_hdr) or re.match(r"^\s*(?:ordered|bestellt|bestellbest|votre\s+commande|ihre\s+amazon|gutschrift)", s_hdr, re.IGNORECASE):
                         priority_uids.append(uid)
                     else:
                         secondary_uids.append(uid)
 
-            selected_uids = (priority_uids + secondary_uids)[:max_emails]
+            selected_uids = (priority_uids + secondary_uids)[:eff_max]
 
             # Phase 2: Download full RFC822 only for real order & dispatch confirmations
             for msg_num in selected_uids:

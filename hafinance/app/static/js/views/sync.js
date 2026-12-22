@@ -253,11 +253,12 @@ export async function renderSync() {
           amzImap.configured
             ? `
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border);">
-            <select id="amazon-imap-days" style="width:auto;min-width:165px;">
+            <select id="amazon-imap-days" style="width:auto;min-width:175px;">
               <option value="30">30 derniers jours</option>
               <option value="90" selected>90 derniers jours</option>
               <option value="365">12 derniers mois</option>
               <option value="730">2 dernières années</option>
+              <option value="1825">5 dernières années (complet)</option>
             </select>
             <button type="button" class="btn btn-success btn-sm" id="btn-amazon-imap-sync">📧 Synchroniser les e-mails Amazon maintenant</button>
             ${
