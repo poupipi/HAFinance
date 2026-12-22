@@ -338,6 +338,28 @@ class Database:
             rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(recurring_items)").fetchall()}
             if "direction" not in rec_cols:
                 conn.execute("ALTER TABLE recurring_items ADD COLUMN direction TEXT NOT NULL DEFAULT 'expense'")
+            # Keep loan accounts' IBAN synced with loans.loan_iban for consistent display & auto-classification
+            conn.execute(
+                """
+                UPDATE accounts
+                SET iban = (
+                    SELECT UPPER(REPLACE(l.loan_iban, ' ', ''))
+                    FROM loans l
+                    WHERE l.account_id = accounts.id
+                      AND l.loan_iban IS NOT NULL
+                      AND TRIM(l.loan_iban) != ''
+                    LIMIT 1
+                )
+                WHERE account_type = 'loan'
+                  AND (iban IS NULL OR TRIM(iban) = '')
+                  AND EXISTS (
+                      SELECT 1 FROM loans l
+                      WHERE l.account_id = accounts.id
+                        AND l.loan_iban IS NOT NULL
+                        AND TRIM(l.loan_iban) != ''
+                  )
+                """
+            )
             for name, kind, color, icon in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES (?, ?, ?, ?)",

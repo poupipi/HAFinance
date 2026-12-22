@@ -393,7 +393,12 @@ export async function renderSync() {
                   <tr>
                     <td><strong>${esc(a.name)}</strong><div class="muted" style="font-size:0.75rem;">${esc(a.institution)}</div></td>
                     <td><span class="badge badge-${esc(a.account_type)}">${accountTypeLabel(a.account_type)}</span></td>
-                    <td><code style="font-size:0.76rem;">${esc(a.iban || "—")}</code></td>
+                    <td>
+                      <div style="display:inline-flex;align-items:center;gap:6px;">
+                        <code style="font-size:0.76rem;">${esc(a.iban || "—")}</code>
+                        <button type="button" class="btn btn-ghost btn-sm btn-edit-account-iban" data-id="${a.id}" data-name="${esc(a.name)}" data-iban="${esc(a.iban || "")}" data-type="${esc(a.account_type)}" style="padding:1px 6px;font-size:0.74rem;" title="Renseigner ou modifier l'IBAN / N° de dépôt">✏️</button>
+                      </div>
+                    </td>
                     <td class="num"><span class="badge">${count} op.</span></td>
                     <td class="num ${a.balance < 0 ? "negative" : ""}">${fmtEur(a.balance)}</td>
                     <td class="num" style="white-space:nowrap;">
@@ -499,7 +504,7 @@ export async function renderSync() {
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h3>Règles de catégorisation auto (${rules.length})</h3>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="btn btn-sm" id="btn-detect-transfers" title="Classer automatiquement tous les virements entre tes comptes courants/épargne en Virements internes et les virements vers tes comptes bourse en Épargne & Investissement">🔁 Virements internes & Bourse</button>
+            <button class="btn btn-sm" id="btn-detect-transfers" title="Classer automatiquement les virements entre comptes courants/épargne (Virements internes), vers comptes bourse (Épargne & Investissement) et vers comptes crédit (Logement & Crédit)">🔁 Virements, Bourse & Crédit</button>
             <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
             <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
           </div>
@@ -1154,6 +1159,21 @@ export async function renderSync() {
     });
   });
 
+  document.querySelectorAll(".btn-edit-account-iban").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const label = b.dataset.type === "investment" ? "IBAN ou N° de dépôt" : "IBAN";
+      const nextIban = window.prompt(`${label} du compte "${b.dataset.name}" :`, b.dataset.iban || "");
+      if (nextIban === null) return;
+      try {
+        await api.patchAccount(b.dataset.id, { iban: nextIban.trim() });
+        toast(`${label} mis à jour pour "${b.dataset.name}" !`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    })
+  );
+
   document.getElementById("form-new-account")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -1277,11 +1297,11 @@ export async function renderSync() {
       const res = await api.detectAccountTransfers();
       if (res.updated > 0) {
         toast(
-          `${res.updated} opération(s) classée(s) : ${res.internal_transfers} virement(s) interne(s), ${res.investment_transfers} versement(s) Épargne & Investissement !`,
+          `${res.updated} opération(s) classée(s) : ${res.internal_transfers} virement(s) interne(s), ${res.investment_transfers} Bourse, ${res.loan_transfers || 0} Crédit immobilier !`,
           "success"
         );
       } else {
-        toast("Tous les virements entre tes comptes et vers tes comptes bourse sont déjà correctement classés.", "info");
+        toast("Tous les virements (internes, bourse et crédit immobilier) sont déjà correctement classés.", "info");
       }
       renderSync();
     } catch (err) {

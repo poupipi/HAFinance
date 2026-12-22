@@ -167,6 +167,10 @@ class CategorizerService:
                     "SELECT id, name, account_type, iban FROM accounts WHERE is_active = 1"
                 ).fetchall()
             ]
+            loan_rows = [
+                dict(r)
+                for r in conn.execute("SELECT account_id, loan_iban FROM loans").fetchall()
+            ]
             hist_rows = conn.execute(
                 """
                 SELECT t.counterparty, t.amount, t.category_id, c.name AS cat_name
@@ -228,6 +232,7 @@ class CategorizerService:
         cash_iban_to_id: dict[str, int] = {}
         inv_ibans: set[str] = set()
         inv_depot_nums: set[str] = set()
+        loan_ibans: set[str] = set()
         for a in acc_rows:
             aid = int(a["id"])
             atype = a.get("account_type") or ""
@@ -240,6 +245,12 @@ class CategorizerService:
                     inv_ibans.add(niban)
                 elif niban.isdigit() and len(niban) >= 7:
                     inv_depot_nums.add(niban)
+            elif atype == "loan" and len(niban) >= 12:
+                loan_ibans.add(niban)
+        for lr in loan_rows:
+            liban = _norm_iban(lr.get("loan_iban"))
+            if len(liban) >= 12:
+                loan_ibans.add(liban)
 
         transfer_cat_id = (
             cats_by_lower.get("virements internes")
@@ -250,6 +261,10 @@ class CategorizerService:
             or cats_by_lower.get("epargne & investissement")
             or next((int(c["id"]) for c in cats if c.get("kind") == "investment"), None)
         )
+        loan_cat_id = self._resolve_cat(
+            cats_by_lower,
+            ("Logement & Crédit", "Crédit immobilier", "Credit immobilier", "Logement"),
+        )
 
         self._ctx = {
             "rules": rules,
@@ -258,10 +273,12 @@ class CategorizerService:
             "default_cat_id": default_cat_id,
             "transfer_cat_id": transfer_cat_id,
             "investment_cat_id": investment_cat_id,
+            "loan_cat_id": loan_cat_id,
             "acc_by_id": acc_by_id,
             "cash_iban_to_id": cash_iban_to_id,
             "inv_ibans": inv_ibans,
             "inv_depot_nums": inv_depot_nums,
+            "loan_ibans": loan_ibans,
             "history_exact": history_exact,
             "history_brand": history_brand,
             "history_token": history_token,
@@ -365,6 +382,17 @@ class CategorizerService:
                 for dnum in inv_depot_nums:
                     if re.search(rf"(?<!\d){re.escape(dnum)}(?!\d)", haystack_upper):
                         return ctx["investment_cat_id"], "investment_transfer"
+
+        # Checking/savings -> Loan account transfer (outgoing debit to Baufinanzierung / mortgage IBAN)
+        if amount < 0 and ctx["loan_cat_id"] is not None:
+            loan_ibans: set[str] = ctx["loan_ibans"]
+            if recipient_iban and recipient_iban in loan_ibans:
+                return ctx["loan_cat_id"], "loan_transfer"
+            if loan_ibans:
+                haystack_compact = re.sub(r"[^A-Z0-9]", "", f"{counterparty or ''} {description or ''}".upper())
+                for liban in loan_ibans:
+                    if liban in haystack_compact:
+                        return ctx["loan_cat_id"], "loan_transfer"
 
         return None, None
 
@@ -551,21 +579,24 @@ class CategorizerService:
         default_cat_id = ctx["default_cat_id"]
         transfer_cid = ctx["transfer_cat_id"]
         inv_cid = ctx["investment_cat_id"]
+        loan_cid = ctx["loan_cat_id"]
         cash_ids = {aid for aid, a in ctx["acc_by_id"].items() if a["account_type"] in ("checking", "savings")}
         cash_ibans = set(ctx["cash_iban_to_id"].keys())
 
-        if not cash_ids or (transfer_cid is None and inv_cid is None):
+        if not cash_ids or (transfer_cid is None and inv_cid is None and loan_cid is None):
             return {
                 "updated": 0,
                 "internal_transfers": 0,
                 "internal_transfers_iban": 0,
                 "internal_transfers_mirror": 0,
                 "investment_transfers": 0,
+                "loan_transfers": 0,
             }
 
         internal_iban = 0
         internal_mirror = 0
         inv_count = 0
+        loan_count = 0
         ph = ",".join("?" for _ in cash_ids)
 
         with self.db.session() as conn:
@@ -608,6 +639,8 @@ class CategorizerService:
                         internal_iban += 1
                     elif kind == "investment_transfer":
                         inv_count += 1
+                    elif kind == "loan_transfer":
+                        loan_count += 1
 
             # Pass 2: Mirror-pair fallback (-X / +X within ±3 days on two distinct cash accounts,
             #         strictly skipping rows whose known counterparty IBAN belongs to an external party!)
@@ -673,6 +706,7 @@ class CategorizerService:
             "internal_transfers_iban": internal_iban,
             "internal_transfers_mirror": internal_mirror,
             "investment_transfers": inv_count,
+            "loan_transfers": loan_count,
         }
 
     def recategorize_all(self, only_uncategorized: bool = True) -> int:

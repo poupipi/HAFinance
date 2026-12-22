@@ -115,13 +115,14 @@ def list_loans() -> list[dict[str, Any]]:
 @router.post("/api/loans")
 def create_loan(payload: LoanCreate) -> dict[str, Any]:
     now = utc_now_iso()
+    clean_iban = "".join(payload.loan_iban.split()).upper()
     with get_db().session() as conn:
         acc_cur = conn.execute(
             """
-            INSERT INTO accounts (name, institution, account_type, currency, balance, balance_updated_at, created_at)
-            VALUES (?, ?, 'loan', 'EUR', ?, ?, ?)
+            INSERT INTO accounts (name, institution, account_type, iban, currency, balance, balance_updated_at, created_at)
+            VALUES (?, ?, 'loan', ?, 'EUR', ?, ?, ?)
             """,
-            (payload.name.strip(), payload.institution.strip(), -abs(payload.initial_principal), now, now),
+            (payload.name.strip(), payload.institution.strip(), clean_iban, -abs(payload.initial_principal), now, now),
         )
         account_id = int(acc_cur.lastrowid)
         cur = conn.execute(
@@ -143,7 +144,7 @@ def create_loan(payload: LoanCreate) -> dict[str, Any]:
                 payload.fixed_rate_end_date,
                 payload.payment_day,
                 payload.linked_checking_account_id,
-                "".join(payload.loan_iban.split()).upper(),
+                clean_iban,
                 payload.match_keyword,
                 payload.notes,
             ),
@@ -265,6 +266,11 @@ def patch_loan(loan_id: int, payload: LoanPatch) -> dict[str, Any]:
             """,
             (name, fixed_end or None, linked_acc, loan_iban, match_kw, notes, loan_id),
         )
+        if existing["account_id"]:
+            conn.execute(
+                "UPDATE accounts SET name = ?, iban = ? WHERE id = ?",
+                (name, loan_iban or "", existing["account_id"]),
+            )
     all_loans = LoanService(get_db()).get_all_loans_with_schedule()
     summary = compute_summary()
     record_snapshot(summary)

@@ -3031,29 +3031,57 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
             acc_commun, "e1", "2026-11-28", 1200.0, "Conjoint", "Participation foyer", inc_cid,
             {"debtor_account": {"iban": "DE99500105170000111222"}},
         )
-        # Mortgage payment to registered LOAN account IBAN -> MUST stay Logement & Crédit!
+        # Mortgage payment / Sondertilgung (uncategorized!) to registered LOAN account IBAN -> MUST become Logement & Crédit!
         tx_loan = add_tx(
-            acc_commun, "l1", "2026-11-30", -2525.42, "ING", "Baufinanzierung", loan_cid,
+            acc_commun, "l1", "2026-11-30", -2525.42, "ING", "Virement mensuel", uncat_cid,
             {"creditor_account": {"iban": "DE12500105170648489890"}},
         )
 
     with TestClient(main_mod.app) as client:
+        # PATCH /api/accounts/{id} updates IBAN cleanly (and syncs linked loan_iban for loan accounts)
+        loan_created = client.post(
+            "/api/loans",
+            json={
+                "name": "Baufinanzierung 2",
+                "institution": "ING",
+                "initial_principal": 100000,
+                "annual_interest_rate": 3.5,
+                "monthly_payment": 800,
+                "start_date": "2026-01-01",
+                "loan_iban": "DE77 5001 0517 0000 9999 88",
+            },
+        ).json()
+        accs_now = client.get("/api/accounts").json()
+        loan2_acc = next(a for a in accs_now if a["id"] == loan_created["account_id"])
+        assert loan2_acc["iban"] == "DE77500105170000999988"
+
+        patched_acc = client.patch(
+            f"/api/accounts/{loan2_acc['id']}",
+            json={"iban": "DE77 5001 0517 0000 1111 22"},
+        )
+        assert patched_acc.status_code == 200
+        assert patched_acc.json()["iban"] == "DE77500105170000111122"
+        loans_now = client.get("/api/loans").json()
+        loan2_reloaded = next(l for l in loans_now if l["id"] == loan_created["id"])
+        assert loan2_reloaded["loan_iban"] == "DE77500105170000111122"
+
         res = client.post("/api/rules/detect-account-transfers")
         assert res.status_code == 200
         body = res.json()
         assert body["internal_transfers_iban"] == 2
         assert body["internal_transfers_mirror"] == 2
         assert body["investment_transfers"] == 1
-        assert body["updated"] == 5
+        assert body["loan_transfers"] == 1
+        assert body["updated"] == 6
 
         assert client.get(f"/api/transactions/{tx_int_in}").json()["category_id"] == transfer_cid
         assert client.get(f"/api/transactions/{tx_int_out}").json()["category_id"] == transfer_cid
         assert client.get(f"/api/transactions/{tx_mir_out}").json()["category_id"] == transfer_cid
         assert client.get(f"/api/transactions/{tx_mir_in}").json()["category_id"] == transfer_cid
         assert client.get(f"/api/transactions/{tx_inv}").json()["category_id"] == inv_cid
-        # Protected: external spouse income & mortgage loan payment untouched!
-        assert client.get(f"/api/transactions/{tx_ext}").json()["category_id"] == inc_cid
         assert client.get(f"/api/transactions/{tx_loan}").json()["category_id"] == loan_cid
+        # Protected: external spouse income untouched!
+        assert client.get(f"/api/transactions/{tx_ext}").json()["category_id"] == inc_cid
 
 
 

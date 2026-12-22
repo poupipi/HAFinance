@@ -536,6 +536,37 @@ def create_account(payload: AccountCreate) -> dict[str, Any]:
     return dict(row)
 
 
+class AccountPatch(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=120)
+    iban: str | None = Field(None, max_length=64)
+
+
+@app.patch("/api/accounts/{account_id}")
+def patch_account(account_id: int, payload: AccountPatch) -> dict[str, Any]:
+    data = payload.model_dump(exclude_unset=True)
+    with db.session() as conn:
+        existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Compte introuvable")
+        new_name = data["name"].strip() if "name" in data and data["name"] is not None else existing["name"]
+        new_iban = (
+            "".join(str(data["iban"] or "").split()).upper()
+            if "iban" in data
+            else (existing["iban"] or "")
+        )
+        conn.execute(
+            "UPDATE accounts SET name = ?, iban = ? WHERE id = ?",
+            (new_name, new_iban, account_id),
+        )
+        if existing["account_type"] == "loan":
+            conn.execute(
+                "UPDATE loans SET name = ?, loan_iban = ? WHERE account_id = ?",
+                (new_name, new_iban, account_id),
+            )
+        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    return dict(row)
+
+
 @app.delete("/api/accounts/{account_id}")
 def delete_account(account_id: int) -> dict[str, Any]:
     with db.session() as conn:
