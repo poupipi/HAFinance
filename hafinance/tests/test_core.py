@@ -2563,6 +2563,55 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
         assert det["amazon_match"]["order_id"] == "303-1234567-7654321"
         assert det["amazon_match"]["item_links"][0]["url"] == "https://www.amazon.de/dp/B0CX123456"
 
+        # 6. Multi-order email (2 distinct Order IDs + shipping total) + positive Amazon refund enrichment!
+        multi_ord_msg = EmailMessage()
+        multi_ord_msg["From"] = '"Amazon.de" <bestellbestaetigung@amazon.de>'
+        multi_ord_msg["Subject"] = "Bestellt: „Acryl Buntlack...“ und 1 mehr Artikel"
+        multi_ord_msg["Date"] = "Fri, 27 Mar 2026 13:25:57 +0000"
+        multi_ord_msg.set_content(
+            "Bestellnr.\n028-4444444-5555555\n"
+            "* Buntlack Pink 125ml\n  Menge: 1\n  4.29 EUR\nSumme\n8.58 EUR\n\n"
+            "Bestellnr.\n028-6666666-7777777\n"
+            "* Acryl Buntlack Weiss 750ml\n  Menge: 1\n  13.45 EUR\nSumme\n13.45 EUR\n"
+        )
+        multi_ord_msg.add_alternative(
+            '<html><body><a href="https://www.amazon.de/dp/B0DDDDDDDD">Buntlack Pink</a>'
+            '<a href="https://www.amazon.de/dp/B0EEEEEEEE">Acryl Buntlack Weiss</a></body></html>',
+            subtype="html",
+        )
+        mo_items = imap_mod.parse_amazon_email_message(multi_ord_msg)
+        assert len(mo_items) == 2
+        assert (mo_items[0]["order_id"], mo_items[0]["asin"], mo_items[0]["item_total"]) == ("028-4444444-5555555", "B0DDDDDDDD", 8.58)
+        assert (mo_items[1]["order_id"], mo_items[1]["asin"], mo_items[1]["item_total"]) == ("028-6666666-7777777", "B0EEEEEEEE", 13.45)
+
+        # Insert purchase (-8.58€) and partial refund (+1.59€) for 028-4444444-5555555
+        with test_db.session() as conn:
+            buy_tx = conn.execute(
+                "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, 'eb_mo_1', 'h_eb_mo_1', '2026-03-30', -8.58, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-4444444-5555555 AMZN Mktp DE', ?, 'BOOK', '2026-03-30T10:00:00Z')",
+                (acc_id, uncat_id),
+            ).lastrowid
+            ref_tx = conn.execute(
+                "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, 'eb_mo_ref', 'h_eb_mo_ref', '2026-04-03', 1.59, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-4444444-5555555 AMZN Mktp DE Erstattung', ?, 'BOOK', '2026-04-03T10:00:00Z')",
+                (acc_id, uncat_id),
+            ).lastrowid
+            for it in mo_items:
+                conn.execute(
+                    "INSERT INTO amazon_orders (order_id, order_date, product_name, asin, website, quantity, item_total, currency, dedup_hash, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '2026-03-27T13:25:57Z')",
+                    (it["order_id"], it["order_date"], it["product_name"], it["asin"], it["website"], it["quantity"], it["item_total"], it["currency"], f"h_{it['order_id']}"),
+                )
+
+        rec_res = client.post("/api/amazon/reconcile").json()
+        assert rec_res["matched_transactions"] == 2
+        d_buy = client.get(f"/api/transactions/{buy_tx}").json()
+        d_ref = client.get(f"/api/transactions/{ref_tx}").json()
+        assert "Buntlack Pink 125ml" in d_buy["description"]
+        assert "Remboursement Amazon [028-4444444-5555555]" in d_ref["description"]
+        assert "Buntlack Pink 125ml" in d_ref["description"]
+        assert d_ref["amazon_match"]["item_links"][0]["url"] == "https://www.amazon.de/dp/B0DDDDDDDD"
+
 
 
 

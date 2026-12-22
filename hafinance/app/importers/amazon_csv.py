@@ -361,6 +361,13 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
         }
         uncat_id = cat_name_to_id.get("Non catégorisé")
         shopping_id = cat_name_to_id.get("Shopping & Divers") or cat_name_to_id.get("Shopping & Maison")
+        refund_cat_id = cat_name_to_id.get("Remboursements & Retours") or cat_name_to_id.get("Remboursements & Santé")
+
+        # Load ALL stored orders by order_id (needed for positive refund enrichment too!)
+        all_orders_by_oid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in conn.execute("SELECT * FROM amazon_orders ORDER BY order_date DESC").fetchall():
+            drow = dict(row)
+            all_orders_by_oid[drow["order_id"]].append(drow)
 
         # Load unmatched Amazon order rows
         order_rows = [
@@ -369,8 +376,6 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                 "SELECT * FROM amazon_orders WHERE matched_transaction_id IS NULL ORDER BY order_date DESC"
             ).fetchall()
         ]
-        if not order_rows:
-            return {"matched_transactions": 0, "categorized": 0, "unmatched_items": 0}
 
         # Group items by order_id
         by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -590,6 +595,67 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                 if tx:
                     apply_match(tx, [it], "item_amount_date")
                     used_item_ids.add(it["id"])
+
+        # TIER 4: Enrich positive Amazon REFUNDS (amount > 0) carrying a known Order ID!
+        refund_txs = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, booking_date, amount, counterparty, description, category_id, raw_json
+                FROM transactions
+                WHERE amount > 0
+                  AND (
+                    LOWER(counterparty) LIKE '%amazon%'
+                    OR LOWER(counterparty) LIKE '%amzn%'
+                    OR LOWER(description) LIKE '%amazon%'
+                    OR LOWER(description) LIKE '%amzn%'
+                  )
+                ORDER BY booking_date DESC
+                """
+            ).fetchall()
+        ]
+        for rtx in refund_txs:
+            try:
+                raw_obj = json.loads(rtx["raw_json"]) if rtx["raw_json"] else {}
+            except Exception:
+                raw_obj = {}
+            if raw_obj.get("amazon_match"):
+                continue
+            oid = _extract_tx_order_id(rtx)
+            if not oid or oid not in all_orders_by_oid:
+                continue
+            items_for_oid = all_orders_by_oid[oid]
+            names = [it["product_name"] for it in items_for_oid]
+            summary_names = " ; ".join(names[:4])
+            if len(names) > 4:
+                summary_names += f" (+{len(names) - 4})"
+            enriched_desc = f"Remboursement Amazon [{oid}] : {summary_names}"
+            raw_obj.setdefault("original_description", rtx["description"])
+            website = normalize_amazon_website(items_for_oid[0].get("website"))
+            raw_obj["amazon_match"] = {
+                "order_id": oid,
+                "order_date": items_for_oid[0].get("order_date"),
+                "website": website,
+                "method": "refund_order_id",
+                "items": names,
+                "item_details": [
+                    {
+                        "name": it["product_name"],
+                        "asin": (it.get("asin") or "").strip().upper() or None,
+                        "url": build_amazon_product_url(it["product_name"], it.get("asin"), website),
+                    }
+                    for it in items_for_oid
+                ],
+            }
+            new_cat_id = rtx["category_id"]
+            if new_cat_id in (None, uncat_id) and refund_cat_id:
+                new_cat_id = refund_cat_id
+                categorized_count += 1
+            conn.execute(
+                "UPDATE transactions SET description = ?, category_id = ?, raw_json = ? WHERE id = ?",
+                (enriched_desc, new_cat_id, json.dumps(raw_obj, ensure_ascii=False), rtx["id"]),
+            )
+            matched_tx_count += 1
 
         unmatched_remaining = conn.execute(
             "SELECT COUNT(*) FROM amazon_orders WHERE matched_transaction_id IS NULL"

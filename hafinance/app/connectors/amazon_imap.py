@@ -36,7 +36,7 @@ ASIN_PARAM_RE = re.compile(r"(?:[?&]|%3F|%26)asin(?:=|%3D)([A-Z0-9]{10})\b", re.
 ORDER_TOTAL_RE = re.compile(
     r"(?:Gesamtsumme|Endbetrag|Bestellsumme|Gesamtbetrag|Gesamtpreis|Summe\s+der\s+Bestellung|"
     r"Total\s+de\s+la\s+commande|Montant\s+total|Total\s+TTC|Total\s+g[ée]n[ée]ral|"
-    r"Order\s+Total|Grand\s+Total|Total\s+for\s+this\s+order|^\s*Total\b)"
+    r"Order\s+Total|Grand\s+Total|Total\s+for\s+this\s+order|^\s*(?:Total|Summe)\b)"
     r"[^\d\n]{0,25}?(?:\r?\n\s*)?(?:EUR|€|GBP|£|USD|\$)?\s*(\d{1,5}(?:[.,]\d{3})*[.,]\d{2})\s*(?:EUR|€|GBP|£|USD|\$)?",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -51,7 +51,7 @@ SKIP_SUBJECT_RE = re.compile(
     r"passwort|password|sicherheitswarnung|security\s+alert|"
     r"bewerten|rezension|wie\s+war|review\s+your|rate\s+your|évaluez|donnez\s+votre\s+avis|"
     r"empfehlungen|angebote\s+für|deals\s+for|newsletter|storniert|cancelled|annul[ée]e|"
-    r"erstattung|rückzahlung|refund|remboursement|"
+    r"r[üu]ckfrage\s+zur\s+lieferung|"
     r"^\s*(?:delivered|out\s+for\s+delivery|zugestellt|in\s+zustellung|livr[ée]|en\s+cours\s+de\s+livraison)\s*:",
     re.IGNORECASE,
 )
@@ -366,11 +366,14 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
     html_plain = html_extractor.get_plain_text() if html_body else ""
     combined_text = "\n".join(p for p in (subject, plain_body, html_plain) if p)
 
-    # Must contain a valid Amazon Order ID (filters out newsletters & marketing emails)
-    m_oid = ORDER_ID_RE.search(combined_text)
-    if not m_oid:
+    # Must contain at least one valid Amazon Order ID (filters out newsletters & marketing emails)
+    all_oids_raw = ORDER_ID_RE.findall(combined_text)
+    if not all_oids_raw:
         return []
-    order_id = m_oid.group(1)
+    unique_oids: list[str] = []
+    for o in all_oids_raw:
+        if o not in unique_oids:
+            unique_oids.append(o)
 
     # Parse email Date header -> YYYY-MM-DD
     order_date = date.today().isoformat()
@@ -386,57 +389,132 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
 
     website = _detect_amazon_website(from_hdr, html_body or plain_body)
 
-    # Extract order total (e.g. Gesamtsumme: EUR 84,98)
+    # Special case: Amazon refund confirmation ("Gutschriftbestätigung" / "Refund confirmation")
+    # Format: "Artikel: <Name> ... ASIN: <B0...> ... Erstattung von 1,59 €"
+    if re.search(r"gutschrift|erstattung|refund|remboursement", f"{subject} {from_hdr}", re.IGNORECASE):
+        refund_items: list[dict[str, Any]] = []
+        primary_oid = unique_oids[0]
+        # Extract explicit "Artikel: ... Menge: ... ASIN: ..." pairs
+        for m_art in re.finditer(
+            r"(?:Artikel|Item|Article)\s*:\s*(.+?)(?=\s+(?:Menge|Qty|Quantity|Quantit[ée]|ASIN|Grund|Reason)\s*:|\r?\n|$)",
+            plain_body or html_plain,
+            re.IGNORECASE,
+        ):
+            raw_art = re.sub(r"^(?:Artikel|Item|Article)\s*:\s*", "", m_art.group(1).strip(), flags=re.IGNORECASE)
+            title = _clean_product_title(raw_art)
+            if not title:
+                continue
+            after = (plain_body or html_plain)[m_art.end() : m_art.end() + 260]
+            m_asin = re.search(r"\bASIN\s*:\s*([A-Z0-9]{10})\b", after, re.IGNORECASE)
+            asin = m_asin.group(1).upper() if m_asin else ""
+            refund_items.append(
+                {
+                    "order_id": primary_oid,
+                    "order_date": order_date,
+                    "product_name": title,
+                    "asin": asin,
+                    "website": website,
+                    "quantity": 1.0,
+                    "item_total": 0.0,
+                    "currency": "EUR",
+                }
+            )
+        return refund_items
+
+    html_asins = list(html_extractor.product_order)
+    used_asins: set[str] = set()
+
+    def _pair_asin(title: str, fallback_idx: int, total_items_count: int) -> str:
+        if total_items_count == len(html_asins) and fallback_idx < len(html_asins):
+            a = html_asins[fallback_idx]
+            used_asins.add(a)
+            return a
+        t_words = {w for w in re.findall(r"[a-z0-9]{4,}", title.lower())}
+        best_score = 0
+        matched_asin = ""
+        for cand_asin in html_asins:
+            if cand_asin in used_asins:
+                continue
+            ht = html_extractor.products_by_asin.get(cand_asin, "")
+            h_words = {w for w in re.findall(r"[a-z0-9]{4,}", ht.lower())}
+            score = len(t_words & h_words)
+            if score > best_score:
+                best_score = score
+                matched_asin = cand_asin
+        if not matched_asin and fallback_idx < len(html_asins) and html_asins[fallback_idx] not in used_asins:
+            matched_asin = html_asins[fallback_idx]
+        if matched_asin:
+            used_asins.add(matched_asin)
+        return matched_asin
+
+    # Strategy 1 (MULTI-ORDER AWARE!): Split plain text by Order ID sections when an email bundles
+    # multiple orders (e.g. Bestellt email with Bestellnr. 028-4999177-2307550 AND 028-3556378-0336302)
+    src_text = plain_body or html_plain
+    oid_matches = list(ORDER_ID_RE.finditer(src_text))
+    section_results: list[dict[str, Any]] = []
+
+    if oid_matches:
+        # Merge contiguous spans belonging to the same order_id when separated by URLs/headers
+        # Each order section runs from an order_id occurrence until the next DIFFERENT order_id occurrence
+        spans: list[tuple[str, int, int]] = []
+        for m in oid_matches:
+            oid = m.group(1)
+            if spans and spans[-1][0] == oid:
+                continue
+            if spans:
+                prev_oid, prev_start, _ = spans[-1]
+                spans[-1] = (prev_oid, prev_start, m.start())
+            spans.append((oid, m.start(), len(src_text)))
+
+        all_sec_items: list[tuple[str, str, float, float, float]] = []
+        for sec_oid, s_start, s_end in spans:
+            chunk = src_text[s_start:s_end]
+            p_items = _extract_plain_text_products(chunk)
+            if not p_items:
+                continue
+            m_sec_tot = ORDER_TOTAL_RE.search(chunk)
+            sec_total = round(abs(parse_german_number(m_sec_tot.group(1))), 2) if m_sec_tot else 0.0
+            # If single-item section has shipping included in Summe/Total (e.g. 4.29 item + 4.29 shipping = 8.58 Summe),
+            # use sec_total as item_total so bank debit matching hits the exact charged amount!
+            if len(p_items) == 1 and sec_total > 0 and sec_total >= p_items[0][2]:
+                title, qty, _ = p_items[0]
+                all_sec_items.append((sec_oid, title, qty, sec_total, sec_total))
+            else:
+                for title, qty, price in p_items:
+                    all_sec_items.append((sec_oid, title, qty, price, sec_total))
+
+        if all_sec_items:
+            total_n = len(all_sec_items)
+            for idx, (sec_oid, title, qty, price, _) in enumerate(all_sec_items):
+                section_results.append(
+                    {
+                        "order_id": sec_oid,
+                        "order_date": order_date,
+                        "product_name": title,
+                        "asin": _pair_asin(title, idx, total_n),
+                        "website": website,
+                        "quantity": round(float(qty), 3),
+                        "item_total": round(float(price), 2),
+                        "currency": "EUR",
+                    }
+                )
+            return section_results
+
+    # Strategy 2: HTML links with ASIN (fallback when plain text had no structured bullets)
+    primary_oid = unique_oids[0]
     order_total = 0.0
     m_tot = ORDER_TOTAL_RE.search(combined_text)
     if m_tot:
         order_total = round(abs(parse_german_number(m_tot.group(1))), 2)
 
-    # Strategy 1: Combine plain-text structured items (exact per-item prices + quantities + original titles)
-    #             with HTML product links (exact 10-char ASINs for direct /dp/<ASIN> URLs!)
-    plain_items = _extract_plain_text_products(plain_body or html_plain)
-    html_asins = list(html_extractor.product_order)
     extracted_items: list[dict[str, Any]] = []
-
-    if plain_items:
-        # Pair HTML ASINs onto plain-text items (exact order match when counts agree, or token overlap)
-        used_asins: set[str] = set()
-        for idx, (title, qty, price) in enumerate(plain_items):
-            matched_asin = ""
-            if len(plain_items) == len(html_asins):
-                matched_asin = html_asins[idx]
-                used_asins.add(matched_asin)
-            else:
-                t_words = {w for w in re.findall(r"[a-z0-9]{4,}", title.lower())}
-                best_score = 0
-                for cand_asin in html_asins:
-                    if cand_asin in used_asins:
-                        continue
-                    ht = html_extractor.products_by_asin.get(cand_asin, "")
-                    h_words = {w for w in re.findall(r"[a-z0-9]{4,}", ht.lower())}
-                    score = len(t_words & h_words)
-                    if score > best_score:
-                        best_score = score
-                        matched_asin = cand_asin
-                if not matched_asin and idx < len(html_asins) and html_asins[idx] not in used_asins:
-                    matched_asin = html_asins[idx]
-                if matched_asin:
-                    used_asins.add(matched_asin)
-            extracted_items.append(
-                {
-                    "product_name": title,
-                    "asin": matched_asin,
-                    "quantity": qty,
-                    "item_total": price,
-                }
-            )
-    elif html_asins:
+    if html_asins:
         for asin in html_asins:
             title = html_extractor.products_by_asin.get(asin, "")
             if title:
                 extracted_items.append({"product_name": title, "asin": asin, "quantity": 1.0, "item_total": 0.0})
 
-    # Strategy 2: Subject fallback for single-item mails ("Ordered: 'Product...'")
+    # Strategy 3: Subject fallback for single-item mails ("Ordered: 'Product...'")
     if not extracted_items:
         m_sub = re.search(r'[„"«‘\']([^”"»’\']{5,120})[”"»’\']', subject)
         if m_sub:
@@ -447,7 +525,6 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
     if not extracted_items:
         return []
 
-    # Assign item totals if missing so sum(item_total) matches order_total for Tier 2 reconciliation
     existing_sum = round(sum(float(it["item_total"]) for it in extracted_items), 2)
     if order_total > 0 and existing_sum <= 0:
         if len(extracted_items) == 1:
@@ -468,7 +545,7 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
 
     return [
         {
-            "order_id": order_id,
+            "order_id": primary_oid,
             "order_date": order_date,
             "product_name": it["product_name"],
             "asin": it["asin"],
@@ -670,7 +747,7 @@ class AmazonImapConnector:
                     s_hdr = _decode_mime_header(h_msg.get("Subject"))
                     if SKIP_SUBJECT_RE.search(s_hdr) or skip_sender_re.search(f_hdr):
                         continue
-                    if order_sender_re.search(f_hdr) or re.match(r"^\s*(?:ordered|bestellbest|votre\s+commande|ihre\s+amazon)", s_hdr, re.IGNORECASE):
+                    if order_sender_re.search(f_hdr) or re.match(r"^\s*(?:ordered|bestellt|bestellbest|votre\s+commande|ihre\s+amazon)", s_hdr, re.IGNORECASE):
                         priority_uids.append(uid)
                     else:
                         secondary_uids.append(uid)
