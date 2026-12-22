@@ -3273,13 +3273,42 @@ def test_ing_fints_extra_konto_and_direkt_depot_sync(tmp_path: Path, monkeypatch
         assert r_s1["trades_added"] == 1
         assert r_s1["depots"][0]["account_id"] == depot_acc_id  # Routed to existing account by Depotnummer!
 
-        # Verify Extra-Konto transactions auto-categorized: DKB->Extra-Konto = Virements internes, ETF buy = Épargne & Investissement!
+        # Verify Extra-Konto transactions auto-categorized: DKB->Extra-Konto = Virements internes (credit leg),
+        # ETF buy = Épargne & Investissement, and outgoing DKB (checking) -> Extra-Konto (savings) debit = Épargne & Investissement!
         extra_id = r_s1["cash_accounts"][0]["account_id"]
         extra_txs = client.get(f"/api/transactions?account_id={extra_id}").json()["items"]
         tx_in = next(t for t in extra_txs if t["amount"] > 0)
         tx_buy = next(t for t in extra_txs if t["amount"] < 0)
         assert tx_in["category_id"] == transfer_cid
         assert tx_buy["category_id"] == inv_cid
+
+        # Outgoing checking (DKB) -> savings (ING Extra-Konto) debit MUST classify as Épargne & Investissement!
+        from app.services.categorizer import CategorizerService as _CatSvc
+
+        with test_db.session() as conn:
+            dkb_id = conn.execute("SELECT id FROM accounts WHERE name = 'DKB Perso'").fetchone()["id"]
+            uncat_cid = cats["Non catégorisé"]
+            dkb_to_extra_tx = conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, raw_json, status, created_at) "
+                "VALUES (?, 'dkb_extra_1', '2026-12-01', -500.0, 'EUR', 'ING Extra-Konto', 'Epargne mensuelle', ?, ?, 'BOOK', '2026-12-01T00:00:00Z')",
+                (dkb_id, uncat_cid, '{"creditor_account":{"iban":"DE55500105175555111122"}}'),
+            ).lastrowid
+
+        assert (
+            _CatSvc(test_db).match_category_id(
+                "ING Extra-Konto",
+                "Epargne mensuelle",
+                -500.0,
+                account_id=dkb_id,
+                raw_json='{"creditor_account":{"iban":"DE55500105175555111122"}}',
+            )
+            == inv_cid
+        )
+        det_tr = client.post("/api/rules/detect-account-transfers").json()
+        assert det_tr["investment_transfers"] == 1
+        assert client.get(f"/api/transactions/{dkb_to_extra_tx}").json()["category_id"] == inv_cid
+        # Credit leg on Extra-Konto stays Virements internes (no artificial income inflation!)
+        assert client.get(f"/api/transactions/{tx_in['id']}").json()["category_id"] == transfer_cid
 
         pf1 = client.get(f"/api/investments/portfolio?account_id={depot_acc_id}").json()
         assert len(pf1["holdings"]) == 1

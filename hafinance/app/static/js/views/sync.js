@@ -574,7 +574,7 @@ export async function renderSync() {
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h3>Règles de catégorisation auto (${rules.length})</h3>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="btn btn-sm" id="btn-detect-transfers" title="Classer automatiquement les virements entre comptes courants/épargne (Virements internes), vers comptes bourse (Épargne & Investissement) et vers comptes crédit (Logement & Crédit)">🔁 Virements, Bourse & Crédit</button>
+            <button class="btn btn-sm" id="btn-detect-transfers" title="Classer automatiquement : courant ↔ courant (Virements internes), courant → épargne ou bourse (Épargne & Investissement), et courant → crédit (Logement & Crédit)">🔁 Virements, Épargne & Crédit</button>
             <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
             <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
           </div>

@@ -364,6 +364,18 @@ class CategorizerService:
             and recipient_iban in cash_iban_to_id
             and cash_iban_to_id[sender_iban] != cash_iban_to_id[recipient_iban]
         ):
+            sender_acc = ctx["acc_by_id"].get(cash_iban_to_id[sender_iban])
+            recipient_acc = ctx["acc_by_id"].get(cash_iban_to_id[recipient_iban])
+            # Outgoing debit from checking -> savings (e.g. DKB -> ING Extra-Konto) => Épargne & Investissement!
+            if (
+                amount < 0
+                and sender_acc
+                and recipient_acc
+                and sender_acc["account_type"] == "checking"
+                and recipient_acc["account_type"] == "savings"
+                and ctx["investment_cat_id"] is not None
+            ):
+                return ctx["investment_cat_id"], "investment_transfer"
             if ctx["transfer_cat_id"] is not None:
                 return ctx["transfer_cat_id"], "internal_transfer"
 
@@ -688,17 +700,32 @@ class CategorizerService:
                         if best_cred is None:
                             continue
                         used_credit_ids.add(best_cred["id"])
-                        for leg in (deb, best_cred):
+                        deb_acc = ctx["acc_by_id"].get(int(deb["account_id"]))
+                        cred_acc = ctx["acc_by_id"].get(int(best_cred["account_id"]))
+                        is_checking_to_savings = bool(
+                            deb_acc
+                            and cred_acc
+                            and deb_acc["account_type"] == "checking"
+                            and cred_acc["account_type"] == "savings"
+                            and inv_cid is not None
+                        )
+                        for leg, target_cid_leg, is_inv_leg in (
+                            (deb, inv_cid if is_checking_to_savings else transfer_cid, is_checking_to_savings),
+                            (best_cred, transfer_cid, False),
+                        ):
                             if only_uncategorized and default_cat_id is not None and leg["category_id"] not in (None, default_cat_id):
                                 continue
-                            if leg["category_id"] != transfer_cid:
+                            if target_cid_leg is not None and leg["category_id"] != target_cid_leg:
                                 conn.execute(
                                     "UPDATE transactions SET category_id = ? WHERE id = ?",
-                                    (transfer_cid, leg["id"]),
+                                    (target_cid_leg, leg["id"]),
                                 )
-                                leg["category_id"] = transfer_cid
+                                leg["category_id"] = target_cid_leg
                                 updated_ids.add(int(leg["id"]))
-                                internal_mirror += 1
+                                if is_inv_leg:
+                                    inv_count += 1
+                                else:
+                                    internal_mirror += 1
 
         return {
             "updated": len(updated_ids),
