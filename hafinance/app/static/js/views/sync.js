@@ -406,98 +406,110 @@ export async function renderSync() {
       </div>`;
   } else if (subTab === "categories") {
     bodyHtml = `
-      <div class="grid-2" style="margin-bottom:20px;">
-        <div class="card">
-          <div class="section-header" style="flex-wrap:wrap;gap:8px;">
-            <h3 style="margin:0;">⚡ Règles automatiques (${rules.length})</h3>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="btn btn-sm" id="btn-detect-transfers" title="Recalculer le type automatique (Virement interne, Achat/Vente actions, Remboursement crédit, Achat, Entrée) sur tout l'historique sans toucher à tes catégories">🔁 Recalculer les types auto</button>
-              <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
-              <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
-            </div>
-          </div>
-          <form id="form-new-rule" style="margin-bottom:12px;">
-            <div class="form-grid">
-              <div class="field"><label>Nom</label><input name="name" placeholder="Ex: Boulangerie" required /></div>
-              <div class="field"><label>Mot-clé ou Regex</label><input name="pattern" placeholder="BÄCKEREI|PAUL" required /></div>
-              <div class="field"><label>Catégorie</label><select name="category_id">${catOpts}</select></div>
-            </div>
-            <button class="btn btn-sm" type="submit">+ Ajouter la règle</button>
-          </form>
-          <div style="max-height:290px;overflow-y:auto;">
-            ${
-              rules.length
-                ? rules
-                    .map(
-                      (r) => `
-                  <div class="account-row" style="padding:6px 0;">
-                    <div><strong>${esc(r.name)}</strong> <code style="font-size:0.75rem;color:var(--text-muted);">${esc(r.pattern)}</code> → <span class="badge">${esc(r.category_name)}</span></div>
-                    <button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}">×</button>
-                  </div>`
-                    )
-                    .join("")
-                : `<div class="muted" style="font-size:0.83rem;">Aucune règle définie.</div>`
-            }
+      <div class="card" style="margin-bottom:20px;">
+        <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+          <h2 style="margin:0;">⚡ Règles automatiques (${rules.length})</h2>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-sm" id="btn-detect-transfers" title="Recalculer le type automatique (Virement interne, Achat/Vente actions, Remboursement crédit, Achat, Entrée) sur tout l'historique sans toucher à tes catégories">🔁 Recalculer les types auto</button>
+            <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
+            <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
           </div>
         </div>
+        <form id="form-new-rule" style="margin-bottom:14px;">
+          <div class="form-grid" style="align-items:end;">
+            <div class="field"><label>Nom</label><input name="name" placeholder="Ex: Boulangerie" required /></div>
+            <div class="field"><label>Mot-clé ou Regex</label><input name="pattern" placeholder="BÄCKEREI|PAUL" required /></div>
+            <div class="field"><label>Catégorie</label><select name="category_id">${catOpts}</select></div>
+            <div><button class="btn btn-sm" type="submit">+ Ajouter la règle</button></div>
+          </div>
+        </form>
+        <div class="table-wrap" style="max-height:420px;overflow-y:auto;">
+          <table style="font-size:0.84rem;">
+            <thead>
+              <tr>
+                <th>Nom</th>
+                <th>Mot-clé / Regex</th>
+                <th>Catégorie</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                rules.length
+                  ? rules
+                      .map(
+                        (r) => `
+                    <tr>
+                      <td><strong>${esc(r.name)}</strong></td>
+                      <td><code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code></td>
+                      <td><span class="badge">${esc(r.category_name)}</span></td>
+                      <td class="num"><button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle">🗑</button></td>
+                    </tr>`
+                      )
+                      .join("")
+                  : `<tr><td colspan="4" class="muted" style="text-align:center;">Aucune règle définie.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
 
-        <div class="card">
-          <div class="section-header" style="flex-wrap:wrap;gap:8px;">
-            <h3 style="margin:0;">🏷️ Gérer mes catégories (${categories.length})</h3>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="btn btn-secondary btn-sm" id="btn-harmonize-colors" title="Attribuer des couleurs distinctes et les bons types (Revenu/Dépense) à toutes les catégories">🎨 Harmoniser couleurs</button>
-              <button class="btn btn-secondary btn-sm" id="btn-cleanup-empty-cats" title="Supprimer toutes les catégories sans aucune transaction">🧹 Nettoyer vides (${categories.filter((c) => c.name !== "Non catégorisé" && (c.tx_count ?? 0) === 0).length})</button>
-            </div>
+      <div class="card" style="margin-bottom:20px;">
+        <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+          <h2 style="margin:0;">🏷️ Gérer mes catégories (${categories.length})</h2>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" id="btn-harmonize-colors" title="Attribuer des couleurs distinctes et les bons types (Revenu/Dépense) à toutes les catégories">🎨 Harmoniser couleurs</button>
+            <button class="btn btn-secondary btn-sm" id="btn-cleanup-empty-cats" title="Supprimer toutes les catégories sans aucune transaction">🧹 Nettoyer vides (${categories.filter((c) => c.name !== "Non catégorisé" && (c.tx_count ?? 0) === 0).length})</button>
           </div>
-          <form id="form-new-category" style="margin-bottom:12px;">
-            <div class="form-grid">
-              <div class="field"><label>Nom de la catégorie</label><input name="name" placeholder="Ex: Enfants, Maison, Cadeaux..." required /></div>
-              <div class="field"><label>Type</label>
-                <select name="kind">
-                  <option value="expense">Dépense</option>
-                  <option value="income">Revenu</option>
-                  <option value="investment">Investissement / Épargne</option>
-                  <option value="transfer">Virement interne</option>
-                </select>
-              </div>
-              <div class="field"><label>Couleur</label><input type="color" name="color" value="#3b82f6" style="height:36px;padding:2px 4px;" /></div>
+        </div>
+        <form id="form-new-category" style="margin-bottom:14px;">
+          <div class="form-grid" style="align-items:end;">
+            <div class="field"><label>Nom de la catégorie</label><input name="name" placeholder="Ex: Enfants, Maison, Cadeaux..." required /></div>
+            <div class="field"><label>Type</label>
+              <select name="kind">
+                <option value="expense">Dépense</option>
+                <option value="income">Revenu</option>
+                <option value="investment">Investissement / Épargne</option>
+                <option value="transfer">Virement interne</option>
+              </select>
             </div>
-            <button class="btn btn-sm" type="submit">+ Créer la catégorie</button>
-          </form>
-          <div class="table-wrap" style="max-height:290px;overflow-y:auto;">
-            <table style="font-size:0.82rem;">
-              <thead><tr><th>Catégorie</th><th>Type</th><th class="num">Op.</th><th class="num">Actions</th></tr></thead>
-              <tbody>
-                ${categories
-                  .map((c) => {
-                    const mergeOpts = categories
-                      .filter((other) => other.id !== c.id)
-                      .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
-                      .join("");
-                    const isDefault = c.name === "Non catégorisé";
-                    return `
-                  <tr>
-                    <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
-                    <td><span class="badge">${esc(c.kind)}</span></td>
-                    <td class="num muted">${c.tx_count ?? 0}</td>
-                    <td class="num" style="white-space:nowrap;">
-                      ${
-                        !isDefault
-                          ? `
-                        <select class="cat-merge-select" data-source-id="${c.id}" data-source-name="${esc(c.name)}" style="width:auto;max-width:140px;padding:3px 6px;font-size:0.75rem;margin-right:4px;">
-                          <option value="">⇄ Fusionner...</option>${mergeOpts}
-                        </select>
-                        <button class="btn btn-secondary btn-sm btn-rename-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Renommer" style="padding:3px 7px;">✏️</button>
-                        <button class="btn btn-danger btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" style="padding:3px 7px;">×</button>`
-                          : `<span class="muted" style="font-size:0.75rem;">Par défaut</span>`
-                      }
-                    </td>
-                  </tr>`;
-                  })
-                  .join("")}
-              </tbody>
-            </table>
+            <div class="field" style="max-width:110px;"><label>Couleur</label><input type="color" name="color" value="#3b82f6" style="height:36px;padding:2px 4px;" /></div>
+            <div><button class="btn btn-sm" type="submit">+ Créer la catégorie</button></div>
           </div>
+        </form>
+        <div class="table-wrap" style="max-height:420px;overflow-y:auto;">
+          <table style="font-size:0.84rem;">
+            <thead><tr><th>Catégorie</th><th>Type</th><th class="num">Opérations</th><th class="num">Actions</th></tr></thead>
+            <tbody>
+              ${categories
+                .map((c) => {
+                  const mergeOpts = categories
+                    .filter((other) => other.id !== c.id)
+                    .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
+                    .join("");
+                  const isDefault = c.name === "Non catégorisé";
+                  return `
+                <tr>
+                  <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
+                  <td><span class="badge">${esc(c.kind)}</span></td>
+                  <td class="num muted">${c.tx_count ?? 0}</td>
+                  <td class="num" style="white-space:nowrap;">
+                    ${
+                      !isDefault
+                        ? `
+                      <select class="cat-merge-select" data-source-id="${c.id}" data-source-name="${esc(c.name)}" style="width:auto;max-width:210px;padding:4px 8px;font-size:0.78rem;margin-right:6px;">
+                        <option value="">⇄ Fusionner vers...</option>${mergeOpts}
+                      </select>
+                      <button class="btn btn-secondary btn-sm btn-rename-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Renommer" style="padding:4px 8px;">✏️</button>
+                      <button class="btn btn-danger btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Supprimer" style="padding:4px 8px;">🗑</button>`
+                        : `<span class="muted" style="font-size:0.78rem;">Par défaut</span>`
+                    }
+                  </td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
         </div>
       </div>
 
