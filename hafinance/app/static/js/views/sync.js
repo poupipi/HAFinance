@@ -85,7 +85,7 @@ export async function renderSync() {
         </div>
 
         <div class="step-box">
-          <div class="step-title">Étape B — Connecter tes 2 comptes DKB (zéro port ouvert requis)</div>
+          <div class="step-title">Étape B — Connecter une banque (zéro port ouvert requis)</div>
           <div class="form-grid" style="margin-bottom:8px;">
             <div class="field"><label>Pays</label><input id="eb-country" value="DE" /></div>
             <div class="field"><label>Rechercher banque</label><input id="eb-search" value="DKB" /></div>
@@ -99,7 +99,7 @@ export async function renderSync() {
 
           <form id="form-eb-complete">
             <div class="field" style="margin-bottom:8px;">
-              <label>Après validation dans la DKB-App, colle ici l'URL de retour (contenant <code>?code=...</code>) ou juste le code</label>
+              <label>Après validation dans ton application bancaire, colle ici l'URL de retour (contenant <code>?code=...</code>) ou juste le code</label>
               <input name="code_or_url" placeholder="https://localhost:8099/api/enablebanking/callback?code=..." required />
             </div>
             <button class="btn btn-success btn-sm" type="submit">✓ Finaliser la connexion & synchroniser</button>
@@ -642,7 +642,7 @@ export async function renderSync() {
             linkBox.innerHTML = `<a class="btn btn-success btn-sm" href="${esc(res.auth_url)}" target="_blank" rel="noopener">
               🔐 Ouvrir la page d'autorisation ${esc(btn.dataset.name)}
             </a>`;
-            toast("Lien d'autorisation généré ! Valide dans la DKB-App puis colle l'URL de retour.", "success");
+            toast(`Lien d'autorisation généré ! Valide dans l'app ${btn.dataset.name} puis colle l'URL de retour.`, "success");
           } catch (err) {
             toast(err.message, "error");
           }
