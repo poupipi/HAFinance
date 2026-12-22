@@ -87,7 +87,7 @@ export async function renderLoans() {
 
       const ibanPill = loan.loan_iban
         ? `<code style="font-size:0.74rem;opacity:0.85;">${esc(loan.loan_iban)}</code>`
-        : `<button type="button" class="btn btn-ghost btn-sm btn-go-sync-iban" style="padding:1px 7px;font-size:0.74rem;">⚙️ Renseigner l'IBAN dans Synchro & Imports</button>`;
+        : `<button type="button" class="btn btn-ghost btn-sm btn-go-sync-iban" style="padding:1px 7px;font-size:0.74rem;">⚙️ Renseigner l'IBAN dans Synchro & Réglages</button>`;
 
       const bankStatusHtml = isBankDriven
         ? `
@@ -906,7 +906,10 @@ export async function renderLoans() {
   );
 
   document.querySelectorAll(".btn-go-sync-iban").forEach((btn) =>
-    btn.addEventListener("click", () => switchTab("sync"))
+    btn.addEventListener("click", () => {
+      state.syncSubTab = "accounts";
+      switchTab("sync");
+    })
   );
 }
 

@@ -13,6 +13,7 @@ export function renderCurrentTab() {
 
 export const state = {
   tab: "dashboard",
+  syncSubTab: "connections", // "connections" | "accounts" | "categories" | "maintenance"
   categories: [],
   accounts: [],
   recurringMonths: 12,
@@ -70,7 +71,7 @@ export const TAB_META = {
   recurring: ["Abonnements & Dépenses récurrentes", "Détection hebdomadaire, mensuelle, trimestrielle et annuelle avec confirmation"],
   investments: ["Investissements", "ING Direkt-Depot (ETF) & Société Générale Compte-Titres"],
   loans: ["Immobilier & Crédit", "Biens immobiliers, équité nette & suivi ING Baufinanzierung"],
-  sync: ["Synchro, Imports & Règles", "Enable Banking (DKB), PDF ING, CSV SG / Finanzguru et règles"],
+  sync: ["Synchro & Réglages", "Connexions bancaires (DKB, ING FinTS, Amazon), comptes, catégories, IA et sauvegardes"],
 };
 
 export function freqLabel(f) {

@@ -16,7 +16,10 @@ export async function renderTransactions() {
       <input type="file" id="input-reimport-cats-csv" accept=".csv" style="display:none;" />
     </label>
     <button class="btn btn-sm" id="btn-tx-go-ai">🤖 IA</button>`;
-  document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => switchTab("sync"));
+  document.getElementById("btn-tx-go-ai")?.addEventListener("click", () => {
+    state.syncSubTab = "categories";
+    switchTab("sync");
+  });
   document.getElementById("input-reimport-cats-csv")?.addEventListener("change", async (e) => {
     const file = e.target.files[0];
     if (!file) return;
