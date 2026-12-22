@@ -389,12 +389,11 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
 
     website = _detect_amazon_website(from_hdr, html_body or plain_body)
 
-    # Special case: Amazon refund confirmation ("Gutschriftbestätigung" / "Refund confirmation")
-    # Format: "Artikel: <Name> ... ASIN: <B0...> ... Erstattung von 1,59 €"
-    if re.search(r"gutschrift|erstattung|refund|remboursement", f"{subject} {from_hdr}", re.IGNORECASE):
+    # Special case: Amazon refund / return confirmation ("Gutschriftbestätigung", "Rückgabe", "Refund confirmation")
+    # Format: "Artikel: <Name> ... ASIN: <B0...> ... Erstattung von 1,59 €" (or falls through to HTML/bullet parser if absent)
+    if re.search(r"gutschrift|erstattung|r[üu]ckgabe|refund|remboursement|return|retour", f"{subject} {from_hdr}", re.IGNORECASE):
         refund_items: list[dict[str, Any]] = []
         primary_oid = unique_oids[0]
-        # Extract explicit "Artikel: ... Menge: ... ASIN: ..." pairs
         for m_art in re.finditer(
             r"(?:Artikel|Item|Article)\s*:\s*(.+?)(?=\s+(?:Menge|Qty|Quantity|Quantit[ée]|ASIN|Grund|Reason)\s*:|\r?\n|$)",
             plain_body or html_plain,
@@ -419,7 +418,8 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
                     "currency": "EUR",
                 }
             )
-        return refund_items
+        if refund_items:
+            return refund_items
 
     html_asins = list(html_extractor.product_order)
     used_asins: set[str] = set()
@@ -712,6 +712,9 @@ class AmazonImapConnector:
                 '"auto-confirm@amazon"',
                 '"commande@amazon"',
                 '"payments-messages@amazon"',
+                '"rueckgabe@amazon"',
+                '"return@amazon"',
+                '"retour@amazon"',
                 '"digital-no-reply@amazon"',
                 '"order-confirm@amazon"',
             )
@@ -743,7 +746,7 @@ class AmazonImapConnector:
             priority_uids: list[bytes] = []
             secondary_uids: list[bytes] = []
             order_sender_re = re.compile(
-                r"bestellbestaetigung|auto-confirm|commande|digital-no-reply|order-confirm|payments-messages",
+                r"bestellbestaetigung|auto-confirm|commande|digital-no-reply|order-confirm|payments-messages|rueckgabe|return|retour",
                 re.IGNORECASE,
             )
             skip_sender_re = re.compile(r"shipment-tracking|store-news|marketing|no-reply@amazon", re.IGNORECASE)
