@@ -3,6 +3,66 @@ import { computeLinearRegression, fmtDate, fmtEur, fmtMonth, renderCategoryTrend
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 import { openTransactionModal } from "./tx_modal.js";
 
+let _anKeyHandler = null;
+
+function parseIsoDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || "").slice(0, 10));
+  if (!m) return null;
+  return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+}
+
+function toIsoDate(y, m, d) {
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function daysInMonth(y, m) {
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+function shiftMonthYm(y, m, deltaMonths) {
+  const idx = y * 12 + (m - 1) + deltaMonths;
+  const ny = Math.floor(idx / 12);
+  const nm = (((idx % 12) + 12) % 12) + 1;
+  return { y: ny, m: nm };
+}
+
+function monthRangeIso(endY, endM, spanMonths) {
+  const start = shiftMonthYm(endY, endM, -(spanMonths - 1));
+  return {
+    from: toIsoDate(start.y, start.m, 1),
+    to: toIsoDate(endY, endM, daysInMonth(endY, endM)),
+  };
+}
+
+function shiftIsoDays(iso, deltaDays) {
+  const p = parseIsoDate(iso);
+  if (!p) return "";
+  const dt = new Date(Date.UTC(p.y, p.m - 1, p.d + deltaDays));
+  return toIsoDate(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+function diffIsoDaysInclusive(fromIso, toIso) {
+  const a = parseIsoDate(fromIso);
+  const b = parseIsoDate(toIso);
+  if (!a || !b) return 0;
+  const ms = Date.UTC(b.y, b.m - 1, b.d) - Date.UTC(a.y, a.m - 1, a.d);
+  return Math.max(1, Math.round(ms / 86400000) + 1);
+}
+
+function isWholeCalendarMonthRange(fromIso, toIso) {
+  const a = parseIsoDate(fromIso);
+  const b = parseIsoDate(toIso);
+  if (!a || !b) return 0;
+  if (a.d !== 1 || b.d !== daysInMonth(b.y, b.m)) return 0;
+  const count = (b.y - a.y) * 12 + (b.m - a.m) + 1;
+  return count >= 1 ? count : 0;
+}
+
+function presetSpanMonths(period) {
+  const m = /^(\d+)m$/.exec(String(period || ""));
+  return m ? Number(m[1]) : 0;
+}
+
 export async function renderAnalytics() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
@@ -12,6 +72,7 @@ export async function renderAnalytics() {
       period: "12m",
       date_from: "",
       date_to: "",
+      range_mode: "preset",
       account_id: "",
       exclude_transfers: true,
       exclude_investments: false,
@@ -22,28 +83,29 @@ export async function renderAnalytics() {
     renderAnalytics();
   });
 
+  const { range_mode: _rm, ...apiParams } = state.analyticsFilters;
   const [data, accounts, categories] = await Promise.all([
-    api.analytics(state.analyticsFilters),
+    api.analytics(apiParams),
     api.accounts(),
     api.categories(),
   ]);
   state.categories = categories;
   const f = state.analyticsFilters;
+  if (!f.range_mode) {
+    f.range_mode = f.date_from || f.date_to ? "custom" : "preset";
+  }
   const s = data.summary;
 
   const trendExpSeries = data.expenses_by_category || data.expenses;
   const trendIncSeries = data.income_by_category || data.income;
   const trendExpCats = (trendExpSeries?.categories || []).map((c) => ({ ...c, dir: "expense", key: `expense::${c.name}` }));
   const trendIncCats = (trendIncSeries?.categories || []).map((c) => ({ ...c, dir: "income", key: `income::${c.name}` }));
-  const validTrendKeys = new Set([...trendExpCats, ...trendIncCats].map((c) => c.key));
   if (state.analyticsTrend.selectedCats === null) {
     state.analyticsTrend.selectedCats = trendExpCats.slice(0, 5).map((c) => c.key);
-  } else {
-    state.analyticsTrend.selectedCats = state.analyticsTrend.selectedCats.filter((k) => validTrendKeys.has(k));
   }
 
   let trendMonths = data.months || [];
-  if (!f.date_from && !f.date_to && /^\d{4}$/.test(f.period)) {
+  if (f.range_mode === "preset" && !f.date_from && !f.date_to && /^\d{4}$/.test(f.period)) {
     const nowYr = String(new Date().getFullYear());
     const maxMo =
       f.period === nowYr
@@ -55,15 +117,106 @@ export async function renderAnalytics() {
     trendMonths = Array.from({ length: maxMo }, (_, i) => `${f.period}-${String(i + 1).padStart(2, "0")}`);
   }
 
-  const hasCustomAnRange = Boolean(f.date_from || f.date_to);
-  const yearOpts = (data.available_years || [])
-    .map((y) => `<option value="${esc(y)}" ${!hasCustomAnRange && f.period === y ? "selected" : ""}>Année ${esc(y)}</option>`)
+  const nowD = new Date();
+  const todayIso = toIsoDate(nowD.getFullYear(), nowD.getMonth() + 1, nowD.getDate());
+  const minBoundIso = data.bounds?.min_date || (data.months?.length ? `${data.months[0]}-01` : "");
+  const maxBoundIso = data.bounds?.max_date || (data.months?.length ? `${data.months[data.months.length - 1]}-${String(daysInMonth(Number(data.months[data.months.length - 1].slice(0, 4)), Number(data.months[data.months.length - 1].slice(5, 7)))).padStart(2, "0")}` : todayIso);
+  const maxCeilIso = maxBoundIso > todayIso ? maxBoundIso : todayIso;
+  const anchorEndParsed = parseIsoDate(maxBoundIso) || parseIsoDate(todayIso);
+  const anchorEndYm = { y: anchorEndParsed.y, m: anchorEndParsed.m };
+  const anchorEndIdx = anchorEndYm.y * 12 + (anchorEndYm.m - 1);
+
+  const isCustomMode = f.range_mode === "custom" && Boolean(f.date_from || f.date_to);
+  const isSteppedMode = f.range_mode === "stepped" && Boolean(f.date_from && f.date_to);
+  const spanM = presetSpanMonths(f.period);
+  const isYearPreset = f.range_mode === "preset" && /^\d{4}$/.test(f.period);
+  const isAllPreset = f.range_mode === "preset" && f.period === "all";
+
+  // Compute exact active window (activeFrom, activeTo) and prev/next navigation capabilities
+  let activeFrom = "";
+  let activeTo = "";
+  let canGoPrev = false;
+  let canGoNext = false;
+  let stepLabel = "";
+
+  if (isCustomMode) {
+    activeFrom = f.date_from || "";
+    activeTo = f.date_to || "";
+    if (activeFrom && activeTo && activeFrom <= activeTo) {
+      const wholeM = isWholeCalendarMonthRange(activeFrom, activeTo);
+      stepLabel = wholeM ? `${wholeM} mois` : `${diffIsoDaysInclusive(activeFrom, activeTo)} j`;
+      canGoPrev = !minBoundIso || activeFrom > minBoundIso;
+      canGoNext = activeTo < maxCeilIso;
+    }
+  } else if (isSteppedMode && spanM > 0) {
+    activeFrom = f.date_from;
+    activeTo = f.date_to;
+    stepLabel = `${spanM} mois`;
+    const curEnd = parseIsoDate(activeTo);
+    const curEndIdx = curEnd ? curEnd.y * 12 + (curEnd.m - 1) : anchorEndIdx;
+    canGoPrev = !minBoundIso || activeFrom > minBoundIso;
+    canGoNext = curEndIdx < anchorEndIdx;
+  } else if (spanM > 0) {
+    const win = monthRangeIso(anchorEndYm.y, anchorEndYm.m, spanM);
+    activeFrom = win.from;
+    activeTo = win.to;
+    stepLabel = `${spanM} mois`;
+    canGoPrev = Boolean(minBoundIso) && activeFrom > minBoundIso;
+    canGoNext = false;
+  } else if (isYearPreset) {
+    const yr = Number(f.period);
+    activeFrom = `${yr}-01-01`;
+    activeTo = `${yr}-12-31`;
+    stepLabel = "1 an";
+    const minYr = minBoundIso ? Number(minBoundIso.slice(0, 4)) : yr;
+    const maxYr = Number(maxCeilIso.slice(0, 4));
+    canGoPrev = Boolean(minBoundIso) && yr > minYr;
+    canGoNext = yr < maxYr;
+  } else if (isAllPreset) {
+    activeFrom = minBoundIso || "";
+    activeTo = maxBoundIso || "";
+    canGoPrev = false;
+    canGoNext = false;
+  }
+
+  const isShiftedPast = isSteppedMode || (isYearPreset && Number(f.period) < Number(maxCeilIso.slice(0, 4)));
+
+  const availYearsList = Array.from(
+    new Set([...(data.available_years || []), ...(isYearPreset ? [String(f.period)] : [])])
+  ).sort((a, b) => b.localeCompare(a));
+  const yearOpts = availYearsList
+    .map((y) => `<option value="${esc(y)}" ${!isCustomMode && f.period === y ? "selected" : ""}>Année ${esc(y)}</option>`)
     .join("");
   const accOpts = accounts
     .filter((a) => a.account_type === "checking" || a.account_type === "savings")
     .map((a) => `<option value="${a.id}" ${String(a.id) === String(f.account_id) ? "selected" : ""}>${esc(a.name)}</option>`)
     .join("");
-  const anRangeChipHtml = hasCustomAnRange
+
+  const activeRangeText =
+    activeFrom && activeTo
+      ? `${fmtDate(activeFrom)} → ${fmtDate(activeTo)}`
+      : activeFrom
+        ? `Depuis le ${fmtDate(activeFrom)}`
+        : activeTo
+          ? `Jusqu'au ${fmtDate(activeTo)}`
+          : "";
+
+  const prevTitle = canGoPrev
+    ? `Plage précédente (-${stepLabel}) • Touche ←`
+    : isAllPreset
+      ? "Tout l'historique est déjà affiché"
+      : isCustomMode && (!activeFrom || !activeTo)
+        ? "Choisis une date de début et de fin pour naviguer"
+        : "Début de l'historique atteint";
+  const nextTitle = canGoNext
+    ? `Plage suivante (+${stepLabel}) • Touche →`
+    : isAllPreset
+      ? "Tout l'historique est déjà affiché"
+      : isCustomMode && (!activeFrom || !activeTo)
+        ? "Choisis une date de début et de fin pour naviguer"
+        : "Période la plus récente atteinte";
+
+  const anRangeChipHtml = isCustomMode
     ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
         <span class="filter-chip">
           📅 Plage personnalisée : ${esc(f.date_from ? fmtDate(f.date_from) : "…")} → ${esc(f.date_to ? fmtDate(f.date_to) : "…")}
@@ -107,18 +260,36 @@ export async function renderAnalytics() {
   root.innerHTML = `
     <div class="card" style="margin-bottom:20px;">
       <div class="filters-bar" style="margin-bottom:0;align-items:center;">
-        <select id="an-period">
-          <option value="6m" ${!hasCustomAnRange && f.period === "6m" ? "selected" : ""}>6 derniers mois</option>
-          <option value="12m" ${!hasCustomAnRange && f.period === "12m" ? "selected" : ""}>12 derniers mois</option>
-          <option value="24m" ${!hasCustomAnRange && f.period === "24m" ? "selected" : ""}>24 derniers mois</option>
-          <option value="all" ${!hasCustomAnRange && f.period === "all" ? "selected" : ""}>Tout l'historique</option>
-          ${yearOpts ? `<optgroup label="Par année">${yearOpts}</optgroup>` : ""}
-        </select>
+        <div class="period-nav-group" role="group" aria-label="Navigation par plage temporelle">
+          <button type="button" class="period-nav-btn" id="btn-an-prev" ${canGoPrev ? "" : "disabled"} title="${esc(prevTitle)}" aria-label="Plage précédente">◀</button>
+          <select id="an-period" title="Durée de la plage d'analyse">
+            ${isCustomMode ? `<option value="__custom__" selected hidden>Plage personnalisée</option>` : ""}
+            <option value="3m" ${!isCustomMode && f.period === "3m" ? "selected" : ""}>3 mois</option>
+            <option value="6m" ${!isCustomMode && f.period === "6m" ? "selected" : ""}>6 mois</option>
+            <option value="12m" ${!isCustomMode && f.period === "12m" ? "selected" : ""}>12 mois</option>
+            <option value="24m" ${!isCustomMode && f.period === "24m" ? "selected" : ""}>2 ans</option>
+            <option value="all" ${!isCustomMode && f.period === "all" ? "selected" : ""}>Tout l'historique</option>
+            ${yearOpts ? `<optgroup label="Par année">${yearOpts}</optgroup>` : ""}
+          </select>
+          <button type="button" class="period-nav-btn" id="btn-an-next" ${canGoNext ? "" : "disabled"} title="${esc(nextTitle)}" aria-label="Plage suivante">▶</button>
+        </div>
+        ${
+          activeRangeText && !isCustomMode
+            ? `<span class="period-range-badge ${isShiftedPast ? "is-shifted" : ""}" id="an-active-range-badge">
+                <span>🗓️ ${esc(activeRangeText)}</span>
+                ${
+                  isShiftedPast
+                    ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-an-latest" style="padding:1px 7px;font-size:0.74rem;line-height:1.3;" title="Revenir à la période la plus récente">↻ Actuel</button>`
+                    : ""
+                }
+              </span>`
+            : ""
+        }
         <div class="date-range-wrap" id="an-date-range-wrap">
           <button type="button" class="multi-cat-trigger" id="an-date-range-btn" title="Ouvrir le calendrier pour choisir une plage de dates personnalisée">
             <span style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
               📅 ${
-                hasCustomAnRange
+                isCustomMode
                   ? `<strong>${esc(f.date_from ? fmtDate(f.date_from) : "…")} → ${esc(f.date_to ? fmtDate(f.date_to) : "…")}</strong>`
                   : `<span>Plage de dates</span>`
               }
@@ -564,34 +735,115 @@ export async function renderAnalytics() {
     renderTrendWidget();
   });
 
+  const stepPeriod = (dir) => {
+    if (dir < 0 && !canGoPrev) return;
+    if (dir > 0 && !canGoNext) return;
+
+    if (isCustomMode && activeFrom && activeTo) {
+      const wholeM = isWholeCalendarMonthRange(activeFrom, activeTo);
+      if (wholeM > 0) {
+        const endP = parseIsoDate(activeTo);
+        const shiftedEnd = shiftMonthYm(endP.y, endP.m, dir * wholeM);
+        const win = monthRangeIso(shiftedEnd.y, shiftedEnd.m, wholeM);
+        state.analyticsFilters.date_from = win.from;
+        state.analyticsFilters.date_to = win.to;
+      } else {
+        const spanDays = diffIsoDaysInclusive(activeFrom, activeTo);
+        state.analyticsFilters.date_from = shiftIsoDays(activeFrom, dir * spanDays);
+        state.analyticsFilters.date_to = shiftIsoDays(activeTo, dir * spanDays);
+      }
+      state.analyticsFilters.range_mode = "custom";
+    } else if (isYearPreset) {
+      const nextYr = Number(f.period) + dir;
+      state.analyticsFilters.period = String(nextYr);
+      state.analyticsFilters.date_from = "";
+      state.analyticsFilters.date_to = "";
+      state.analyticsFilters.range_mode = "preset";
+    } else if (spanM > 0) {
+      const curEnd = parseIsoDate(activeTo) || anchorEndYm;
+      const shiftedEnd = shiftMonthYm(curEnd.y, curEnd.m, dir * spanM);
+      const shiftedEndIdx = shiftedEnd.y * 12 + (shiftedEnd.m - 1);
+      if (dir > 0 && shiftedEndIdx >= anchorEndIdx) {
+        state.analyticsFilters.date_from = "";
+        state.analyticsFilters.date_to = "";
+        state.analyticsFilters.range_mode = "preset";
+      } else {
+        const win = monthRangeIso(shiftedEnd.y, shiftedEnd.m, spanM);
+        state.analyticsFilters.date_from = win.from;
+        state.analyticsFilters.date_to = win.to;
+        state.analyticsFilters.range_mode = "stepped";
+      }
+    } else {
+      return;
+    }
+
+    state.analyticsSelectedSeg = null;
+    renderAnalytics();
+  };
+
+  document.getElementById("btn-an-prev")?.addEventListener("click", () => stepPeriod(-1));
+  document.getElementById("btn-an-next")?.addEventListener("click", () => stepPeriod(1));
+  document.getElementById("btn-an-latest")?.addEventListener("click", () => {
+    if (isYearPreset) {
+      state.analyticsFilters.period = maxCeilIso.slice(0, 4);
+    }
+    state.analyticsFilters.date_from = "";
+    state.analyticsFilters.date_to = "";
+    state.analyticsFilters.range_mode = "preset";
+    state.analyticsSelectedSeg = null;
+    renderAnalytics();
+  });
+
+  if (_anKeyHandler) {
+    window.removeEventListener("keydown", _anKeyHandler);
+  }
+  _anKeyHandler = (e) => {
+    if (state.tab !== "analytics") return;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (document.querySelector(".modal-backdrop")) return;
+    const tag = e.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
+    if (e.key === "ArrowLeft" && canGoPrev) {
+      e.preventDefault();
+      stepPeriod(-1);
+    } else if (e.key === "ArrowRight" && canGoNext) {
+      e.preventDefault();
+      stepPeriod(1);
+    }
+  };
+  window.addEventListener("keydown", _anKeyHandler);
+
   mountDateRangeCalendar({
     wrapId: "an-date-range-wrap",
     btnId: "an-date-range-btn",
     panelId: "an-date-range-panel",
-    initialFrom: state.analyticsFilters.date_from,
-    initialTo: state.analyticsFilters.date_to,
+    initialFrom: isCustomMode ? state.analyticsFilters.date_from : "",
+    initialTo: isCustomMode ? state.analyticsFilters.date_to : "",
     onApply: (df, dt) => {
       state.analyticsFilters.date_from = df;
       state.analyticsFilters.date_to = dt;
+      state.analyticsFilters.range_mode = df || dt ? "custom" : "preset";
       state.analyticsSelectedSeg = null;
-      state.analyticsTrend.selectedCats = null;
       renderAnalytics();
     },
   });
   document.getElementById("btn-an-clear-range")?.addEventListener("click", () => {
     state.analyticsFilters.date_from = "";
     state.analyticsFilters.date_to = "";
+    state.analyticsFilters.range_mode = "preset";
     state.analyticsSelectedSeg = null;
-    state.analyticsTrend.selectedCats = null;
     renderAnalytics();
   });
 
   const refresh = (source = "") => {
-    state.analyticsFilters.period = document.getElementById("an-period").value;
+    const selPeriod = document.getElementById("an-period").value;
+    if (selPeriod && selPeriod !== "__custom__") {
+      state.analyticsFilters.period = selPeriod;
+    }
     if (source === "period") {
       state.analyticsFilters.date_from = "";
       state.analyticsFilters.date_to = "";
-      state.analyticsTrend.selectedCats = null;
+      state.analyticsFilters.range_mode = "preset";
     }
     state.analyticsFilters.account_id = document.getElementById("an-account").value;
     state.analyticsFilters.exclude_transfers = document.getElementById("an-ex-transfers").checked;
@@ -618,7 +870,7 @@ export async function renderAnalytics() {
       state.txFilters = {
         account_id: state.analyticsFilters.account_id,
         category_ids: cid ? [String(cid)] : [],
-        period: !hasCustomAnRange && /^\d{4}$/.test(state.analyticsFilters.period) ? state.analyticsFilters.period : "",
+        period: !isCustomMode && !isSteppedMode && /^\d{4}$/.test(state.analyticsFilters.period) ? state.analyticsFilters.period : "",
         date_from: state.analyticsFilters.date_from || "",
         date_to: state.analyticsFilters.date_to || "",
         search: "",

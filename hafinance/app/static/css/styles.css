@@ -775,6 +775,70 @@ body.light .loan-tx-row.is-highlighted {
   transform: rotate(-90deg);
 }
 
+.period-nav-group {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.period-nav-group .period-nav-btn {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 0 11px;
+  min-width: 34px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.period-nav-group .period-nav-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.15);
+  color: var(--primary);
+}
+.period-nav-group .period-nav-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+.period-nav-group select {
+  border: none;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  width: auto;
+  min-width: 155px;
+  padding: 8px 10px;
+}
+.period-nav-group select:focus {
+  border-color: var(--border);
+  background: rgba(59, 130, 246, 0.06);
+}
+.period-range-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  color: var(--text);
+  white-space: nowrap;
+}
+.period-range-badge.is-shifted {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
 @media (max-width: 920px) {
   .sidebar { display: none; }
   .mobile-nav { display: flex; }

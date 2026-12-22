@@ -140,7 +140,7 @@ def delete_recurring(item_id: int) -> dict[str, Any]:
 # ------------------------------------------------------------------
 @router.get("/api/analytics")
 def get_analytics(
-    period: str = Query("12m"),  # "6m", "12m", "24m", "all", or "YYYY"
+    period: str = Query("12m"),  # "3m", "6m", "12m", "24m", "all", or "YYYY"
     date_from: str | None = None,
     date_to: str | None = None,
     account_id: int | None = None,
@@ -148,16 +148,19 @@ def get_analytics(
     exclude_investments: bool = Query(False),
     mode: str = Query("category", pattern="^(category|fixed_vs_variable|fixed_only|variable_only)$"),
 ) -> dict[str, Any]:
-    clauses = ["1=1"]
-    params: list[Any] = []
+    base_clauses = ["1=1"]
+    base_params: list[Any] = []
 
     if account_id is not None:
-        clauses.append("t.account_id = ?")
-        params.append(account_id)
+        base_clauses.append("t.account_id = ?")
+        base_params.append(account_id)
     if exclude_transfers:
-        clauses.append("COALESCE(c.kind, 'expense') != 'transfer'")
+        base_clauses.append("COALESCE(c.kind, 'expense') != 'transfer'")
     if exclude_investments:
-        clauses.append("COALESCE(c.kind, 'expense') != 'investment'")
+        base_clauses.append("COALESCE(c.kind, 'expense') != 'investment'")
+
+    clauses = list(base_clauses)
+    params = list(base_params)
 
     df = (date_from or "").strip()[:10]
     dt = (date_to or "").strip()[:10]
@@ -176,6 +179,7 @@ def get_analytics(
         clauses.append("substr(t.booking_date, 1, 4) = ?")
         params.append(p)
 
+    base_where_sql = " AND ".join(base_clauses)
     where_sql = " AND ".join(clauses)
     with get_db().session() as conn:
         available_years = [
@@ -185,6 +189,19 @@ def get_analytics(
             ).fetchall()
             if r["y"]
         ]
+        bounds_row = conn.execute(
+            f"""
+            SELECT MIN(t.booking_date) AS min_date, MAX(t.booking_date) AS max_date
+            FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id
+            WHERE {base_where_sql} AND t.amount != 0
+            """,
+            base_params,
+        ).fetchone()
+        bounds = {
+            "min_date": bounds_row["min_date"] if bounds_row else None,
+            "max_date": bounds_row["max_date"] if bounds_row else None,
+        }
 
         raw_txs = [
             dict(r)
@@ -216,7 +233,7 @@ def get_analytics(
     all_months = sorted({r["month"] for r in raw_txs if r["month"]})
     if has_custom_range:
         selected_months = all_months
-    elif p in ("6m", "12m", "24m"):
+    elif p in ("3m", "6m", "12m", "24m"):
         limit_m = int(p[:-1])
         selected_months = all_months[-limit_m:]
     else:
@@ -328,6 +345,7 @@ def get_analytics(
         "mode": mode,
         "months": selected_months,
         "available_years": available_years,
+        "bounds": bounds,
         "expenses": expenses,
         "expenses_by_category": expenses_by_category,
         "income": income,

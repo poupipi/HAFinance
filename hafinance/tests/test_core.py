@@ -1752,11 +1752,18 @@ def test_transactions_date_range_and_multi_category_filter(tmp_path: Path, monke
         assert csv_resp.status_code == 200
         assert "Bistro" in csv_resp.text and "Edeka" in csv_resp.text and "Rewe" not in csv_resp.text
 
-        # Analytics endpoint also respects fine date_from/date_to range & returns expenses_by_category
+        # Analytics endpoint also respects fine date_from/date_to range, 3m preset, and returns history bounds
         an_range = client.get("/api/analytics?date_from=2026-10-01&date_to=2026-10-31&mode=fixed_vs_variable").json()
         assert an_range["months"] == ["2026-10"]
         assert an_range["expenses"]["total"] == 115.0  # Bistro 35 + DB 80
         assert len(an_range["expenses_by_category"]["categories"]) == 2
+        assert an_range["bounds"]["min_date"] == "2026-09-15"
+        assert an_range["bounds"]["max_date"] == "2026-11-10"
+
+        an_3m = client.get("/api/analytics?period=3m").json()
+        assert an_3m["months"] == ["2026-09", "2026-10", "2026-11"]
+        assert an_3m["bounds"]["min_date"] == "2026-09-15"
+        assert an_3m["bounds"]["max_date"] == "2026-11-10"
 
         # Hot SQLite backup download returns a valid SQLite3 database with all rows intact
         import sqlite3 as _sqlite3

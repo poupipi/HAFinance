@@ -25,6 +25,7 @@ export const state = {
     period: "12m",
     date_from: "",
     date_to: "",
+    range_mode: "preset", // "preset" | "stepped" | "custom"
     account_id: "",
     exclude_transfers: true,
     exclude_investments: false,
