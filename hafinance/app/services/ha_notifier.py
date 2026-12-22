@@ -205,6 +205,14 @@ class HomeAssistantNotifier:
                 "balance_updated_at": acc.get("balance_updated_at"),
                 **({"iban_last4": iban_raw[-4:]} if len(iban_raw) >= 4 else {}),
             }
+            if acc.get("forecast_30d"):
+                f30 = acc["forecast_30d"]
+                extra["projected_30d_balance"] = f30.get("ending_balance")
+                extra["projected_min_30d_balance"] = f30.get("min_balance")
+                extra["projected_min_30d_date"] = f30.get("min_balance_date")
+                if f30.get("threshold") is not None:
+                    extra["alert_threshold"] = f30.get("threshold")
+                extra["below_threshold_30d"] = bool(f30.get("below_threshold"))
             sensors.append(
                 (
                     entity_id,
@@ -260,4 +268,24 @@ class HomeAssistantNotifier:
         except Exception as exc:
             logger.warning("Calcul prévision fin de mois pour capteur HA ignoré : %s", exc)
             forecast = None
+
+        # Attach 30-day per-account projected low-balance attributes to checking/savings HA sensors
+        try:
+            from app.services.cashflow_forecast import CashflowForecastService
+
+            cf_svc = CashflowForecastService(database)
+            for acc in accounts:
+                if acc.get("account_type") in ("checking", "savings"):
+                    fc = cf_svc.get_forecast(days=30, account_id=int(acc["id"]), include_detected_incomes=True)
+                    fs = fc["summary"]
+                    acc["forecast_30d"] = {
+                        "ending_balance": fs["ending_balance"],
+                        "min_balance": fs["min_balance"],
+                        "min_balance_date": fs["min_balance_date"],
+                        "threshold": fc.get("threshold"),
+                        "below_threshold": fs["below_threshold"],
+                    }
+        except Exception as exc:
+            logger.warning("Calcul prévision 30j par compte pour HA ignoré : %s", exc)
+
         return self.publish_sensors(summary, accounts=accounts, cash_forecast=forecast)

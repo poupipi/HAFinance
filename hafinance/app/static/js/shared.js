@@ -16,6 +16,11 @@ export const state = {
   categories: [],
   accounts: [],
   recurringMonths: 12,
+  cashflowForecast: {
+    days: 60,
+    account_id: "",
+    include_detected_incomes: true,
+  },
   analyticsFilters: {
     period: "12m",
     date_from: "",

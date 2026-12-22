@@ -1,11 +1,19 @@
 import { api } from "../api.js";
-import { fmtDate, fmtEur, fmtMonth, renderCashflowChart, renderDonutChart, renderNetWorthChart } from "../charts.js";
+import { fmtDate, fmtEur, fmtMonth, renderCashflowChart, renderCashflowForecastChart, renderDonutChart, renderNetWorthChart } from "../charts.js";
 import { accountTypeLabel, applyCategoryTintToRowAndSelect, blendWithThemeSurface, categoryRowStyle, categorySelectStyle, esc, freqLabel, hexToRgba, mountDateRangeCalendar, renderCurrentTab, renderGroupedCategoryOptions, setBanner, state, switchTab, toast } from "../shared.js";
 
 export async function renderDashboard() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
-  const data = await api.dashboard();
+  const cfState = state.cashflowForecast;
+  const [data, initialForecast] = await Promise.all([
+    api.dashboard(),
+    api.cashflowForecast({
+      days: cfState.days || 60,
+      accountId: cfState.account_id || "",
+      includeDetectedIncomes: cfState.include_detected_incomes !== false,
+    }),
+  ]);
   state.accounts = data.accounts;
 
   actions.innerHTML = data.has_demo_data
@@ -105,30 +113,115 @@ export async function renderDashboard() {
         }
       </div>`;
 
-  const cf = data.cash_forecast || {};
-  const upcoming30d = cf.upcoming_30d || [];
-  const upcomingHtml = upcoming30d.length
-    ? upcoming30d
-        .slice(0, 6)
-        .map(
-          (u) => `
-      <div class="account-row" style="padding:7px 0;">
-        <div>
-          <div style="font-weight:600;font-size:0.88rem;">
-            ${esc(u.name)}
-            <span class="badge ${u.frequency === "yearly" || u.frequency === "quarterly" ? "badge-loan" : ""}" style="margin-left:4px;">${freqLabel(u.frequency)}</span>
-            ${u.in_current_month ? `<span class="badge badge-checking" style="margin-left:3px;">Ce mois</span>` : ""}
-          </div>
-          <div class="muted" style="font-size:0.76rem;">
-            <span class="dot" style="background:${esc(u.category_color)}"></span>
-            ${esc(fmtDate(u.next_expected_date))} (${u.days_until === 0 ? "aujourd'hui" : `dans ${u.days_until} j`})
-          </div>
-        </div>
-        <div class="num negative" style="font-weight:700;">-${fmtEur(u.expected_amount)}</div>
+  const renderForecastBody = (fc) => {
+    const fs = fc.summary || {};
+    const evs = fc.events || [];
+    const alertLevel = fs.alert_level ?? 0;
+
+    const breachHtml = fs.below_threshold
+      ? `
+      <div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.1);color:#fca5a5;font-size:0.84rem;">
+        ⚠️ <strong>Alerte trésorerie :</strong> le solde prévisionnel passe sous
+        <strong>${fmtEur(alertLevel)}</strong> dès le <strong>${esc(fmtDate(fs.first_breach_date))}</strong>
+        (point bas estimé : <strong>${fmtEur(fs.min_balance)}</strong> le ${esc(fmtDate(fs.min_balance_date))}).
       </div>`
-        )
-        .join("")
-    : `<div class="muted" style="font-size:0.83rem;padding:8px 0;">Aucune échéance fixe confirmée dans les 30 prochains jours.</div>`;
+      : "";
+
+    const sourceBadge = (ev) => {
+      if (ev.source_kind === "detected_income") return `<span class="badge badge-savings" title="Revenu régulier détecté automatiquement">Revenu auto</span>`;
+      if (ev.source_kind === "detected_transfer") return `<span class="badge" title="Virement permanent récurrent détecté">Virement perm.</span>`;
+      const cls = ev.frequency === "yearly" || ev.frequency === "quarterly" ? "badge-loan" : "";
+      return `<span class="badge ${cls}">${freqLabel(ev.frequency)}</span>`;
+    };
+
+    const eventsTableHtml = evs.length
+      ? `
+      <details style="margin-top:14px;" ${evs.length <= 12 ? "open" : ""}>
+        <summary style="cursor:pointer;font-weight:600;font-size:0.86rem;user-select:none;">
+          📋 Calendrier détaillé des ${evs.length} échéance(s) sur ${fc.days} jours
+        </summary>
+        <div class="table-wrap" style="max-height:280px;overflow-y:auto;margin-top:8px;">
+          <table style="font-size:0.81rem;">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Opération</th>
+                ${fc.selected_account_id === null ? "<th>Compte</th>" : ""}
+                <th class="num">Montant</th>
+                <th class="num">Solde après</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${evs
+                .map((ev) => {
+                  const isLow = Number(ev.running_balance) < alertLevel;
+                  return `
+                <tr style="${isLow ? "background:rgba(239,68,68,0.08);" : ""}">
+                  <td style="white-space:nowrap;font-weight:600;">
+                    ${esc(fmtDate(ev.date))}
+                    <span class="muted" style="font-size:0.72rem;">(${ev.days_until === 0 ? "auj." : `J+${ev.days_until}`})</span>
+                  </td>
+                  <td>
+                    <span class="dot" style="background:${esc(ev.category_color || "#64748b")};margin-right:4px;"></span>
+                    <strong>${esc(ev.name)}</strong>
+                    <span style="margin-left:5px;">${sourceBadge(ev)}</span>
+                  </td>
+                  ${fc.selected_account_id === null ? `<td class="muted">${esc(ev.account_name || "—")}</td>` : ""}
+                  <td class="num ${ev.amount >= 0 ? "positive" : "negative"}" style="font-weight:700;white-space:nowrap;">
+                    ${ev.amount >= 0 ? "+" : ""}${fmtEur(ev.amount)}
+                  </td>
+                  <td class="num ${isLow ? "negative" : ""}" style="font-weight:600;white-space:nowrap;">
+                    ${fmtEur(ev.running_balance)}
+                  </td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </details>`
+      : `<div class="muted" style="font-size:0.83rem;margin-top:12px;">Aucune échéance fixe prévue sur les ${fc.days} prochains jours pour cette sélection. Confirme tes abonnements dans l'onglet <strong>Abonnements</strong> pour enrichir la prévision.</div>`;
+
+    return `
+      ${breachHtml}
+      <div class="kpi-grid" style="margin-bottom:12px;">
+        <div class="step-box" style="margin-bottom:0;">
+          <div class="kpi-label">Solde actuel</div>
+          <div style="font-size:1.22rem;font-weight:750;" class="${fs.starting_balance < 0 ? "negative" : ""}">${fmtEur(fs.starting_balance)}</div>
+          <div class="muted" style="font-size:0.74rem;">Au ${esc(fmtDate(fc.as_of))}</div>
+        </div>
+        <div class="step-box" style="margin-bottom:0;${fs.below_threshold ? "border-color:rgba(239,68,68,0.5);" : ""}">
+          <div class="kpi-label">Point bas (creux)</div>
+          <div style="font-size:1.22rem;font-weight:750;" class="${fs.below_threshold ? "negative" : "positive"}">${fmtEur(fs.min_balance)}</div>
+          <div class="muted" style="font-size:0.74rem;">Le ${esc(fmtDate(fs.min_balance_date))}</div>
+        </div>
+        <div class="step-box" style="margin-bottom:0;">
+          <div class="kpi-label">Entrées / Sorties (${fc.days} j)</div>
+          <div style="font-size:1.05rem;font-weight:750;">
+            <span class="positive">+${fmtEur(fs.total_inflows)}</span>
+            <span class="muted"> / </span>
+            <span class="negative">-${fmtEur(fs.total_outflows)}</span>
+          </div>
+          <div class="muted" style="font-size:0.74rem;">${fs.events_count} opération(s) prévue(s)</div>
+        </div>
+        <div class="step-box" style="margin-bottom:0;">
+          <div class="kpi-label">Solde estimé à J+${fc.days}</div>
+          <div style="font-size:1.22rem;font-weight:750;" class="${fs.ending_balance >= alertLevel ? "positive" : "negative"}">${fmtEur(fs.ending_balance)}</div>
+          <div class="muted" style="font-size:0.74rem;">Variation : ${fs.net_change >= 0 ? "+" : ""}${fmtEur(fs.net_change)}</div>
+        </div>
+      </div>
+      ${renderCashflowForecastChart(fc)}
+      ${eventsTableHtml}
+    `;
+  };
+
+  const fcAccounts = initialForecast.accounts || [];
+  const fcAccountOpts = fcAccounts
+    .map(
+      (a) =>
+        `<option value="${a.id}" ${String(cfState.account_id) === String(a.id) ? "selected" : ""}>${esc(a.name)} (${fmtEur(a.balance)})</option>`
+    )
+    .join("");
 
   root.innerHTML = `
     <div class="kpi-grid">
@@ -159,6 +252,42 @@ export async function renderDashboard() {
       </div>
     </div>
 
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header" style="flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+        <div>
+          <h2 style="margin:0;">🔮 Prévision de trésorerie (30 / 60 / 90 jours)</h2>
+          <div class="muted" style="font-size:0.78rem;margin-top:2px;">
+            Projette tes revenus fixes, abonnements mensuels, échéances trimestrielles/annuelles et virements permanents par compte
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="cf-account-select" style="width:auto;min-width:210px;padding:5px 9px;">
+            <option value="">Tous les comptes courants (${fcAccounts.length})</option>
+            ${fcAccountOpts}
+          </select>
+          <div style="display:inline-flex;gap:4px;">
+            ${[30, 60, 90]
+              .map(
+                (d) =>
+                  `<button type="button" class="btn btn-sm ${(cfState.days || 60) === d ? "" : "btn-secondary"} btn-cf-days" data-days="${d}">${d} j</button>`
+              )
+              .join("")}
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:4px;">
+            <input type="number" step="50" id="cf-threshold-input" value="${initialForecast.threshold !== null && initialForecast.threshold !== undefined ? esc(initialForecast.threshold) : ""}" placeholder="Seuil €" style="width:92px;padding:5px 7px;font-size:0.82rem;" title="Seuil d'alerte de trésorerie pour ce compte (aussi publié vers Home Assistant)" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-save-threshold" title="Enregistrer le seuil d'alerte">💾</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.78rem;color:var(--text-muted);cursor:pointer;">
+            <input type="checkbox" id="chk-cf-detected-inc" ${cfState.include_detected_incomes !== false ? "checked" : ""} style="width:auto;" />
+            Revenus auto
+          </label>
+        </div>
+      </div>
+      <div id="dash-cashflow-forecast-body">
+        ${renderForecastBody(initialForecast)}
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <div class="section-header"><h2>📈 Évolution du Patrimoine Net</h2></div>
@@ -166,24 +295,10 @@ export async function renderDashboard() {
       </div>
       <div class="card">
         <div class="section-header">
-          <h2>🔮 Prévision fin de mois & Échéances (30 j)</h2>
-          <span class="badge">${cf.days_left_in_month ?? 0} j restants</span>
+          <h2>Mes comptes</h2>
+          <button class="btn btn-secondary btn-sm" id="btn-dash-add-acc">+ Compte</button>
         </div>
-        <div class="kpi-grid" style="margin-bottom:10px;grid-template-columns:repeat(2,minmax(0,1fr));">
-          <div class="step-box" style="margin-bottom:0;">
-            <div class="kpi-label">Reste à vivre estimé (fin de mois)</div>
-            <div style="font-size:1.25rem;font-weight:750;" class="${(cf.projected_month_end_cash ?? s.cash_total) >= 0 ? "positive" : "negative"}">
-              ${fmtEur(cf.projected_month_end_cash ?? s.cash_total)}
-            </div>
-            <div class="muted" style="font-size:0.74rem;">Solde ${fmtEur(s.cash_total)} − Fixes restants ${fmtEur(cf.remaining_fixed_this_month || 0)}</div>
-          </div>
-          <div class="step-box" style="margin-bottom:0;">
-            <div class="kpi-label">Prélèvements fixes (30 prochains j)</div>
-            <div style="font-size:1.25rem;font-weight:750;" class="negative">-${fmtEur(cf.upcoming_30d_total || 0)}</div>
-            <div class="muted" style="font-size:0.74rem;">${upcoming30d.length} échéance(s) confirmée(s)</div>
-          </div>
-        </div>
-        ${upcomingHtml}
+        ${accountsHtml}
       </div>
     </div>
 
@@ -198,25 +313,69 @@ export async function renderDashboard() {
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <div class="section-header">
-          <h2>Mes comptes</h2>
-          <button class="btn btn-secondary btn-sm" id="btn-dash-add-acc">+ Compte</button>
-        </div>
-        ${accountsHtml}
+    <div class="card">
+      <div class="section-header">
+        <h2>Abonnements confirmés ${data.recurring_monthly_total ? `(${fmtEur(data.recurring_monthly_total)}/mois)` : ""}</h2>
+        <button class="btn ${data.recurring_proposals_count > 0 ? "" : "btn-secondary"} btn-sm" id="btn-dash-go-rec">
+          ${data.recurring_proposals_count > 0 ? `🔔 ${data.recurring_proposals_count} à confirmer` : "Gérer →"}
+        </button>
       </div>
-      <div class="card">
-        <div class="section-header">
-          <h2>Abonnements confirmés ${data.recurring_monthly_total ? `(${fmtEur(data.recurring_monthly_total)}/mois)` : ""}</h2>
-          <button class="btn ${data.recurring_proposals_count > 0 ? "" : "btn-secondary"} btn-sm" id="btn-dash-go-rec">
-            ${data.recurring_proposals_count > 0 ? `🔔 ${data.recurring_proposals_count} à confirmer` : "Gérer →"}
-          </button>
-        </div>
-        ${recurringHtml}
-      </div>
+      ${recurringHtml}
     </div>
   `;
+
+  const refreshForecast = async () => {
+    const bodyEl = document.getElementById("dash-cashflow-forecast-body");
+    if (!bodyEl) return;
+    bodyEl.style.opacity = "0.6";
+    try {
+      const fc = await api.cashflowForecast({
+        days: cfState.days || 60,
+        accountId: cfState.account_id || "",
+        includeDetectedIncomes: cfState.include_detected_incomes !== false,
+      });
+      bodyEl.innerHTML = renderForecastBody(fc);
+      const thrInp = document.getElementById("cf-threshold-input");
+      if (thrInp) thrInp.value = fc.threshold !== null && fc.threshold !== undefined ? String(fc.threshold) : "";
+      document.querySelectorAll(".btn-cf-days").forEach((b) => {
+        b.classList.toggle("btn-secondary", Number(b.dataset.days) !== Number(cfState.days));
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      bodyEl.style.opacity = "1";
+    }
+  };
+
+  document.getElementById("cf-account-select")?.addEventListener("change", (e) => {
+    cfState.account_id = e.target.value;
+    refreshForecast();
+  });
+  document.querySelectorAll(".btn-cf-days").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      cfState.days = Number(btn.dataset.days);
+      refreshForecast();
+    });
+  });
+  document.getElementById("chk-cf-detected-inc")?.addEventListener("change", (e) => {
+    cfState.include_detected_incomes = Boolean(e.target.checked);
+    refreshForecast();
+  });
+  document.getElementById("btn-cf-save-threshold")?.addEventListener("click", async () => {
+    const raw = document.getElementById("cf-threshold-input")?.value?.trim() ?? "";
+    const val = raw === "" ? null : Number(raw);
+    if (val !== null && Number.isNaN(val)) {
+      toast("Seuil invalide.", "error");
+      return;
+    }
+    try {
+      await api.setCashflowThreshold(cfState.account_id || null, val);
+      toast(val === null ? "Seuil d'alerte supprimé." : `Seuil d'alerte enregistré : ${fmtEur(val)}`, "success");
+      refreshForecast();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
 
   document.getElementById("btn-seed-demo")?.addEventListener("click", async () => {
     await api.seedDemo();

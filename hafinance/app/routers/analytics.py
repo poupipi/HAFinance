@@ -7,7 +7,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app.routers import get_db
+from app.routers import compute_summary, get_db, publish_ha_sensors
+from app.services.cashflow_forecast import CashflowForecastService
 from app.services.recurring import RecurringService
 
 router = APIRouter()
@@ -348,5 +349,37 @@ def get_analytics(
             "variable_income_total": var_inc_total,
         },
     }
+
+
+# ------------------------------------------------------------------
+# Cashflow Forecast (30 / 60 / 90 days per checking/savings account)
+# ------------------------------------------------------------------
+class CashflowThresholdPayload(BaseModel):
+    account_id: int | None = None
+    threshold: float | None = None
+
+
+@router.get("/api/cashflow/forecast")
+def get_cashflow_forecast(
+    days: int = Query(60, ge=7, le=365),
+    account_id: int | None = None,
+    include_detected_incomes: bool = Query(True),
+) -> dict[str, Any]:
+    return CashflowForecastService(get_db()).get_forecast(
+        days=days,
+        account_id=account_id,
+        include_detected_incomes=include_detected_incomes,
+    )
+
+
+@router.post("/api/cashflow/threshold")
+def set_cashflow_threshold(payload: CashflowThresholdPayload) -> dict[str, Any]:
+    svc = CashflowForecastService(get_db())
+    saved = svc.set_threshold(payload.account_id, payload.threshold)
+    try:
+        publish_ha_sensors(compute_summary())
+    except Exception:
+        pass
+    return {"account_id": payload.account_id, "threshold": saved}
 
 

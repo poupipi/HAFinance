@@ -1718,3 +1718,155 @@ export function renderNetWorthChart(snapshots, summary = {}) {
     ${compositionBar}
   `;
 }
+
+export function renderCashflowForecastChart(fc) {
+  const pts = fc?.points || [];
+  const events = fc?.events || [];
+  const s = fc?.summary || {};
+  if (pts.length < 2) {
+    return `<div class="muted" style="padding:20px;text-align:center;">Aucune donnée de prévision disponible.</div>`;
+  }
+
+  const threshold = fc.threshold !== null && fc.threshold !== undefined ? Number(fc.threshold) : null;
+  const alertLevel = threshold !== null ? threshold : 0;
+  const vals = pts.map((p) => Number(p.balance || 0));
+  if (threshold !== null) vals.push(threshold);
+  vals.push(0);
+
+  const rawMin = Math.min(...vals);
+  const rawMax = Math.max(...vals);
+  const span = Math.max(100, rawMax - rawMin);
+  const yMin = rawMin - span * 0.12;
+  const yMax = rawMax + span * 0.14;
+
+  const w = 840;
+  const h = 235;
+  const padL = 72;
+  const padR = 20;
+  const padT = 22;
+  const padB = 30;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+
+  const xOf = (idx) => padL + (idx / Math.max(1, pts.length - 1)) * cw;
+  const yOf = (v) => padT + ch - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * ch;
+
+  // Horizontal grid + Y labels
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (ch / 4) * i;
+    const val = yMax - ((yMax - yMin) / 4) * i;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+    grid += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${fmtAxisEur(val)}</text>`;
+  }
+
+  // Subtle vertical month boundaries (1st of each month)
+  let monthMarkers = "";
+  pts.forEach((p, idx) => {
+    if (idx > 0 && p.date.endsWith("-01")) {
+      const mx = xOf(idx);
+      monthMarkers += `
+        <line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${(padT + ch).toFixed(1)}" stroke="var(--border)" stroke-width="1" stroke-dasharray="2 3" opacity="0.7" />
+        <text x="${(mx + 4).toFixed(1)}" y="${(padT + 11).toFixed(1)}" font-size="9" fill="var(--text-muted)">${escSvg(fmtMonth(p.date.slice(0, 7)))}</text>`;
+    }
+  });
+
+  // Zero line & optional alert threshold line
+  let refLines = "";
+  if (yMin < 0 && yMax > 0) {
+    const zy = yOf(0);
+    refLines += `<line x1="${padL}" y1="${zy.toFixed(1)}" x2="${w - padR}" y2="${zy.toFixed(1)}" stroke="#ef4444" stroke-width="1.2" opacity="0.55" />`;
+  }
+  if (threshold !== null) {
+    const ty = yOf(threshold);
+    refLines += `
+      <line x1="${padL}" y1="${ty.toFixed(1)}" x2="${w - padR}" y2="${ty.toFixed(1)}" stroke="#f59e0b" stroke-width="1.7" stroke-dasharray="6 4" />
+      <text x="${(w - padR - 4).toFixed(1)}" y="${Math.max(padT + 11, ty - 5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="700" fill="#f59e0b">Seuil d'alerte : ${fmtEur(threshold)}</text>`;
+  }
+
+  // Step-like daily curve (accurate day-by-day trajectory)
+  const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(p.balance).toFixed(1)}`).join(" ");
+  const baselineY = Math.min(padT + ch, Math.max(padT, yOf(Math.max(0, yMin))));
+  const areaD = `${lineD} L${xOf(pts.length - 1).toFixed(1)},${baselineY.toFixed(1)} L${xOf(0).toFixed(1)},${baselineY.toFixed(1)} Z`;
+  const strokeCol = s.below_threshold ? "#f59e0b" : "#3b82f6";
+
+  // Group events by date for crisp tooltips on event days
+  const evByDate = new Map();
+  events.forEach((ev) => {
+    if (!evByDate.has(ev.date)) evByDate.set(ev.date, []);
+    evByDate.get(ev.date).push(ev);
+  });
+
+  let eventDots = "";
+  let minIdx = 0;
+  pts.forEach((p, idx) => {
+    if (p.date === s.min_balance_date) minIdx = idx;
+    const dayEvs = evByDate.get(p.date);
+    if (!dayEvs || !dayEvs.length) return;
+    const px = xOf(idx);
+    const py = yOf(p.balance);
+    const isBelow = p.balance < alertLevel;
+    const hasMajor = dayEvs.some((e) => e.frequency === "quarterly" || e.frequency === "yearly");
+    const col = isBelow ? "#ef4444" : p.delta >= 0 ? "#10b981" : "#f97316";
+    const r = hasMajor ? 4.3 : 3.2;
+    const lines = [
+      `${fmtDate(p.date)} • Solde estimé : ${fmtEur(p.balance)}`,
+      ...dayEvs.map((e) => `${e.amount >= 0 ? "+" : ""}${fmtEur(e.amount)} — ${e.name}`),
+    ];
+    eventDots += `
+      <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${r}" fill="${col}" stroke="var(--card)" stroke-width="1.1">
+        <title>${escSvg(lines.join("\n"))}</title>
+      </circle>`;
+  });
+
+  // Highlighted lowest balance marker ("Point bas")
+  const minPt = pts[minIdx] || pts[0];
+  const minX = xOf(minIdx);
+  const minY = yOf(minPt.balance);
+  const minColor = minPt.balance < alertLevel ? "#ef4444" : "#38bdf8";
+  const minNearRight = minX > w - padR - 150;
+  const minAnchor = minNearRight ? "end" : "start";
+  const minLabelX = minNearRight ? minX - 8 : minX + 8;
+  const minLabelY = Math.min(padT + ch - 6, Math.max(padT + 14, minY + 14));
+  const minMarker = `
+    <g>
+      <circle cx="${minX.toFixed(1)}" cy="${minY.toFixed(1)}" r="6" fill="none" stroke="${minColor}" stroke-width="2" />
+      <circle cx="${minX.toFixed(1)}" cy="${minY.toFixed(1)}" r="3.2" fill="${minColor}" />
+      <text x="${minLabelX.toFixed(1)}" y="${minLabelY.toFixed(1)}" text-anchor="${minAnchor}" font-size="10" font-weight="700" fill="${minColor}">
+        Point bas : ${fmtEur(minPt.balance)} (${fmtDate(minPt.date)})
+      </text>
+    </g>`;
+
+  // X-axis date ticks (5–6 evenly spaced labels)
+  const tickCount = Math.min(6, pts.length);
+  let xLabels = "";
+  for (let i = 0; i < tickCount; i++) {
+    const idx = tickCount === 1 ? 0 : Math.round((i / (tickCount - 1)) * (pts.length - 1));
+    xLabels += `<text x="${xOf(idx).toFixed(1)}" y="${h - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">${fmtDate(pts[idx].date)}</text>`;
+  }
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;">
+      <defs>
+        <linearGradient id="cfForecastGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${strokeCol}" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="${strokeCol}" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      ${grid}
+      ${monthMarkers}
+      ${refLines}
+      <path d="${areaD}" fill="url(#cfForecastGrad)" />
+      <path d="${lineD}" fill="none" stroke="${strokeCol}" stroke-width="2.3" stroke-linejoin="round" />
+      ${eventDots}
+      ${minMarker}
+      ${xLabels}
+    </svg>
+    <div style="display:flex;gap:14px;justify-content:center;font-size:0.76rem;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;align-items:center;">
+      <span><span class="dot" style="background:#10b981"></span> Entrée (revenu / virement)</span>
+      <span><span class="dot" style="background:#f97316"></span> Sortie fixe (abonnement / crédit)</span>
+      <span><span class="dot" style="background:#ef4444"></span> Sous le seuil d'alerte</span>
+      ${threshold !== null ? `<span><span class="dot" style="background:#f59e0b"></span> Seuil (${fmtEur(threshold)})</span>` : ""}
+    </div>
+  `;
+}

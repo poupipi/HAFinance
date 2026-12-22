@@ -75,6 +75,24 @@ async function uploadFileChunked(file, target, meta = {}) {
 
 export const api = {
   dashboard: () => apiRequest("api/dashboard"),
+  cashflowForecast: ({ days = 60, accountId = "", includeDetectedIncomes = true } = {}) => {
+    const qs = new URLSearchParams({
+      days: String(days),
+      include_detected_incomes: includeDetectedIncomes ? "true" : "false",
+    });
+    if (accountId !== "" && accountId !== null && accountId !== undefined) {
+      qs.set("account_id", String(accountId));
+    }
+    return apiRequest(`api/cashflow/forecast?${qs.toString()}`);
+  },
+  setCashflowThreshold: (accountId, threshold) =>
+    apiRequest("api/cashflow/threshold", {
+      method: "POST",
+      body: {
+        account_id: accountId !== "" && accountId !== null && accountId !== undefined ? Number(accountId) : null,
+        threshold: threshold !== "" && threshold !== null && threshold !== undefined ? Number(threshold) : null,
+      },
+    }),
   analytics: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {

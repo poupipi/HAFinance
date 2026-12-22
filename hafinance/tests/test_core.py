@@ -2641,6 +2641,175 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
         assert "Monster Truck Toy" in client.get(f"/api/transactions/{sib_tx}").json()["description"]
 
 
+def test_cashflow_forecast_per_account_30_60_90_and_threshold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """30/60/90-day cashflow forecast projects per-account balances, quarterly bills, auto-incomes,
+    standing transfers, alert thresholds, and enriches HA account sensors."""
+    from datetime import date, timedelta
+    import app.main as main_mod
+    import app.routers as routers_mod
+    import app.services.ha_notifier as hn_mod
+    from app.config import settings
+    from app.services.cashflow_forecast import project_occurrences
+
+    today = date.today()
+
+    # Unit check: project_occurrences never double-counts an event booked today
+    occ_today = project_occurrences(today.isoformat(), "monthly", today, today + timedelta(days=40))
+    assert len(occ_today) == 1
+    assert occ_today[0] > today
+    occ_weekly = project_occurrences((today - timedelta(days=3)).isoformat(), "weekly", today, today + timedelta(days=20))
+    assert len(occ_weekly) == 3
+
+    test_db = Database(tmp_path / "cashflow_fc.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(routers_mod, "_db_override", test_db, raising=False)
+
+    # Helper to subtract exact calendar months cleanly
+    def _months_ago(d: date, m: int, offset_days: int = 0) -> str:
+        y = d.year
+        mo = d.month - m
+        while mo <= 0:
+            mo += 12
+            y -= 1
+        import calendar
+        day = min(d.day, calendar.monthrange(y, mo)[1])
+        return (date(y, mo, day) + timedelta(days=offset_days)).isoformat()
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        logement_cat = cats["Logement & Crédit"]
+        assur_cat = cats["Assurances & Santé"]
+        revenus_cat = cats["Salaire & Revenus"]
+        transfer_cat = cats["Virements internes"]
+
+        acc_commun = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('Compte Commun', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 1200.0, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        acc_perso = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('Compte Perso', 'DKB', 'checking', 'DE44500105175407324931', 'EUR', 2500.0, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+
+        def add_tx(acc: int, dh: str, dt: str, amt: float, cp: str, desc: str, cid: int) -> int:
+            return conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc, dh, dt, amt, cp, desc, cid),
+            ).lastrowid
+
+        # 1. Monthly mortgage (-900€) on Compte Commun: booked 1 month ago + 10 days -> next due in +10 days!
+        add_tx(acc_commun, "m_old", _months_ago(today, 2, 10), -900.0, "Banque Immo", "Echeance credit", logement_cat)
+        add_tx(acc_commun, "m_last", _months_ago(today, 1, 10), -900.0, "Banque Immo", "Echeance credit", logement_cat)
+
+        # 2. Quarterly insurance (-250€) on Compte Commun: booked 3 months ago + 40 days -> next due in +40 days (outside 30d, inside 60d/90d!)
+        add_tx(acc_commun, "q_old", _months_ago(today, 6, 40), -250.0, "Assurance Trim", "Cotisation", assur_cat)
+        add_tx(acc_commun, "q_last", _months_ago(today, 3, 40), -250.0, "Assurance Trim", "Cotisation", assur_cat)
+
+        # 3. Unregistered auto-detected monthly salary (+3000€) on Compte Perso: next due in +14 days
+        add_tx(acc_perso, "sal_1", _months_ago(today, 2, 14), 3000.0, "Employeur SA", "Salaire mensuel", revenus_cat)
+        add_tx(acc_perso, "sal_2", _months_ago(today, 1, 14), 3000.0, "Employeur SA", "Salaire mensuel", revenus_cat)
+
+        # 4. Monthly standing internal transfer (Perso -> Commun, 1500€): next due in +18 days (AFTER the -900€ dip!)
+        add_tx(acc_perso, "tr_out_1", _months_ago(today, 2, 18), -1500.0, "Compte Commun", "Alimentation commun", transfer_cat)
+        add_tx(acc_perso, "tr_out_2", _months_ago(today, 1, 18), -1500.0, "Compte Commun", "Alimentation commun", transfer_cat)
+        add_tx(acc_commun, "tr_in_1", _months_ago(today, 2, 18), 1500.0, "Compte Perso", "Alimentation commun", transfer_cat)
+        add_tx(acc_commun, "tr_in_2", _months_ago(today, 1, 18), 1500.0, "Compte Perso", "Alimentation commun", transfer_cat)
+
+        # Confirm the 2 recurring expenses in recurring_items
+        conn.execute(
+            "INSERT INTO recurring_items (name, match_pattern, direction, frequency, expected_amount, category_id, next_expected_date, is_active, created_at) "
+            "VALUES ('Banque Immo', 'banque immo', 'expense', 'monthly', 900.0, ?, ?, 1, '2026-01-01T00:00:00Z')",
+            (logement_cat, (today + timedelta(days=10)).isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO recurring_items (name, match_pattern, direction, frequency, expected_amount, category_id, next_expected_date, is_active, created_at) "
+            "VALUES ('Assurance Trim', 'assurance trim', 'expense', 'quarterly', 250.0, ?, ?, 1, '2026-01-01T00:00:00Z')",
+            (assur_cat, (today + timedelta(days=40)).isoformat()),
+        )
+
+    with TestClient(main_mod.app) as client:
+        # 1. 30-day forecast on Compte Commun
+        fc30 = client.get(f"/api/cashflow/forecast?days=30&account_id={acc_commun}").json()
+        assert fc30["days"] == 30
+        assert fc30["selected_account_id"] == acc_commun
+        assert fc30["summary"]["starting_balance"] == pytest.approx(1200.0)
+        assert fc30["summary"]["min_balance"] == pytest.approx(300.0)  # 1200 - 900 dip before +1500 transfer
+        assert fc30["summary"]["ending_balance"] == pytest.approx(1800.0)  # 1200 - 900 + 1500
+        ev_names_30 = [e["name"] for e in fc30["events"]]
+        assert "Banque Immo" in ev_names_30
+        assert any("Compte Perso" in n for n in ev_names_30)  # Standing transfer inflow detected for single-account view
+        assert "Assurance Trim" not in ev_names_30  # Due at +40d, outside 30d
+        assert "Employeur SA" not in ev_names_30  # On Compte Perso, not Compte Commun
+
+        # 2. 60-day forecast on Compte Commun includes the quarterly insurance at +40d
+        fc60 = client.get(f"/api/cashflow/forecast?days=60&account_id={acc_commun}").json()
+        ev_names_60 = [e["name"] for e in fc60["events"]]
+        assert "Assurance Trim" in ev_names_60
+
+        # 3. 90-day global forecast (all accounts): cancels internal standing transfers, includes auto-detected salary
+        fc90_all = client.get("/api/cashflow/forecast?days=90&include_detected_incomes=true").json()
+        assert fc90_all["selected_account_id"] is None
+        assert fc90_all["summary"]["starting_balance"] == pytest.approx(3700.0)
+        assert any(e["name"] == "Employeur SA" and e["source_kind"] == "detected_income" for e in fc90_all["events"])
+        assert not any(e["source_kind"] == "detected_transfer" for e in fc90_all["events"])
+
+        fc90_no_auto = client.get("/api/cashflow/forecast?days=90&include_detected_incomes=false").json()
+        assert not any(e["source_kind"] == "detected_income" for e in fc90_no_auto["events"])
+
+        # 4. Persist alert threshold (500€) on Compte Commun -> triggers below_threshold on the 300€ dip
+        r_thr = client.post("/api/cashflow/threshold", json={"account_id": acc_commun, "threshold": 500.0})
+        assert r_thr.status_code == 200
+        assert r_thr.json()["threshold"] == pytest.approx(500.0)
+
+        fc30_alert = client.get(f"/api/cashflow/forecast?days=30&account_id={acc_commun}").json()
+        assert fc30_alert["threshold"] == pytest.approx(500.0)
+        assert fc30_alert["summary"]["below_threshold"] is True
+        assert fc30_alert["summary"]["first_breach_date"] == fc30_alert["summary"]["min_balance_date"]
+
+        # 5. HA notifier enriches per-account sensors with 30d forecast & alert threshold attributes
+        posted: dict[str, dict] = {}
+
+        class DummyResp:
+            status_code = 200
+
+        class DummyClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, json=None, headers=None):
+                posted[url.rsplit("/states/", 1)[-1]] = json
+                return DummyResp()
+
+        monkeypatch.setattr(settings, "supervisor_token", "fake_token")
+        monkeypatch.setattr(settings, "ha_publish_sensors", True)
+        monkeypatch.setattr(hn_mod.httpx, "Client", DummyClient)
+
+        ok = hn_mod.HomeAssistantNotifier().publish_all_from_db(
+            test_db,
+            {"cash_total": 3700.0, "investments_total": 0.0, "real_estate_total": 0.0, "loans_total": 0.0, "net_worth": 3700.0},
+        )
+        assert ok is True
+        cc_attrs = posted["sensor.hafinance_account_compte_commun"]["attributes"]
+        assert cc_attrs["projected_30d_balance"] == pytest.approx(1800.0)
+        assert cc_attrs["projected_min_30d_balance"] == pytest.approx(300.0)
+        assert cc_attrs["alert_threshold"] == pytest.approx(500.0)
+        assert cc_attrs["below_threshold_30d"] is True
+
+        # 6. Clearing threshold works cleanly
+        r_clr = client.post("/api/cashflow/threshold", json={"account_id": acc_commun, "threshold": None})
+        assert r_clr.status_code == 200
+        assert r_clr.json()["threshold"] is None
+
+
+
 
 
 

@@ -309,7 +309,7 @@ class RecurringService:
 
     def _load_debit_transactions(self, since_date: str | None = None) -> list[dict[str, Any]]:
         query = """
-            SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description, t.raw_json,
+            SELECT t.id, t.account_id, t.booking_date, t.amount, t.counterparty, t.description, t.raw_json,
                    t.category_id, COALESCE(c.kind, 'expense') AS cat_kind,
                    a.name AS account_name
             FROM transactions t
@@ -329,7 +329,7 @@ class RecurringService:
 
     def _load_credit_transactions(self, since_date: str | None = None) -> list[dict[str, Any]]:
         query = """
-            SELECT t.id, t.booking_date, t.amount, t.counterparty, t.description, t.raw_json,
+            SELECT t.id, t.account_id, t.booking_date, t.amount, t.counterparty, t.description, t.raw_json,
                    t.category_id, COALESCE(c.kind, 'income') AS cat_kind,
                    a.name AS account_name
             FROM transactions t
@@ -496,9 +496,12 @@ class RecurringService:
                     item["is_overdue"] = (today - last_d_obj).days > MAX_OVERDUE_DAYS.get(item["frequency"], 65)
                 except ValueError:
                     item["is_overdue"] = False
+                item["account_id"] = matched[-1].get("account_id")
+                item["account_name"] = matched[-1].get("account_name", "")
                 item["transactions"] = [
                     {
                         "id": t["id"],
+                        "account_id": t.get("account_id"),
                         "booking_date": t["booking_date"],
                         "amount": t["amount"],
                         "counterparty": t["counterparty"],
@@ -508,6 +511,8 @@ class RecurringService:
                     for t in reversed(matched[-24:])
                 ]
             else:
+                item["account_id"] = None
+                item["account_name"] = ""
                 item["transactions"] = []
                 item["is_overdue"] = False
             if item.get("is_active", 1):
