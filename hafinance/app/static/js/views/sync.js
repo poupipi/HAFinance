@@ -461,7 +461,13 @@ export async function renderSync() {
                         .join("");
                       return `
                   <tr>
-                    <td><strong>${esc(a.name)}</strong><div class="muted" style="font-size:0.75rem;">${esc(a.institution)}</div></td>
+                    <td>
+                      <div style="display:inline-flex;align-items:center;gap:6px;">
+                        <strong>${esc(a.name)}</strong>
+                        <button type="button" class="btn btn-ghost btn-sm btn-rename-account" data-id="${a.id}" data-name="${esc(a.name)}" style="padding:1px 6px;font-size:0.74rem;" title="Renommer ce compte">✏️</button>
+                      </div>
+                      <div class="muted" style="font-size:0.75rem;">${esc(a.institution)}</div>
+                    </td>
                     <td><span class="badge badge-${esc(a.account_type)}">${accountTypeLabel(a.account_type)}</span></td>
                     <td>
                       <div style="display:inline-flex;align-items:center;gap:6px;">
@@ -1346,6 +1352,20 @@ export async function renderSync() {
       }
     });
   });
+
+  document.querySelectorAll(".btn-rename-account").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const nextName = window.prompt(`Nouveau nom pour le compte "${b.dataset.name}" :`, b.dataset.name || "");
+      if (nextName === null || !nextName.trim() || nextName.trim() === b.dataset.name) return;
+      try {
+        await api.patchAccount(b.dataset.id, { name: nextName.trim() });
+        toast(`Compte renommé en "${nextName.trim()}" !`, "success");
+        renderSync();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    })
+  );
 
   document.querySelectorAll(".btn-edit-account-iban").forEach((b) =>
     b.addEventListener("click", async () => {

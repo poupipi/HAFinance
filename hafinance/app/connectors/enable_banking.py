@@ -325,7 +325,7 @@ class EnableBankingConnector:
                     conn.execute(
                         """
                         UPDATE accounts
-                        SET connection_id = ?, name = ?, institution = ?, iban = ?, currency = ?, is_active = 1
+                        SET connection_id = ?, name = COALESCE(NULLIF(TRIM(name), ''), ?), institution = ?, iban = ?, currency = ?, is_active = 1
                         WHERE id = ?
                         """,
                         (connection_id, acc_name, aspsp_name, iban, currency, existing["id"]),
