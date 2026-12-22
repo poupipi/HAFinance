@@ -115,6 +115,8 @@ def _publish_ha_sensors(summary: dict[str, float]) -> None:
 def scheduled_bank_sync() -> None:
     eb = EnableBankingConnector(db)
     notifier = HomeAssistantNotifier()
+    ai_svc = GeminiCategorizerService(db)
+    before_max_id = ai_svc.get_max_transaction_id()
     if eb.get_status()["configured"]:
         try:
             eb.sync_all(days_back=90)
@@ -137,6 +139,11 @@ def scheduled_bank_sync() -> None:
             reconcile_amazon_orders(db)
     except Exception as exc:
         logger.warning("Erreur job synchro Amazon IMAP: %s", exc)
+
+    try:
+        ai_svc.auto_categorize_new_transactions(since_tx_id=before_max_id)
+    except Exception as exc:
+        logger.warning("Erreur job auto-catégorisation IA Gemini: %s", exc)
 
     expiring = eb.get_expiring_connections(within_days=7)
     for item in expiring:

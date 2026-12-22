@@ -24,6 +24,7 @@ router = APIRouter()
 class AIConfigPayload(BaseModel):
     api_key: str | None = None
     model: str | None = None
+    auto_categorize_new: bool | None = None
 
 
 class AIApplyItem(BaseModel):
@@ -83,7 +84,11 @@ def ai_list_models() -> list[str]:
 @router.post("/api/ai/config")
 def ai_save_config(payload: AIConfigPayload) -> dict[str, Any]:
     svc = GeminiCategorizerService(get_db())
-    svc.save_config(api_key=payload.api_key, model=payload.model)
+    svc.save_config(
+        api_key=payload.api_key,
+        model=payload.model,
+        auto_categorize_new=payload.auto_categorize_new,
+    )
     return svc.get_status()
 
 
@@ -236,6 +241,8 @@ def eb_sync(request: Request, days_back: int = 90, force_full: bool = False) -> 
         fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
         psu_ip = fwd or (request.client.host if request.client else None)
         psu_ua = request.headers.get("user-agent")
+        ai_svc = GeminiCategorizerService(get_db())
+        before_max_id = ai_svc.get_max_transaction_id()
         res = EnableBankingConnector(get_db()).sync_all(
             days_back=days_back,
             force_full=force_full,
@@ -251,6 +258,11 @@ def eb_sync(request: Request, days_back: int = 90, force_full: bool = False) -> 
                 reconcile_amazon_orders(get_db())
         except Exception as exc:
             res["amazon_imap_error"] = str(exc)
+        ai_res = ai_svc.auto_categorize_new_transactions(since_tx_id=before_max_id)
+        if ai_res.get("considered", 0) > 0:
+            res["ai_auto"] = ai_res
+            if ai_res.get("categorized", 0) > 0 and isinstance(res.get("message"), str):
+                res["message"] = f"{res['message']} (+ {ai_res['categorized']} classée(s) par IA)"
         summary = compute_summary()
         record_snapshot(summary)
         publish_ha_sensors(summary)

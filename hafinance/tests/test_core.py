@@ -3430,6 +3430,98 @@ def test_init_db_migrates_legacy_transactions_table_without_tx_type(tmp_path: Pa
         assert "idx_tx_type" in idxs
 
 
+def test_ai_auto_categorize_only_new_uncategorized_after_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Auto-AI sync categorizes ONLY newly imported uncategorized rows (id > before_max_id),
+    skipping both old uncategorized history and new rows already matched by local rules."""
+    import app.main as main_mod
+    from app.services.ai_categorizer import GeminiCategorizerService
+
+    test_db = Database(tmp_path / "ai_auto_new.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, created_at) "
+            "VALUES ('DKB', 'DKB', 'checking', 'EUR', 2500, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        # 1. Pre-existing historical uncategorized tx (MUST NEVER be sent to Gemini!)
+        old_tx_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'old-uncat', '2026-01-10', -42.0, 'EUR', 'OLD UNKNOWN SHOP', 'Old purchase', ?, 'BOOK', '2026-01-10T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"]),
+        ).lastrowid
+
+    svc = GeminiCategorizerService(test_db)
+    svc.save_config(api_key="AIzaSyTestAutoNewKey12345", model="gemini-3.5-flash-lite", auto_categorize_new=False)
+
+    before_max_id = svc.get_max_transaction_id()
+    assert before_max_id == old_tx_id
+
+    # Simulate new sync importing 2 rows: 1 already categorized by local rule, 1 still uncategorized
+    with test_db.session() as conn:
+        ruled_tx_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'new-ruled', '2026-12-20', -35.0, 'EUR', 'REWE MARKT', 'Einkauf', ?, 'BOOK', '2026-12-20T00:00:00Z')",
+            (acc_id, cats["Courses & Alimentation"]),
+        ).lastrowid
+        new_uncat_tx_id = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'new-uncat', '2026-12-21', -19.90, 'EUR', 'LIBRAIRIE NOUVELLE', 'Roman poche', ?, 'BOOK', '2026-12-21T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"]),
+        ).lastrowid
+
+    called_prompts: list[str] = []
+
+    def fake_call_gemini(prompt: str):
+        called_prompts.append(prompt)
+        return [{"id": 0, "category": "Loisirs & Voyages", "confidence": "high", "rule_pattern": "LIBRAIRIE"}]
+
+    monkeypatch.setattr(svc, "_call_gemini", fake_call_gemini)
+
+    # Disabled by default -> 0 calls to Gemini
+    res_off = svc.auto_categorize_new_transactions(since_tx_id=before_max_id)
+    assert res_off["enabled"] is False
+    assert res_off["categorized"] == 0
+    assert len(called_prompts) == 0
+
+    # Enable via API endpoint and verify status reflects it
+    with TestClient(main_mod.app) as client:
+        r_cfg = client.post("/api/ai/config", json={"auto_categorize_new": True})
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["auto_categorize_new"] is True
+
+    rules_before = 0
+    with test_db.session() as conn:
+        rules_before = conn.execute("SELECT COUNT(*) FROM categorization_rules").fetchone()[0]
+
+    # Run auto-categorization for newly synced rows only
+    res_on = svc.auto_categorize_new_transactions(since_tx_id=before_max_id)
+    assert res_on["enabled"] is True
+    assert res_on["considered"] == 1
+    assert res_on["categorized"] == 1
+    assert len(called_prompts) == 1
+    payload_section = called_prompts[0].split("Éléments anonymisés à classer :\n", 1)[1]
+    assert "LIBRAIRIE NOUVELLE" in payload_section
+    assert "OLD UNKNOWN SHOP" not in payload_section
+    assert "REWE MARKT" not in payload_section
+
+    with test_db.session() as conn:
+        old_cat = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (old_tx_id,)).fetchone()[0]
+        ruled_cat = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (ruled_tx_id,)).fetchone()[0]
+        new_cat = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (new_uncat_tx_id,)).fetchone()[0]
+        rules_after = conn.execute("SELECT COUNT(*) FROM categorization_rules").fetchone()[0]
+        run_row = conn.execute("SELECT * FROM sync_runs WHERE source = 'gemini_ai_auto' ORDER BY id DESC LIMIT 1").fetchone()
+
+    assert old_cat == cats["Non catégorisé"]  # untouched
+    assert ruled_cat == cats["Courses & Alimentation"]  # untouched
+    assert new_cat == cats["Loisirs & Voyages"]  # categorized by AI!
+    assert rules_after == rules_before  # no silent rules created
+    assert run_row is not None and run_row["items_imported"] == 1
+
+
+
 
 
 

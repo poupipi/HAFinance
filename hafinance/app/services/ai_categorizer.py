@@ -95,11 +95,26 @@ class GeminiCategorizerService:
             return DEFAULT_GEMINI_MODEL
         return saved
 
-    def save_config(self, api_key: str | None = None, model: str | None = None) -> None:
+    def is_auto_categorize_enabled(self) -> bool:
+        return self.db.get_setting("gemini_auto_categorize_new", "0") == "1"
+
+    def save_config(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        auto_categorize_new: bool | None = None,
+    ) -> None:
         if api_key is not None and api_key.strip():
             self.db.set_setting("gemini_api_key", api_key.strip())
         if model is not None and model.strip():
             self.db.set_setting("gemini_model", model.strip())
+        if auto_categorize_new is not None:
+            self.db.set_setting("gemini_auto_categorize_new", "1" if auto_categorize_new else "0")
+
+    def get_max_transaction_id(self) -> int:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM transactions").fetchone()
+            return int(row["max_id"] or 0) if row else 0
 
     def clear_api_key(self) -> None:
         self.db.set_setting("gemini_api_key", "")
@@ -139,10 +154,17 @@ class GeminiCategorizerService:
                 ).fetchall()
                 if r["m"]
             ]
+            last_auto = conn.execute(
+                "SELECT finished_at, status, message FROM sync_runs "
+                "WHERE source = 'gemini_ai_auto' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
         return {
             "configured": bool(key),
             "key_masked": masked,
             "model": self.get_model(),
+            "auto_categorize_new": self.is_auto_categorize_enabled(),
+            "last_auto_sync": last_auto["finished_at"] if last_auto else None,
+            "last_auto_status": last_auto["message"] if last_auto else "",
             "uncategorized_count": int(uncat_count),
             "total_transactions": int(total_count),
             "amazon_count": int(amazon_count),
@@ -176,10 +198,16 @@ class GeminiCategorizerService:
         offset: int = 0,
         max_groups: int = 35,
         period: str = "",
+        since_tx_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         period = (period or "").strip()
         clauses = ["1=1"]
         params: list[Any] = []
+
+        if since_tx_id is not None:
+            clauses.append("t.id > ?")
+            params.append(int(since_tx_id))
+            clauses.append("t.is_demo = 0")
 
         if len(period) == 4 and period.isdigit():
             clauses.append("substr(t.booking_date, 1, 4) = ?")
@@ -463,9 +491,10 @@ class GeminiCategorizerService:
         scope: str = "uncategorized",
         offset: int = 0,
         period: str = "",
+        since_tx_id: int | None = None,
     ) -> dict[str, Any]:
         groups, total_groups = self._collect_groups(
-            scope=scope, offset=offset, max_groups=max_groups, period=period
+            scope=scope, offset=offset, max_groups=max_groups, period=period, since_tx_id=since_tx_id
         )
         if not groups:
             return {
@@ -603,3 +632,97 @@ class GeminiCategorizerService:
             message=f"{updated_tx} opération(s) catégorisée(s) par Gemini, {created_rules} règle(s) locale(s) créée(s).",
         )
         return {"updated_transactions": updated_tx, "created_rules": created_rules}
+
+    def auto_categorize_new_transactions(
+        self,
+        since_tx_id: int,
+        batch_size: int = 45,
+        max_batches: int = 3,
+    ) -> dict[str, Any]:
+        """Automatically categorize ONLY newly imported transactions (id > since_tx_id)
+        that remained 'Non catégorisé' after local rules & history matching.
+
+        Never touches historical transactions and never creates silent local rules.
+        """
+        if not self.is_auto_categorize_enabled() or not self.get_api_key():
+            return {"enabled": False, "considered": 0, "categorized": 0, "skipped": 0}
+
+        considered = 0
+        categorized = 0
+        offset = 0
+
+        try:
+            for _ in range(max_batches):
+                preview = self.preview_categorization(
+                    max_groups=batch_size,
+                    scope="uncategorized",
+                    offset=offset,
+                    since_tx_id=int(since_tx_id),
+                )
+                proposals = preview.get("proposals") or []
+                if not proposals:
+                    break
+
+                to_apply: list[dict[str, Any]] = []
+                for p in proposals:
+                    tx_ids = p.get("tx_ids") or []
+                    considered += len(tx_ids)
+                    cat_id = p.get("suggested_category_id")
+                    cat_name = str(p.get("suggested_category_name") or "").strip()
+                    if cat_id and cat_name and cat_name != "Non catégorisé":
+                        to_apply.append(
+                            {
+                                "tx_ids": tx_ids,
+                                "category_id": int(cat_id),
+                                "create_rule": False,
+                            }
+                        )
+
+                if to_apply:
+                    with self.db.session() as conn:
+                        for item in to_apply:
+                            for tid in item["tx_ids"]:
+                                cur = conn.execute(
+                                    "UPDATE transactions SET category_id = ? WHERE id = ?",
+                                    (int(item["category_id"]), int(tid)),
+                                )
+                                categorized += cur.rowcount
+
+                if not preview.get("has_more"):
+                    break
+                offset += max(0, len(proposals) - len(to_apply))
+        except Exception as exc:
+            logger.warning("Erreur auto-catégorisation IA Gemini : %s", exc)
+            self.db.log_sync_run(
+                source="gemini_ai_auto",
+                status="error",
+                items_imported=categorized,
+                items_skipped=max(0, considered - categorized),
+                message=f"Erreur auto-catégorisation IA : {exc}",
+            )
+            return {
+                "enabled": True,
+                "considered": considered,
+                "categorized": categorized,
+                "skipped": max(0, considered - categorized),
+                "error": str(exc),
+            }
+
+        skipped = max(0, considered - categorized)
+        if considered > 0:
+            self.db.log_sync_run(
+                source="gemini_ai_auto",
+                status="success",
+                items_imported=categorized,
+                items_skipped=skipped,
+                message=(
+                    f"{categorized} nouvelle(s) opération(s) non classée(s) catégorisée(s) par Gemini "
+                    f"(sur {considered} examinée(s), 0 règle créée)."
+                ),
+            )
+        return {
+            "enabled": True,
+            "considered": considered,
+            "categorized": categorized,
+            "skipped": skipped,
+        }

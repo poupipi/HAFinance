@@ -523,9 +523,35 @@ export async function renderSync() {
               Confidentialité stricte : IBAN, dates, références et montants exacts supprimés localement avant envoi.
             </div>
           </div>
-          <span class="badge ${aiStatus.configured ? "badge-investment" : "badge-loan"}">
-            ${aiStatus.configured ? `✓ Clé configurée (${esc(aiStatus.key_masked)})` : "Clé API non configurée"}
-          </span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            ${
+              aiStatus.configured && aiStatus.auto_categorize_new
+                ? `<span class="badge badge-savings">✨ Auto-catégorisation active</span>`
+                : ""
+            }
+            <span class="badge ${aiStatus.configured ? "badge-investment" : "badge-loan"}">
+              ${aiStatus.configured ? `✓ Clé configurée (${esc(aiStatus.key_masked)})` : "Clé API non configurée"}
+            </span>
+          </div>
+        </div>
+
+        <div class="step-box" style="margin-top:12px;">
+          <label style="display:flex;align-items:flex-start;gap:10px;cursor:${aiStatus.configured ? "pointer" : "not-allowed"};">
+            <input type="checkbox" id="chk-ai-auto-new" ${aiStatus.auto_categorize_new ? "checked" : ""} ${aiStatus.configured ? "" : "disabled"} style="width:auto;margin-top:3px;" />
+            <div>
+              <div style="font-weight:600;font-size:0.86rem;">
+                ✨ Catégoriser automatiquement par IA les nouvelles opérations non classées après chaque synchro
+              </div>
+              <div class="muted" style="font-size:0.79rem;margin-top:2px;">
+                Envoie à Gemini <strong>uniquement les nouvelles opérations</strong> importées (DKB / ING, après enrichissement Amazon IMAP) qui n'ont pas été reconnues par tes règles automatiques. Ne touche jamais à l'ancien historique et ne crée aucune règle silencieuse.
+              </div>
+              ${
+                aiStatus.last_auto_sync
+                  ? `<div class="muted" style="font-size:0.76rem;margin-top:4px;">Dernière exécution auto : ${esc(fmtDateTime(aiStatus.last_auto_sync))}${aiStatus.last_auto_status ? ` — ${esc(aiStatus.last_auto_status)}` : ""}</div>`
+                  : ""
+              }
+            </div>
+          </label>
         </div>
 
         <details ${!aiStatus.configured ? "open" : ""} style="margin:12px 0;padding-bottom:10px;border-bottom:1px solid var(--border);">
@@ -1198,6 +1224,26 @@ export async function renderSync() {
       renderSync();
     })
   );
+
+  document.getElementById("chk-ai-auto-new")?.addEventListener("change", async (e) => {
+    const chk = e.currentTarget;
+    const nextVal = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      await api.aiSaveConfig({ auto_categorize_new: nextVal });
+      toast(
+        nextVal
+          ? "Auto-catégorisation IA activée pour les nouvelles opérations non classées !"
+          : "Auto-catégorisation IA désactivée.",
+        nextVal ? "success" : "info"
+      );
+      renderSync();
+    } catch (err) {
+      chk.checked = !nextVal;
+      chk.disabled = false;
+      toast(err.message, "error");
+    }
+  });
 
   document.getElementById("form-ai-config")?.addEventListener("submit", async (e) => {
     e.preventDefault();
