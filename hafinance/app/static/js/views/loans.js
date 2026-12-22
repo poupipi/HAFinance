@@ -8,13 +8,11 @@ export async function renderLoans() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-refresh-rates-top">📈 Actualiser les taux BCE</button>`;
 
-  const [loans, realEstate, marketRates, accounts] = await Promise.all([
+  const [loans, realEstate, marketRates] = await Promise.all([
     api.loans(),
     api.realEstate(),
     api.marketRates(),
-    api.accounts(),
   ]);
-  const checkingAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
 
   const totalReValue = realEstate.reduce((acc, r) => acc + Number(r.estimated_value || 0), 0);
   const totalLoanBalance = loans.reduce((acc, l) => acc + Number(l.computed?.current_balance || 0), 0);
@@ -87,13 +85,22 @@ export async function renderLoans() {
         ? ` • Contrat(s) : ${esc(loan.discovered_contracts.join(", "))}`
         : "";
 
+      const ibanPill = loan.loan_iban
+        ? `<code style="font-size:0.74rem;opacity:0.85;">${esc(loan.loan_iban)}</code>`
+        : `<button type="button" class="btn btn-ghost btn-sm btn-go-sync-iban" style="padding:1px 7px;font-size:0.74rem;">⚙️ Renseigner l'IBAN dans Synchro & Imports</button>`;
+
       const bankStatusHtml = isBankDriven
         ? `
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.82rem;">
-            <span class="badge badge-savings">🏦 Piloté exclusivement par les relevés bancaires (${matchedTxs.length} op.)</span>
-            <span class="muted">${instCount} mensualité(s), ${stCount} Sondertilgung(en), ${ioCount} intercalaire(s)${discoveredTxt}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.79rem;margin-top:6px;">
+            <span class="badge badge-savings">🏦 ${matchedTxs.length} paiement(s) bancaire(s) détecté(s)</span>
+            <span class="muted">${instCount} mensualité(s), ${stCount} Sondertilgung(en)${ioCount ? `, ${ioCount} intercalaire(s)` : ""}${discoveredTxt}</span>
+            ${ibanPill}
           </div>`
-        : `<div class="muted" style="font-size:0.82rem;">Aucune transaction bancaire rapprochée pour le moment. Renseigne l'IBAN du crédit ou le n° de contrat puis clique sur <strong>🔄 Enregistrer & Actualiser</strong>.</div>`;
+        : `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.79rem;margin-top:6px;">
+            <span class="muted">Aucune transaction bancaire détectée</span>
+            ${ibanPill}
+          </div>`;
 
       return `
       <div class="card" style="margin-bottom:20px;">
@@ -104,6 +111,7 @@ export async function renderLoans() {
               Taux ${c.current_rate}% • Mensualité ${fmtEur(c.monthly_payment)} • Début ${esc(fmtDate(loan.start_date))}
               ${loan.fixed_rate_end_date ? ` • Fin taux fixe : ${esc(fmtDate(loan.fixed_rate_end_date))}` : ""}
             </div>
+            ${bankStatusHtml}
           </div>
           <button class="btn btn-danger btn-sm btn-del-loan" data-id="${loan.id}">Supprimer</button>
         </div>
@@ -183,45 +191,6 @@ export async function renderLoans() {
           </form>
           <div class="loan-sim-result" id="loan-sim-result-${loan.id}">
             <div class="muted" style="font-size:0.82rem;">Chargement des simulations sauvegardées…</div>
-          </div>
-        </div>
-
-        <div class="step-box" style="margin:18px 0 0;border:1px solid var(--border);">
-          <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
-            <div>
-              <h3 style="margin:0;font-size:0.98rem;">🔗 Liaison bancaire (source unique des paiements)</h3>
-              <div class="muted" style="font-size:0.78rem;">Le capital restant dû, les mensualités, leurs évolutions et les Sondertilgungen sont calculés exclusivement à partir de tes transactions bancaires détectées.</div>
-            </div>
-          </div>
-          <form class="form-loan-link" data-loan-id="${loan.id}" style="margin-bottom:10px;">
-            <div class="form-grid">
-              <div class="field">
-                <label>Compte bancaire source</label>
-                <select name="linked_checking_account_id">
-                  <option value="">Tous les comptes courants (${checkingAccounts.length})</option>
-                  ${checkingAccounts
-                    .map(
-                      (a) =>
-                        `<option value="${a.id}" ${Number(loan.linked_checking_account_id) === Number(a.id) ? "selected" : ""}>${esc(a.name)} (${esc(a.institution)})</option>`
-                    )
-                    .join("")}
-                </select>
-              </div>
-              <div class="field">
-                <label>IBAN du compte crédit (destinataire)</label>
-                <input name="loan_iban" value="${esc(loan.loan_iban || "")}" placeholder="DE..." />
-              </div>
-              <div class="field">
-                <label>N° de contrat / Mot-clé (ex. n° Darlehen)</label>
-                <input name="match_keyword" value="${esc(loan.match_keyword || "ING")}" placeholder="ING ou n° contrat 10 chiffres" />
-              </div>
-              <div class="field" style="display:flex;align-items:flex-end;gap:6px;">
-                <button class="btn btn-sm full-width" type="submit">🔄 Enregistrer & Actualiser</button>
-              </div>
-            </div>
-          </form>
-          <div class="loan-detect-result" id="loan-detect-result-${loan.id}">
-            ${bankStatusHtml}
           </div>
         </div>
       </div>`;
@@ -936,20 +905,8 @@ export async function renderLoans() {
     })
   );
 
-  document.querySelectorAll(".form-loan-link").forEach((form) => {
-    const loanId = form.dataset.loanId;
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const accVal = fd.get("linked_checking_account_id");
-      await api.patchLoan(loanId, {
-        linked_checking_account_id: accVal ? Number(accVal) : null,
-        loan_iban: fd.get("loan_iban") || "",
-        match_keyword: fd.get("match_keyword") || "",
-      });
-      toast("Liaison bancaire enregistrée — capital restant dû actualisé !", "success");
-      renderLoans();
-    });
-  });
+  document.querySelectorAll(".btn-go-sync-iban").forEach((btn) =>
+    btn.addEventListener("click", () => switchTab("sync"))
+  );
 }
 
