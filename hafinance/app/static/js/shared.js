@@ -14,6 +14,8 @@ export function renderCurrentTab() {
 export const state = {
   tab: "dashboard",
   syncSubTab: "connections", // "connections" | "accounts" | "categories" | "maintenance"
+  syncRuleFilter: { name: "", pattern: "", category: "", sortCol: "", sortDir: "asc" },
+  syncCatFilter: { name: "", kind: "", usage: "", sortCol: "", sortDir: "asc" },
   categories: [],
   accounts: [],
   recurringMonths: 12,

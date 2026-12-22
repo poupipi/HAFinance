@@ -4,6 +4,13 @@ import { accountTypeLabel, esc, state, toast } from "../shared.js";
 
 const VALID_SUBTABS = ["connections", "accounts", "categories", "maintenance"];
 
+function normSearch(val) {
+  return String(val ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
 export async function renderSync() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
@@ -405,10 +412,19 @@ export async function renderSync() {
         </form>
       </div>`;
   } else if (subTab === "categories") {
+    const rf = state.syncRuleFilter || (state.syncRuleFilter = { name: "", pattern: "", category: "", sortCol: "", sortDir: "asc" });
+    const cf = state.syncCatFilter || (state.syncCatFilter = { name: "", kind: "", usage: "", sortCol: "", sortDir: "asc" });
+    const ruleCatNames = Array.from(new Set(rules.map((r) => r.category_name).filter(Boolean))).sort((a, b) =>
+      a.localeCompare(b, "fr")
+    );
+    const ruleCatFilterOpts = ruleCatNames
+      .map((cn) => `<option value="${esc(cn)}" ${rf.category === cn ? "selected" : ""}>${esc(cn)}</option>`)
+      .join("");
+
     bodyHtml = `
       <div class="card" style="margin-bottom:20px;">
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
-          <h2 style="margin:0;">⚡ Règles automatiques (${rules.length})</h2>
+          <h2 style="margin:0;">⚡ Règles automatiques (<span id="rules-filter-count">${rules.length}</span>)</h2>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="btn btn-sm" id="btn-detect-transfers" title="Recalculer le type automatique (Virement interne, Achat/Vente actions, Remboursement crédit, Achat, Entrée) sur tout l'historique sans toucher à tes catégories">🔁 Recalculer les types auto</button>
             <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
@@ -423,40 +439,41 @@ export async function renderSync() {
             <div><button class="btn btn-sm" type="submit">+ Ajouter la règle</button></div>
           </div>
         </form>
-        <div class="table-wrap" style="max-height:420px;overflow-y:auto;">
+        <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
           <table style="font-size:0.84rem;">
             <thead>
               <tr>
-                <th>Nom</th>
-                <th>Mot-clé / Regex</th>
-                <th>Catégorie</th>
+                <th class="th-sort-rule" data-col="name" style="cursor:pointer;user-select:none;">Nom <span class="sort-ind" data-for="rule-name"></span></th>
+                <th class="th-sort-rule" data-col="pattern" style="cursor:pointer;user-select:none;">Mot-clé / Regex <span class="sort-ind" data-for="rule-pattern"></span></th>
+                <th class="th-sort-rule" data-col="category_name" style="cursor:pointer;user-select:none;">Catégorie <span class="sort-ind" data-for="rule-category_name"></span></th>
                 <th class="num">Action</th>
               </tr>
+              <tr>
+                <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <input id="filter-rule-name" type="search" value="${esc(rf.name)}" placeholder="🔎 Filtrer par nom…" style="padding:5px 8px;font-size:0.79rem;width:100%;" />
+                </th>
+                <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <input id="filter-rule-pattern" type="search" value="${esc(rf.pattern)}" placeholder="🔎 Filtrer par mot-clé / regex…" style="padding:5px 8px;font-size:0.79rem;width:100%;" />
+                </th>
+                <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <select id="filter-rule-cat" style="padding:5px 8px;font-size:0.79rem;width:100%;">
+                    <option value="">Toutes les catégories</option>
+                    ${ruleCatFilterOpts}
+                  </select>
+                </th>
+                <th class="num" style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-rule-filters" title="Effacer les filtres des règles" style="padding:4px 8px;font-size:0.75rem;">× Effacer</button>
+                </th>
+              </tr>
             </thead>
-            <tbody>
-              ${
-                rules.length
-                  ? rules
-                      .map(
-                        (r) => `
-                    <tr>
-                      <td><strong>${esc(r.name)}</strong></td>
-                      <td><code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code></td>
-                      <td><span class="badge">${esc(r.category_name)}</span></td>
-                      <td class="num"><button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle">🗑</button></td>
-                    </tr>`
-                      )
-                      .join("")
-                  : `<tr><td colspan="4" class="muted" style="text-align:center;">Aucune règle définie.</td></tr>`
-              }
-            </tbody>
+            <tbody id="rules-tbody"></tbody>
           </table>
         </div>
       </div>
 
       <div class="card" style="margin-bottom:20px;">
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
-          <h2 style="margin:0;">🏷️ Gérer mes catégories (${categories.length})</h2>
+          <h2 style="margin:0;">🏷️ Gérer mes catégories (<span id="cats-filter-count">${categories.length}</span>)</h2>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="btn btn-secondary btn-sm" id="btn-harmonize-colors" title="Attribuer des couleurs distinctes et les bons types (Revenu/Dépense) à toutes les catégories">🎨 Harmoniser couleurs</button>
             <button class="btn btn-secondary btn-sm" id="btn-cleanup-empty-cats" title="Supprimer toutes les catégories sans aucune transaction">🧹 Nettoyer vides (${categories.filter((c) => c.name !== "Non catégorisé" && (c.tx_count ?? 0) === 0).length})</button>
@@ -477,38 +494,41 @@ export async function renderSync() {
             <div><button class="btn btn-sm" type="submit">+ Créer la catégorie</button></div>
           </div>
         </form>
-        <div class="table-wrap" style="max-height:420px;overflow-y:auto;">
+        <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
           <table style="font-size:0.84rem;">
-            <thead><tr><th>Catégorie</th><th>Type</th><th class="num">Opérations</th><th class="num">Actions</th></tr></thead>
-            <tbody>
-              ${categories
-                .map((c) => {
-                  const mergeOpts = categories
-                    .filter((other) => other.id !== c.id)
-                    .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
-                    .join("");
-                  const isDefault = c.name === "Non catégorisé";
-                  return `
-                <tr>
-                  <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
-                  <td><span class="badge">${esc(c.kind)}</span></td>
-                  <td class="num muted">${c.tx_count ?? 0}</td>
-                  <td class="num" style="white-space:nowrap;">
-                    ${
-                      !isDefault
-                        ? `
-                      <select class="cat-merge-select" data-source-id="${c.id}" data-source-name="${esc(c.name)}" style="width:auto;max-width:210px;padding:4px 8px;font-size:0.78rem;margin-right:6px;">
-                        <option value="">⇄ Fusionner vers...</option>${mergeOpts}
-                      </select>
-                      <button class="btn btn-secondary btn-sm btn-rename-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Renommer" style="padding:4px 8px;">✏️</button>
-                      <button class="btn btn-danger btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Supprimer" style="padding:4px 8px;">🗑</button>`
-                        : `<span class="muted" style="font-size:0.78rem;">Par défaut</span>`
-                    }
-                  </td>
-                </tr>`;
-                })
-                .join("")}
-            </tbody>
+            <thead>
+              <tr>
+                <th class="th-sort-cat" data-col="name" style="cursor:pointer;user-select:none;">Catégorie <span class="sort-ind" data-for="cat-name"></span></th>
+                <th class="th-sort-cat" data-col="kind" style="cursor:pointer;user-select:none;">Type <span class="sort-ind" data-for="cat-kind"></span></th>
+                <th class="num th-sort-cat" data-col="tx_count" style="cursor:pointer;user-select:none;">Opérations <span class="sort-ind" data-for="cat-tx_count"></span></th>
+                <th class="num">Actions</th>
+              </tr>
+              <tr>
+                <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <input id="filter-cat-name" type="search" value="${esc(cf.name)}" placeholder="🔎 Filtrer par nom…" style="padding:5px 8px;font-size:0.79rem;width:100%;" />
+                </th>
+                <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <select id="filter-cat-kind" style="padding:5px 8px;font-size:0.79rem;width:100%;">
+                    <option value="">Tous les types</option>
+                    <option value="expense" ${cf.kind === "expense" ? "selected" : ""}>Dépense</option>
+                    <option value="income" ${cf.kind === "income" ? "selected" : ""}>Revenu</option>
+                    <option value="investment" ${cf.kind === "investment" ? "selected" : ""}>Investissement</option>
+                    <option value="transfer" ${cf.kind === "transfer" ? "selected" : ""}>Virement</option>
+                  </select>
+                </th>
+                <th class="num" style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <select id="filter-cat-usage" style="padding:5px 8px;font-size:0.79rem;width:auto;min-width:115px;">
+                    <option value="">Toutes</option>
+                    <option value="used" ${cf.usage === "used" ? "selected" : ""}>Utilisées (&gt; 0)</option>
+                    <option value="empty" ${cf.usage === "empty" ? "selected" : ""}>Vides (0)</option>
+                  </select>
+                </th>
+                <th class="num" style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-cat-filters" title="Effacer les filtres des catégories" style="padding:4px 8px;font-size:0.75rem;">× Effacer</button>
+                </th>
+              </tr>
+            </thead>
+            <tbody id="categories-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -1080,6 +1100,256 @@ export async function renderSync() {
   });
 
   // === Categories, Rules & AI sub-tab handlers ===
+  const renderRulesTable = () => {
+    const tbody = document.getElementById("rules-tbody");
+    if (!tbody) return;
+    const rf = state.syncRuleFilter || (state.syncRuleFilter = { name: "", pattern: "", category: "", sortCol: "", sortDir: "asc" });
+    const qName = normSearch(rf.name);
+    const qPat = normSearch(rf.pattern);
+    const qCat = rf.category || "";
+
+    let list = rules.filter((r) => {
+      if (qName && !normSearch(r.name).includes(qName)) return false;
+      if (qPat && !normSearch(r.pattern).includes(qPat)) return false;
+      if (qCat && r.category_name !== qCat) return false;
+      return true;
+    });
+
+    if (rf.sortCol) {
+      const dir = rf.sortDir === "desc" ? -1 : 1;
+      list = [...list].sort((a, b) =>
+        String(a[rf.sortCol] || "").localeCompare(String(b[rf.sortCol] || ""), "fr", { sensitivity: "base" }) * dir
+      );
+    }
+
+    const countEl = document.getElementById("rules-filter-count");
+    const hasFilter = Boolean(qName || qPat || qCat);
+    if (countEl) countEl.textContent = hasFilter ? `${list.length} / ${rules.length}` : String(rules.length);
+    document.getElementById("btn-clear-rule-filters")?.classList.toggle("hidden", !hasFilter);
+    ["name", "pattern", "category_name"].forEach((col) => {
+      const ind = root.querySelector(`.sort-ind[data-for="rule-${col}"]`);
+      if (ind) ind.textContent = rf.sortCol === col ? (rf.sortDir === "desc" ? "▼" : "▲") : "";
+    });
+
+    tbody.innerHTML = list.length
+      ? list
+          .map(
+            (r) => `
+          <tr>
+            <td><strong>${esc(r.name)}</strong></td>
+            <td><code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code></td>
+            <td><span class="badge">${esc(r.category_name)}</span></td>
+            <td class="num"><button class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle">🗑</button></td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="muted" style="text-align:center;padding:16px;">${rules.length ? "Aucune règle ne correspond aux filtres." : "Aucune règle définie."}</td></tr>`;
+
+    tbody.querySelectorAll(".btn-del-rule").forEach((b) =>
+      b.addEventListener("click", async () => {
+        await api.deleteRule(b.dataset.id);
+        toast("Règle supprimée.", "success");
+        renderSync();
+      })
+    );
+  };
+
+  const renderCategoriesTable = () => {
+    const tbody = document.getElementById("categories-tbody");
+    if (!tbody) return;
+    const cf = state.syncCatFilter || (state.syncCatFilter = { name: "", kind: "", usage: "", sortCol: "", sortDir: "asc" });
+    const qName = normSearch(cf.name);
+    const qKind = cf.kind || "";
+    const qUsage = cf.usage || "";
+
+    let list = categories.filter((c) => {
+      if (qName && !normSearch(c.name).includes(qName)) return false;
+      if (qKind && c.kind !== qKind) return false;
+      const cnt = c.tx_count ?? 0;
+      if (qUsage === "used" && cnt <= 0) return false;
+      if (qUsage === "empty" && cnt !== 0) return false;
+      return true;
+    });
+
+    if (cf.sortCol) {
+      const dir = cf.sortDir === "desc" ? -1 : 1;
+      list = [...list].sort((a, b) => {
+        if (cf.sortCol === "tx_count") {
+          return ((a.tx_count ?? 0) - (b.tx_count ?? 0)) * dir;
+        }
+        return String(a[cf.sortCol] || "").localeCompare(String(b[cf.sortCol] || ""), "fr", { sensitivity: "base" }) * dir;
+      });
+    }
+
+    const countEl = document.getElementById("cats-filter-count");
+    const hasFilter = Boolean(qName || qKind || qUsage);
+    if (countEl) countEl.textContent = hasFilter ? `${list.length} / ${categories.length}` : String(categories.length);
+    document.getElementById("btn-clear-cat-filters")?.classList.toggle("hidden", !hasFilter);
+    ["name", "kind", "tx_count"].forEach((col) => {
+      const ind = root.querySelector(`.sort-ind[data-for="cat-${col}"]`);
+      if (ind) ind.textContent = cf.sortCol === col ? (cf.sortDir === "desc" ? "▼" : "▲") : "";
+    });
+
+    tbody.innerHTML = list.length
+      ? list
+          .map((c) => {
+            const mergeOpts = categories
+              .filter((other) => other.id !== c.id)
+              .map((other) => `<option value="${other.id}">${esc(other.name)}</option>`)
+              .join("");
+            const isDefault = c.name === "Non catégorisé";
+            return `
+          <tr>
+            <td><span class="dot" style="background:${esc(c.color)}"></span> <strong>${esc(c.name)}</strong></td>
+            <td><span class="badge">${esc(c.kind)}</span></td>
+            <td class="num muted">${c.tx_count ?? 0}</td>
+            <td class="num" style="white-space:nowrap;">
+              ${
+                !isDefault
+                  ? `
+                <select class="cat-merge-select" data-source-id="${c.id}" data-source-name="${esc(c.name)}" style="width:auto;max-width:210px;padding:4px 8px;font-size:0.78rem;margin-right:6px;">
+                  <option value="">⇄ Fusionner vers...</option>${mergeOpts}
+                </select>
+                <button class="btn btn-secondary btn-sm btn-rename-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Renommer" style="padding:4px 8px;">✏️</button>
+                <button class="btn btn-danger btn-sm btn-del-category" data-id="${c.id}" data-name="${esc(c.name)}" title="Supprimer" style="padding:4px 8px;">🗑</button>`
+                  : `<span class="muted" style="font-size:0.78rem;">Par défaut</span>`
+              }
+            </td>
+          </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="4" class="muted" style="text-align:center;padding:16px;">Aucune catégorie ne correspond aux filtres.</td></tr>`;
+
+    tbody.querySelectorAll(".btn-rename-category").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const nextName = window.prompt("Nouveau nom de la catégorie :", b.dataset.name);
+        if (!nextName || !nextName.trim() || nextName.trim() === b.dataset.name) return;
+        try {
+          await api.patchCategory(b.dataset.id, { name: nextName.trim() });
+          toast(`Catégorie renommée en "${nextName.trim()}" !`, "success");
+          renderSync();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      })
+    );
+
+    tbody.querySelectorAll(".cat-merge-select").forEach((sel) =>
+      sel.addEventListener("change", async () => {
+        const targetId = sel.value;
+        if (!targetId) return;
+        const targetLabel = sel.options[sel.selectedIndex].text;
+        if (!window.confirm(`Fusionner "${sel.dataset.sourceName}" dans "${targetLabel}" ? (Toutes ses transactions, règles et abonnements seront déplacés)`)) {
+          sel.value = "";
+          return;
+        }
+        try {
+          const res = await api.mergeCategory(sel.dataset.sourceId, targetId);
+          toast(
+            `Fusion terminée : ${res.moved_transactions} op., ${res.moved_rules} règle(s) déplacée(s) vers "${targetLabel}" !`,
+            "success"
+          );
+          renderSync();
+        } catch (err) {
+          toast(err.message, "error");
+          sel.value = "";
+        }
+      })
+    );
+
+    tbody.querySelectorAll(".btn-del-category").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (!window.confirm(`Supprimer la catégorie "${b.dataset.name}" ? (Les transactions associées repasseront en "Non catégorisé")`)) return;
+        try {
+          await api.deleteCategory(b.dataset.id);
+          toast(`Catégorie "${b.dataset.name}" supprimée.`, "success");
+          renderSync();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      })
+    );
+  };
+
+  if (subTab === "categories") {
+    renderRulesTable();
+    renderCategoriesTable();
+
+    document.getElementById("filter-rule-name")?.addEventListener("input", (e) => {
+      state.syncRuleFilter.name = e.target.value;
+      renderRulesTable();
+    });
+    document.getElementById("filter-rule-pattern")?.addEventListener("input", (e) => {
+      state.syncRuleFilter.pattern = e.target.value;
+      renderRulesTable();
+    });
+    document.getElementById("filter-rule-cat")?.addEventListener("change", (e) => {
+      state.syncRuleFilter.category = e.target.value;
+      renderRulesTable();
+    });
+    document.getElementById("btn-clear-rule-filters")?.addEventListener("click", () => {
+      state.syncRuleFilter.name = "";
+      state.syncRuleFilter.pattern = "";
+      state.syncRuleFilter.category = "";
+      const n = document.getElementById("filter-rule-name");
+      const p = document.getElementById("filter-rule-pattern");
+      const c = document.getElementById("filter-rule-cat");
+      if (n) n.value = "";
+      if (p) p.value = "";
+      if (c) c.value = "";
+      renderRulesTable();
+    });
+    root.querySelectorAll(".th-sort-rule").forEach((th) =>
+      th.addEventListener("click", () => {
+        const col = th.dataset.col;
+        if (state.syncRuleFilter.sortCol === col) {
+          state.syncRuleFilter.sortDir = state.syncRuleFilter.sortDir === "asc" ? "desc" : "asc";
+        } else {
+          state.syncRuleFilter.sortCol = col;
+          state.syncRuleFilter.sortDir = "asc";
+        }
+        renderRulesTable();
+      })
+    );
+
+    document.getElementById("filter-cat-name")?.addEventListener("input", (e) => {
+      state.syncCatFilter.name = e.target.value;
+      renderCategoriesTable();
+    });
+    document.getElementById("filter-cat-kind")?.addEventListener("change", (e) => {
+      state.syncCatFilter.kind = e.target.value;
+      renderCategoriesTable();
+    });
+    document.getElementById("filter-cat-usage")?.addEventListener("change", (e) => {
+      state.syncCatFilter.usage = e.target.value;
+      renderCategoriesTable();
+    });
+    document.getElementById("btn-clear-cat-filters")?.addEventListener("click", () => {
+      state.syncCatFilter.name = "";
+      state.syncCatFilter.kind = "";
+      state.syncCatFilter.usage = "";
+      const n = document.getElementById("filter-cat-name");
+      const k = document.getElementById("filter-cat-kind");
+      const u = document.getElementById("filter-cat-usage");
+      if (n) n.value = "";
+      if (k) k.value = "";
+      if (u) u.value = "";
+      renderCategoriesTable();
+    });
+    root.querySelectorAll(".th-sort-cat").forEach((th) =>
+      th.addEventListener("click", () => {
+        const col = th.dataset.col;
+        if (state.syncCatFilter.sortCol === col) {
+          state.syncCatFilter.sortDir = state.syncCatFilter.sortDir === "asc" ? "desc" : "asc";
+        } else {
+          state.syncCatFilter.sortCol = col;
+          state.syncCatFilter.sortDir = col === "tx_count" ? "desc" : "asc";
+        }
+        renderCategoriesTable();
+      })
+    );
+  }
+
   document.getElementById("form-new-category")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -1095,56 +1365,6 @@ export async function renderSync() {
       toast(err.message, "error");
     }
   });
-
-  document.querySelectorAll(".btn-rename-category").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const nextName = window.prompt("Nouveau nom de la catégorie :", b.dataset.name);
-      if (!nextName || !nextName.trim() || nextName.trim() === b.dataset.name) return;
-      try {
-        await api.patchCategory(b.dataset.id, { name: nextName.trim() });
-        toast(`Catégorie renommée en "${nextName.trim()}" !`, "success");
-        renderSync();
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    })
-  );
-
-  document.querySelectorAll(".cat-merge-select").forEach((sel) =>
-    sel.addEventListener("change", async () => {
-      const targetId = sel.value;
-      if (!targetId) return;
-      const targetLabel = sel.options[sel.selectedIndex].text;
-      if (!window.confirm(`Fusionner "${sel.dataset.sourceName}" dans "${targetLabel}" ? (Toutes ses transactions, règles et abonnements seront déplacés)`)) {
-        sel.value = "";
-        return;
-      }
-      try {
-        const res = await api.mergeCategory(sel.dataset.sourceId, targetId);
-        toast(
-          `Fusion terminée : ${res.moved_transactions} op., ${res.moved_rules} règle(s) déplacée(s) vers "${targetLabel}" !`,
-          "success"
-        );
-        renderSync();
-      } catch (err) {
-        toast(err.message, "error");
-        sel.value = "";
-      }
-    })
-  );
-
-  document.querySelectorAll(".btn-del-category").forEach((b) =>
-    b.addEventListener("click", async () => {
-      if (!window.confirm(`Supprimer la catégorie "${b.dataset.name}" ? (Les transactions associées repasseront en "Non catégorisé")`)) return;
-      try {
-        await api.deleteCategory(b.dataset.id);
-        toast(`Catégorie "${b.dataset.name}" supprimée.`, "success");
-        renderSync();
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    })
-  );
 
   document.getElementById("form-new-rule")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1216,14 +1436,6 @@ export async function renderSync() {
     const res = await api.applyRules();
     toast(`${res.updated} opération(s) recatégorisée(s).`, "success");
   });
-
-  document.querySelectorAll(".btn-del-rule").forEach((b) =>
-    b.addEventListener("click", async () => {
-      await api.deleteRule(b.dataset.id);
-      toast("Règle supprimée.", "success");
-      renderSync();
-    })
-  );
 
   document.getElementById("chk-ai-auto-new")?.addEventListener("change", async (e) => {
     const chk = e.currentTarget;
