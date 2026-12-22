@@ -570,10 +570,14 @@ def test_ai_anonymization_and_gemini_flow(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_recurring_weekly_monthly_yearly_and_confirm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import app.main as main_mod
+    from datetime import date, timedelta
 
     test_db = Database(tmp_path / "rec_test.db")
     test_db.init_db()
     monkeypatch.setattr(main_mod, "db", test_db)
+
+    today = date.today()
+    days_ago = lambda d: (today - timedelta(days=d)).isoformat()
 
     with test_db.session() as conn:
         uncat_id = conn.execute("SELECT id FROM categories WHERE name = 'Non catégorisé'").fetchone()["id"]
@@ -585,17 +589,17 @@ def test_recurring_weekly_monthly_yearly_and_confirm(tmp_path: Path, monkeypatch
 
         rows = [
             # Weekly (4 consecutive weeks)
-            ("w1", "2026-11-02", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
-            ("w2", "2026-11-09", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
-            ("w3", "2026-11-16", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
-            ("w4", "2026-11-23", -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w1", days_ago(24), -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w2", days_ago(17), -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w3", days_ago(10), -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
+            ("w4", days_ago(3), -12.00, "Bäckerei Schmidt", "Brötchen Abo"),
             # Monthly (3 consecutive months)
-            ("m1", "2026-09-05", -17.99, "Netflix International", "Abo Streaming"),
-            ("m2", "2026-10-05", -17.99, "Netflix International", "Abo Streaming"),
-            ("m3", "2026-11-05", -17.99, "Netflix International", "Abo Streaming"),
+            ("m1", days_ago(70), -17.99, "Netflix International", "Abo Streaming"),
+            ("m2", days_ago(40), -17.99, "Netflix International", "Abo Streaming"),
+            ("m3", days_ago(10), -17.99, "Netflix International", "Abo Streaming"),
             # Yearly (2 consecutive years)
-            ("y1", "2025-03-10", -120.00, "ADAC Mitgliedschaft", "Jahresbeitrag ADAC"),
-            ("y2", "2026-03-10", -120.00, "ADAC Mitgliedschaft", "Jahresbeitrag ADAC"),
+            ("y1", days_ago(405), -120.00, "ADAC Mitgliedschaft", "Jahresbeitrag ADAC"),
+            ("y2", days_ago(40), -120.00, "ADAC Mitgliedschaft", "Jahresbeitrag ADAC"),
         ]
         for h, dt, amt, cp, desc in rows:
             conn.execute(
@@ -2388,7 +2392,45 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
     promo_msg.set_content("Entdecken Sie unsere Deals des Tages!")
     assert imap_mod.parse_amazon_email_message(promo_msg) == []
 
-    # 4. End-to-end API flow with mocked IMAP4_SSL reconciling against an Enable Banking transaction
+    # 4. Modern Amazon 2026 multi-item bullet format + split shipments sharing the SAME Order ID
+    split_msg = EmailMessage()
+    split_msg["From"] = '"Amazon.de" <bestellbestaetigung@amazon.de>'
+    split_msg["Subject"] = "Ordered: ‘Funny Socks...’ and 2 more items"
+    split_msg["Date"] = "Fri, 9 Oct 2026 12:03:51 +0000"
+    split_msg.set_content(
+        "Order #\n028-1111111-2222222\n\n"
+        "* Funny Colourful Socks 5 Pairs\n  Quantity: 1\n  12.99 EUR\n\n"
+        "* LED Pumpkin Lantern Garden\n  Quantity: 1\n  12.34 EUR\n\n"
+        "* Pack of 2 Candy Bags\n  Quantity: 1\n  8.99 EUR\n\n"
+        "Total\n34.32 EUR\n"
+    )
+    split_msg.add_alternative(
+        """
+        <html><body>
+          <a href="https://www.amazon.de/dp/B0AAAAAAAA">Funny Colourful Socks</a>
+          <a href="https://www.amazon.de/dp/B0BBBBBBBB">LED Pumpkin Lantern</a>
+          <a href="https://www.amazon.de/dp/B0CCCCCCCC">Pack of 2 Candy Bags</a>
+          <p>Total €34.32</p>
+        </body></html>
+        """,
+        subtype="html",
+    )
+    split_items = imap_mod.parse_amazon_email_message(split_msg)
+    assert len(split_items) == 3
+    assert [(it["asin"], it["item_total"]) for it in split_items] == [
+        ("B0AAAAAAAA", 12.99),
+        ("B0BBBBBBBB", 12.34),
+        ("B0CCCCCCCC", 8.99),
+    ]
+
+    # Delivered / Out for delivery emails MUST be skipped
+    deliv_msg = EmailMessage()
+    deliv_msg["From"] = '"Amazon.de" <order-update@amazon.de>'
+    deliv_msg["Subject"] = "Delivered: ‘LED Pumpkin Lantern...’"
+    deliv_msg.set_content("Order # 028-1111111-2222222")
+    assert imap_mod.parse_amazon_email_message(deliv_msg) == []
+
+    # 5. End-to-end API flow with mocked IMAP4_SSL reconciling against Enable Banking transactions (incl. split order!)
     test_db = Database(tmp_path / "amz_imap.db")
     test_db.init_db()
     monkeypatch.setattr(main_mod, "db", test_db)
@@ -2406,8 +2448,30 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
             "VALUES (?, 'eb_amz_1', 'h_eb_amz_1', '2026-12-19', -84.98, 'EUR', 'AMZN Mktp DE', 'AMZN Mktp DE*9A8B7C6D VISA Debit', ?, 'BOOK', '2026-12-19T12:00:00Z')",
             (acc_id, uncat_id),
         ).lastrowid
+        # 3 split-shipment Enable Banking transactions all carrying the SAME order_id 028-1111111-2222222!
+        sp_tx1 = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_sp_1', 'h_eb_sp_1', '2026-10-13', -12.99, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-1111111-2222222 AMZN Mktp DE AAA', ?, 'BOOK', '2026-10-13T12:00:00Z')",
+            (acc_id, uncat_id),
+        ).lastrowid
+        sp_tx2 = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_sp_2', 'h_eb_sp_2', '2026-10-12', -12.34, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-1111111-2222222 AMZN Mktp DE BBB', ?, 'BOOK', '2026-10-12T12:00:00Z')",
+            (acc_id, uncat_id),
+        ).lastrowid
+        sp_tx3 = conn.execute(
+            "INSERT INTO transactions (account_id, external_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+            "VALUES (?, 'eb_sp_3', 'h_eb_sp_3', '2026-10-10', -8.99, 'EUR', 'AMAZON PAYMENTS EUROPE S.C.A.', '028-1111111-2222222 AMZN Mktp DE CCC', ?, 'BOOK', '2026-10-10T12:00:00Z')",
+            (acc_id, uncat_id),
+        ).lastrowid
 
-    raw_emails = {b"1": de_msg.as_bytes(), b"2": promo_msg.as_bytes(), b"3": fr_msg.as_bytes()}
+    raw_emails = {
+        b"1": de_msg.as_bytes(),
+        b"2": promo_msg.as_bytes(),
+        b"3": fr_msg.as_bytes(),
+        b"4": split_msg.as_bytes(),
+        b"5": deliv_msg.as_bytes(),
+    }
 
     class FakeImap:
         def __init__(self, host, port, timeout=25):
@@ -2422,16 +2486,24 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
 
         def select(self, folder, readonly=False):
             self.selected_readonly = readonly
-            return ("OK", [b"3"])
+            return ("OK", [b"5"])
 
         def status(self, folder, req):
-            return ("OK", [b'"INBOX" (MESSAGES 3)'])
+            return ("OK", [b'"INBOX" (MESSAGES 5)'])
 
         def search(self, charset, *criteria):
-            return ("OK", [b"1 2 3"])
+            return ("OK", [b"1 2 3 4 5"])
 
         def fetch(self, msg_num, spec):
-            return ("OK", [(b"1 (RFC822)", raw_emails[msg_num])])
+            if "HEADER" in str(spec):
+                ids = [x.encode() for x in str(msg_num).split(",")]
+                out = []
+                for uid in ids:
+                    hdr = raw_emails[uid].split(b"\r\n\r\n", 1)[0].split(b"\n\n", 1)[0]
+                    out.append((uid + b" (BODY[HEADER.FIELDS (FROM SUBJECT)])", hdr))
+                return ("OK", out)
+            key = msg_num if isinstance(msg_num, bytes) else str(msg_num).encode()
+            return ("OK", [(key + b" (RFC822)", raw_emails[key])])
 
         def close(self):
             return ("OK", [])
@@ -2462,20 +2534,29 @@ def test_amazon_imap_email_parser_and_enable_banking_enrichment(tmp_path: Path, 
         # Test connection
         tst = client.post("/api/amazon/imap/test").json()
         assert tst["ok"] is True
-        assert tst["messages_count"] == 3
+        assert tst["messages_count"] == 5
 
-        # Sync emails -> parses 2 orders, ignores newsletter, enriches Enable Banking transaction!
+        # Sync emails -> skips promo & Delivered in header phase, parses 3 orders (5 items), enriches ALL 4 Enable Banking txs!
         sync_res = client.post("/api/amazon/imap/sync?days_back=90").json()
         assert sync_res["emails_scanned"] == 3
-        assert sync_res["orders_found"] == 2
-        assert sync_res["imported"] == 2
-        assert sync_res["matched_transactions"] == 1
+        assert sync_res["orders_found"] == 3
+        assert sync_res["imported"] == 5
+        assert sync_res["matched_transactions"] == 4
 
         # Verify Enable Banking tx description now contains product name AND is directly searchable!
         search_res = client.get("/api/transactions?search=Raspberry").json()
         assert search_res["total"] == 1
         assert search_res["items"][0]["id"] == eb_tx_id
         assert "RasTech Raspberry Pi 5 Starter Kit" in search_res["items"][0]["description"]
+
+        # Verify each of the 3 split-shipment transactions got its EXACT individual product!
+        d1 = client.get(f"/api/transactions/{sp_tx1}").json()
+        d2 = client.get(f"/api/transactions/{sp_tx2}").json()
+        d3 = client.get(f"/api/transactions/{sp_tx3}").json()
+        assert "Funny Colourful Socks" in d1["description"]
+        assert "LED Pumpkin Lantern" in d2["description"]
+        assert "Pack of 2 Candy Bags" in d3["description"]
+        assert d1["amazon_match"]["item_links"][0]["url"] == "https://www.amazon.de/dp/B0AAAAAAAA"
 
         # Detail endpoint also includes direct ASIN product link!
         det = client.get(f"/api/transactions/{eb_tx_id}").json()

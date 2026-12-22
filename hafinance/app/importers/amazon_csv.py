@@ -468,15 +468,82 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
                     (tx["id"], it["id"]),
                 )
 
-        # TIER 1: Exact Order ID inside bank description
+        # TIER 1: Exact Order ID inside bank description / raw_json (handles split shipments!)
+        used_item_ids: set[int] = set()
         matched_order_ids: set[str] = set()
-        for tx in available_txs:
-            if tx["id"] in used_tx_ids:
-                continue
+
+        def _extract_tx_order_id(tx: dict[str, Any]) -> str | None:
             m = AMAZON_ORDER_ID_RE.search(f"{tx['description']} {tx['counterparty']}")
-            if m and m.group(1) in by_order and m.group(1) not in matched_order_ids:
-                oid = m.group(1)
-                apply_match(tx, by_order[oid], "order_id")
+            if m:
+                return m.group(1)
+            if tx.get("raw_json"):
+                m2 = AMAZON_ORDER_ID_RE.search(str(tx["raw_json"]))
+                if m2:
+                    return m2.group(1)
+            return None
+
+        # Group available transactions that explicitly carry an order_id
+        txs_by_oid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for tx in available_txs:
+            oid = _extract_tx_order_id(tx)
+            if oid and oid in by_order:
+                txs_by_oid[oid].append(tx)
+
+        from itertools import combinations as _combinations
+
+        for oid, oid_txs in txs_by_oid.items():
+            rem_items = [it for it in by_order[oid] if it["id"] not in used_item_ids]
+            if not rem_items:
+                continue
+
+            for tx in oid_txs:
+                if tx["id"] in used_tx_ids:
+                    continue
+                rem_items = [it for it in by_order[oid] if it["id"] not in used_item_ids]
+                if not rem_items:
+                    break
+                tx_amt = round(abs(float(tx["amount"])), 2)
+                rem_total = round(sum(float(it["item_total"] or 0.0) for it in rem_items), 2)
+
+                chosen: list[dict[str, Any]] | None = None
+                method = "order_id"
+
+                # 1a. Single remaining item OR exact full remaining order total
+                if len(rem_items) == 1 or (rem_total > 0 and abs(rem_total - tx_amt) <= 0.05):
+                    chosen = rem_items
+                else:
+                    # 1b. Exact single-item price match (split shipment!)
+                    single_hit = next(
+                        (it for it in rem_items if float(it["item_total"] or 0.0) > 0 and abs(float(it["item_total"]) - tx_amt) <= 0.05),
+                        None,
+                    )
+                    if single_hit is not None:
+                        chosen = [single_hit]
+                        method = "order_id_item_amount"
+                    elif len(rem_items) <= 12:
+                        # 1c. Exact multi-item subset sum match (e.g. 2 of 3 items shipped together!)
+                        priced = [it for it in rem_items if float(it["item_total"] or 0.0) > 0]
+                        for r_len in range(2, min(len(priced), 6) + 1):
+                            hit_combo = None
+                            for combo in _combinations(priced, r_len):
+                                if abs(sum(float(it["item_total"]) for it in combo) - tx_amt) <= 0.05:
+                                    hit_combo = list(combo)
+                                    break
+                            if hit_combo:
+                                chosen = hit_combo
+                                method = "order_id_subset_amount"
+                                break
+
+                # 1d. Fallback: if only 1 bank tx exists for this order_id, assign all remaining items
+                if chosen is None and len(oid_txs) == 1:
+                    chosen = rem_items
+
+                if chosen:
+                    apply_match(tx, chosen, method)
+                    for it in chosen:
+                        used_item_ids.add(it["id"])
+
+            if all(it["id"] in used_item_ids for it in by_order[oid]):
                 matched_order_ids.add(oid)
 
         def find_tx_by_amount_and_date(target_amount: float, order_date_str: str) -> dict[str, Any] | None:
@@ -501,10 +568,15 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
         for oid, items in by_order.items():
             if oid in matched_order_ids:
                 continue
-            order_total = round(sum(float(it["item_total"]) for it in items), 2)
-            tx = find_tx_by_amount_and_date(order_total, items[0]["order_date"])
+            rem_items = [it for it in items if it["id"] not in used_item_ids]
+            if not rem_items:
+                continue
+            order_total = round(sum(float(it["item_total"]) for it in rem_items), 2)
+            tx = find_tx_by_amount_and_date(order_total, rem_items[0]["order_date"])
             if tx:
-                apply_match(tx, items, "order_amount_date")
+                apply_match(tx, rem_items, "order_amount_date")
+                for it in rem_items:
+                    used_item_ids.add(it["id"])
                 matched_order_ids.add(oid)
 
         # TIER 3: Split shipment / single item total + date window
@@ -512,9 +584,12 @@ def reconcile_amazon_orders(database: Database | None = None) -> dict[str, Any]:
             if oid in matched_order_ids:
                 continue
             for it in items:
+                if it["id"] in used_item_ids:
+                    continue
                 tx = find_tx_by_amount_and_date(float(it["item_total"]), it["order_date"])
                 if tx:
                     apply_match(tx, [it], "item_amount_date")
+                    used_item_ids.add(it["id"])
 
         unmatched_remaining = conn.execute(
             "SELECT COUNT(*) FROM amazon_orders WHERE matched_transaction_id IS NULL"

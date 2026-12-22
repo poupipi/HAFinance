@@ -36,9 +36,9 @@ ASIN_PARAM_RE = re.compile(r"(?:[?&]|%3F|%26)asin(?:=|%3D)([A-Z0-9]{10})\b", re.
 ORDER_TOTAL_RE = re.compile(
     r"(?:Gesamtsumme|Endbetrag|Bestellsumme|Gesamtbetrag|Gesamtpreis|Summe\s+der\s+Bestellung|"
     r"Total\s+de\s+la\s+commande|Montant\s+total|Total\s+TTC|Total\s+g[ée]n[ée]ral|"
-    r"Order\s+Total|Grand\s+Total|Total\s+for\s+this\s+order)"
-    r"[^\d\n]{0,25}?(?:EUR|€|GBP|£|USD|\$)?\s*(\d{1,5}(?:[.,]\d{3})*[.,]\d{2})\s*(?:EUR|€|GBP|£|USD|\$)?",
-    re.IGNORECASE,
+    r"Order\s+Total|Grand\s+Total|Total\s+for\s+this\s+order|^\s*Total\b)"
+    r"[^\d\n]{0,25}?(?:\r?\n\s*)?(?:EUR|€|GBP|£|USD|\$)?\s*(\d{1,5}(?:[.,]\d{3})*[.,]\d{2})\s*(?:EUR|€|GBP|£|USD|\$)?",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 PRICE_TOKEN_RE = re.compile(
@@ -51,7 +51,8 @@ SKIP_SUBJECT_RE = re.compile(
     r"passwort|password|sicherheitswarnung|security\s+alert|"
     r"bewerten|rezension|wie\s+war|review\s+your|rate\s+your|évaluez|donnez\s+votre\s+avis|"
     r"empfehlungen|angebote\s+für|deals\s+for|newsletter|storniert|cancelled|annul[ée]e|"
-    r"erstattung|rückzahlung|refund|remboursement",
+    r"erstattung|rückzahlung|refund|remboursement|"
+    r"^\s*(?:delivered|out\s+for\s+delivery|zugestellt|in\s+zustellung|livr[ée]|en\s+cours\s+de\s+livraison)\s*:",
     re.IGNORECASE,
 )
 
@@ -213,51 +214,90 @@ class _AmazonHtmlExtractor(HTMLParser):
         return "\n".join(ln for ln in lines if ln)
 
 
-def _extract_plain_text_products(plain_text: str) -> list[tuple[str, float]]:
-    """Fallback item extractor from Amazon DE/FR/EN plain-text confirmation emails."""
-    items: list[tuple[str, float]] = []
+def _extract_plain_text_products(plain_text: str) -> list[tuple[str, float, float]]:
+    """Extract (product_name, quantity, item_total) from Amazon DE/FR/EN plain-text confirmation emails.
+
+    Handles both modern 2025/2026 bullet format:
+        * Product Name
+          Quantity: 1
+          12.99 EUR
+    and classic 'Verkauft von / Sold by / Vendu par' format.
+    """
+    items: list[tuple[str, float, float]] = []
     seen: set[str] = set()
     lines = [ln.strip() for ln in (plain_text or "").splitlines() if ln.strip()]
 
-    # Pattern 1: Line right before "Verkauft von:" / "Sold by:" / "Vendu par:" / "Menge:" / "Qty:" / "Quantité"
     marker_re = re.compile(
         r"^(?:verkauft\s+von|sold\s+by|vendu\s+par|menge\s*:|qty\s*:|quantity\s*:|quantit[ée]\s*:)",
         re.IGNORECASE,
     )
-    qty_prefix_re = re.compile(r"^(?:\*\s*)?(?:\d+\s*x\s+)(.+)$", re.IGNORECASE)
+    qty_line_re = re.compile(r"^(?:quantity|qty|menge|quantit[ée])\s*:\s*(\d+)", re.IGNORECASE)
+    qty_prefix_re = re.compile(r"^(?:\*\s*)?(\d+)\s*x\s+(.+)$", re.IGNORECASE)
+    bullet_re = re.compile(r"^\*\s+(.+)$")
 
     for idx, ln in enumerate(lines):
+        # Pattern 0: Modern Amazon bullet item followed within 3 lines by Quantity/Menge and/or Price
+        m_bul = bullet_re.match(ln)
+        if m_bul:
+            cand = _clean_product_title(m_bul.group(1))
+            if cand and cand.lower() not in seen and not ORDER_ID_RE.search(cand):
+                qty = 1.0
+                price = 0.0
+                has_item_meta = False
+                for look in lines[idx + 1 : min(len(lines), idx + 5)]:
+                    if look.startswith("*") or ORDER_TOTAL_RE.match(look):
+                        break
+                    mq = qty_line_re.match(look)
+                    if mq:
+                        qty = max(1.0, float(int(mq.group(1))))
+                        has_item_meta = True
+                        continue
+                    mp = PRICE_TOKEN_RE.search(look)
+                    if mp and price <= 0:
+                        price = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
+                        has_item_meta = True
+                if has_item_meta:
+                    seen.add(cand.lower())
+                    items.append((cand, qty, price))
+                    continue
+
         m_qty = qty_prefix_re.match(ln)
         if m_qty:
-            cand = _clean_product_title(m_qty.group(1))
+            qty = max(1.0, float(int(m_qty.group(1))))
+            cand = _clean_product_title(m_qty.group(2))
             if cand and cand.lower() not in seen:
                 price = 0.0
                 for look in lines[idx : min(len(lines), idx + 4)]:
+                    if ORDER_TOTAL_RE.match(look):
+                        break
                     mp = PRICE_TOKEN_RE.search(look)
                     if mp:
                         price = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
                         break
                 seen.add(cand.lower())
-                items.append((cand, price))
+                items.append((cand, qty, price))
             continue
 
         if marker_re.match(ln) and idx > 0:
             prev = lines[idx - 1]
-            # If prev is also a marker (e.g. Menge above Verkauft von), step back one more line
             if marker_re.match(prev) and idx > 1:
                 prev = lines[idx - 2]
             cand = _clean_product_title(prev)
             if cand and cand.lower() not in seen and not ORDER_ID_RE.search(cand):
+                qty = 1.0
+                mq = qty_line_re.match(ln)
+                if mq:
+                    qty = max(1.0, float(int(mq.group(1))))
                 price = 0.0
                 for look in lines[idx : min(len(lines), idx + 4)]:
-                    if ORDER_TOTAL_RE.search(look):
+                    if ORDER_TOTAL_RE.match(look):
                         break
                     mp = PRICE_TOKEN_RE.search(look)
                     if mp:
                         price = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
                         break
                 seen.add(cand.lower())
-                items.append((cand, price))
+                items.append((cand, qty, price))
     return items
 
 
@@ -352,36 +392,67 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
     if m_tot:
         order_total = round(abs(parse_german_number(m_tot.group(1))), 2)
 
-    # Strategy 1: HTML links with ASIN (most reliable: exact product title + direct /dp/ASIN)
+    # Strategy 1: Combine plain-text structured items (exact per-item prices + quantities + original titles)
+    #             with HTML product links (exact 10-char ASINs for direct /dp/<ASIN> URLs!)
+    plain_items = _extract_plain_text_products(plain_body or html_plain)
+    html_asins = list(html_extractor.product_order)
     extracted_items: list[dict[str, Any]] = []
-    for asin in html_extractor.product_order:
-        title = html_extractor.products_by_asin.get(asin, "")
-        if title:
-            extracted_items.append({"product_name": title, "asin": asin, "item_total": 0.0})
 
-    # Strategy 2: Plain-text fallback when HTML had no /dp/ASIN links
-    if not extracted_items:
-        for title, price in _extract_plain_text_products(plain_body or html_plain):
-            extracted_items.append({"product_name": title, "asin": "", "item_total": price})
+    if plain_items:
+        # Pair HTML ASINs onto plain-text items (exact order match when counts agree, or token overlap)
+        used_asins: set[str] = set()
+        for idx, (title, qty, price) in enumerate(plain_items):
+            matched_asin = ""
+            if len(plain_items) == len(html_asins):
+                matched_asin = html_asins[idx]
+                used_asins.add(matched_asin)
+            else:
+                t_words = {w for w in re.findall(r"[a-z0-9]{4,}", title.lower())}
+                best_score = 0
+                for cand_asin in html_asins:
+                    if cand_asin in used_asins:
+                        continue
+                    ht = html_extractor.products_by_asin.get(cand_asin, "")
+                    h_words = {w for w in re.findall(r"[a-z0-9]{4,}", ht.lower())}
+                    score = len(t_words & h_words)
+                    if score > best_score:
+                        best_score = score
+                        matched_asin = cand_asin
+                if not matched_asin and idx < len(html_asins) and html_asins[idx] not in used_asins:
+                    matched_asin = html_asins[idx]
+                if matched_asin:
+                    used_asins.add(matched_asin)
+            extracted_items.append(
+                {
+                    "product_name": title,
+                    "asin": matched_asin,
+                    "quantity": qty,
+                    "item_total": price,
+                }
+            )
+    elif html_asins:
+        for asin in html_asins:
+            title = html_extractor.products_by_asin.get(asin, "")
+            if title:
+                extracted_items.append({"product_name": title, "asin": asin, "quantity": 1.0, "item_total": 0.0})
 
-    # Strategy 3: Subject fallback for single-item shipment mails ("Ihre Amazon.de-Bestellung von «Product...»")
+    # Strategy 2: Subject fallback for single-item mails ("Ordered: 'Product...'")
     if not extracted_items:
-        m_sub = re.search(r'[„"«]([^”"»]{5,120})[”"»]', subject)
+        m_sub = re.search(r'[„"«‘\']([^”"»’\']{5,120})[”"»’\']', subject)
         if m_sub:
             cand = _clean_product_title(m_sub.group(1))
             if cand:
-                extracted_items.append({"product_name": cand, "asin": "", "item_total": order_total})
+                extracted_items.append({"product_name": cand, "asin": "", "quantity": 1.0, "item_total": order_total})
 
     if not extracted_items:
         return []
 
-    # Assign item totals so sum(item_total) matches order_total for Tier 2 amount+date reconciliation
+    # Assign item totals if missing so sum(item_total) matches order_total for Tier 2 reconciliation
     existing_sum = round(sum(float(it["item_total"]) for it in extracted_items), 2)
     if order_total > 0 and existing_sum <= 0:
         if len(extracted_items) == 1:
             extracted_items[0]["item_total"] = order_total
         else:
-            # Try to find per-item prices near each product name in text
             for it in extracted_items:
                 snippet_pos = combined_text.lower().find(it["product_name"][:28].lower())
                 if snippet_pos >= 0:
@@ -391,7 +462,6 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
                         if mp:
                             it["item_total"] = round(abs(parse_german_number(mp.group(1) or mp.group(2))), 2)
             priced_sum = round(sum(float(it["item_total"]) for it in extracted_items), 2)
-            # If individual prices weren't exact, assign full order_total to first item (sum == order_total for Tier 2!)
             if abs(priced_sum - order_total) > 0.05:
                 for i, it in enumerate(extracted_items):
                     it["item_total"] = order_total if i == 0 else 0.0
@@ -403,7 +473,7 @@ def parse_amazon_email_message(msg: Message) -> list[dict[str, Any]]:
             "product_name": it["product_name"],
             "asin": it["asin"],
             "website": website,
-            "quantity": 1.0,
+            "quantity": round(float(it.get("quantity") or 1.0), 3),
             "item_total": round(float(it["item_total"]), 2),
             "currency": "EUR",
         }
@@ -544,7 +614,7 @@ class AmazonImapConnector:
             + ").",
         }
 
-    def sync_orders(self, days_back: int = 90, max_emails: int = 250) -> dict[str, Any]:
+    def sync_orders(self, days_back: int = 90, max_emails: int = 600) -> dict[str, Any]:
         cfg = self.get_config_raw()
         conn = self._open_imap(cfg)
 
@@ -560,11 +630,55 @@ class AmazonImapConnector:
             typ, data = conn.search(None, "SINCE", since_imap, "FROM", '"amazon"')
             if typ != "OK":
                 typ, data = conn.search(None, "FROM", '"amazon"')
-            uid_list = (data[0].split() if (typ == "OK" and data and data[0]) else [])
-            # Most recent emails first, bounded by max_emails
-            uid_list = list(reversed(uid_list))[:max_emails]
+            all_uids = data[0].split() if (typ == "OK" and data and data[0]) else []
+            # Most recent emails first
+            all_uids = list(reversed(all_uids))[:2500]
 
-            for msg_num in uid_list:
+            # Phase 1: Lightweight header pre-filter to skip Delivered / Out-for-delivery / promos
+            #          and prioritize order confirmations (bestellbestaetigung / auto-confirm / commande) first!
+            priority_uids: list[bytes] = []
+            secondary_uids: list[bytes] = []
+            order_sender_re = re.compile(
+                r"bestellbestaetigung|auto-confirm|commande|digital-no-reply|order-confirm",
+                re.IGNORECASE,
+            )
+            skip_sender_re = re.compile(r"shipment-tracking|store-news|marketing|no-reply@amazon", re.IGNORECASE)
+
+            for i in range(0, len(all_uids), 80):
+                batch = all_uids[i : i + 80]
+                seq_set = b",".join(batch).decode("ascii")
+                try:
+                    typ_h, hdr_data = conn.fetch(seq_set, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+                except Exception:
+                    typ_h, hdr_data = "NO", []
+                if typ_h != "OK" or not hdr_data:
+                    secondary_uids.extend(batch)
+                    continue
+                fetched_map: dict[bytes, bytes] = {}
+                for part in hdr_data:
+                    if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                        m_num = re.match(rb"^(\d+)\b", part[0])
+                        if m_num:
+                            fetched_map[m_num.group(1)] = bytes(part[1])
+                for uid in batch:
+                    raw_hdr = fetched_map.get(uid)
+                    if not raw_hdr:
+                        secondary_uids.append(uid)
+                        continue
+                    h_msg = email.message_from_bytes(raw_hdr)
+                    f_hdr = _decode_mime_header(h_msg.get("From"))
+                    s_hdr = _decode_mime_header(h_msg.get("Subject"))
+                    if SKIP_SUBJECT_RE.search(s_hdr) or skip_sender_re.search(f_hdr):
+                        continue
+                    if order_sender_re.search(f_hdr) or re.match(r"^\s*(?:ordered|bestellbest|votre\s+commande|ihre\s+amazon)", s_hdr, re.IGNORECASE):
+                        priority_uids.append(uid)
+                    else:
+                        secondary_uids.append(uid)
+
+            selected_uids = (priority_uids + secondary_uids)[:max_emails]
+
+            # Phase 2: Download full RFC822 only for real order & dispatch confirmations
+            for msg_num in selected_uids:
                 typ_f, msg_data = conn.fetch(msg_num, "(RFC822)")
                 if typ_f != "OK" or not msg_data:
                     continue
@@ -591,38 +705,38 @@ class AmazonImapConnector:
             except Exception:
                 pass
 
-        # Upsert into amazon_orders (deduped cleanly; enriches missing item_total / asin if already present)
+        # Upsert into amazon_orders (deduped cleanly; enriches missing item_total / asin / title if already present)
         now = utc_now_iso()
         imported = 0
         skipped = 0
+        repriced_order_ids: set[str] = set()
 
         with self.db.session() as db_conn:
             for item in parsed_items:
-                # Check if same order_id + same ASIN (or same product prefix) already stored
                 existing = None
                 if item["asin"]:
                     existing = db_conn.execute(
-                        "SELECT id, asin, item_total FROM amazon_orders WHERE order_id = ? AND UPPER(COALESCE(asin, '')) = ?",
+                        "SELECT id, product_name, asin, item_total, matched_transaction_id FROM amazon_orders WHERE order_id = ? AND UPPER(COALESCE(asin, '')) = ?",
                         (item["order_id"], item["asin"].upper()),
                     ).fetchone()
                 if not existing:
                     existing = db_conn.execute(
-                        "SELECT id, asin, item_total FROM amazon_orders WHERE order_id = ? AND LOWER(product_name) = ?",
+                        "SELECT id, product_name, asin, item_total, matched_transaction_id FROM amazon_orders WHERE order_id = ? AND LOWER(product_name) = ?",
                         (item["order_id"], item["product_name"].lower()),
                     ).fetchone()
 
                 if existing:
                     skipped += 1
-                    # Enrich missing ASIN or missing amount (e.g. shipment mail followed by order-confirm mail)
                     new_asin = existing["asin"] or item["asin"]
-                    new_amt = float(existing["item_total"] or 0.0)
-                    if new_amt <= 0 and item["item_total"] > 0:
-                        new_amt = item["item_total"]
-                    if new_asin != existing["asin"] or new_amt != float(existing["item_total"] or 0.0):
+                    old_amt = float(existing["item_total"] or 0.0)
+                    new_amt = item["item_total"] if (old_amt <= 0 and item["item_total"] > 0) else old_amt
+                    if new_asin != existing["asin"] or new_amt != old_amt:
                         db_conn.execute(
                             "UPDATE amazon_orders SET asin = ?, item_total = ?, website = COALESCE(NULLIF(website, ''), ?) WHERE id = ?",
                             (new_asin, new_amt, item["website"], existing["id"]),
                         )
+                        if old_amt <= 0 and new_amt > 0:
+                            repriced_order_ids.add(item["order_id"])
                     continue
 
                 h = make_hash(
@@ -653,6 +767,46 @@ class AmazonImapConnector:
                     imported += 1
                 else:
                     skipped += 1
+
+            # Self-heal previously lumped split-shipment matches once per-item prices are populated
+            if repriced_order_ids:
+                import json as _json
+
+                for oid in repriced_order_ids:
+                    linked_txs = db_conn.execute(
+                        """
+                        SELECT matched_transaction_id AS tx_id, COUNT(*) AS cnt, SUM(item_total) AS sum_tot
+                        FROM amazon_orders
+                        WHERE order_id = ? AND matched_transaction_id IS NOT NULL
+                        GROUP BY matched_transaction_id
+                        """,
+                        (oid,),
+                    ).fetchall()
+                    for lt in linked_txs:
+                        if int(lt["cnt"] or 0) <= 1:
+                            continue
+                        tx_row = db_conn.execute(
+                            "SELECT id, amount, raw_json FROM transactions WHERE id = ?",
+                            (lt["tx_id"],),
+                        ).fetchone()
+                        if not tx_row:
+                            continue
+                        if abs(abs(float(tx_row["amount"])) - float(lt["sum_tot"] or 0.0)) > 0.05:
+                            db_conn.execute(
+                                "UPDATE amazon_orders SET matched_transaction_id = NULL WHERE order_id = ? AND matched_transaction_id = ?",
+                                (oid, lt["tx_id"]),
+                            )
+                            try:
+                                raw_obj = _json.loads(tx_row["raw_json"]) if tx_row["raw_json"] else {}
+                            except Exception:
+                                raw_obj = {}
+                            orig_desc = raw_obj.get("original_description")
+                            raw_obj.pop("amazon_match", None)
+                            if orig_desc:
+                                db_conn.execute(
+                                    "UPDATE transactions SET description = ?, raw_json = ? WHERE id = ?",
+                                    (orig_desc, _json.dumps(raw_obj, ensure_ascii=False), lt["tx_id"]),
+                                )
 
         rec = reconcile_amazon_orders(self.db)
         msg_summary = (
