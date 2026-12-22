@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -154,7 +155,29 @@ class EnableBankingConnector:
         aspsps = data.get("aspsps", [])
         if search:
             needle = search.lower().strip()
-            aspsps = [a for a in aspsps if needle in str(a.get("name", "")).lower()]
+            word_re = re.compile(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", re.IGNORECASE)
+            prefix_word_re = re.compile(rf"^{re.escape(needle)}(?:$|[\s\-/(.])", re.IGNORECASE)
+            scored: list[tuple[int, int, str, dict[str, Any]]] = []
+            for a in aspsps:
+                name = str(a.get("name", "") or "")
+                bic = str(a.get("bic", "") or "")
+                nlow = name.lower()
+                blow = bic.lower()
+                if needle not in nlow and needle not in blow:
+                    continue
+                if nlow == needle:
+                    rank = 0
+                elif prefix_word_re.search(name):
+                    rank = 1
+                elif nlow.startswith(needle) or blow.startswith(needle):
+                    rank = 2
+                elif word_re.search(name):
+                    rank = 3
+                else:
+                    rank = 4
+                scored.append((rank, len(name), nlow, a))
+            scored.sort(key=lambda x: (x[0], x[1], x[2]))
+            aspsps = [x[3] for x in scored]
         return [
             {
                 "name": a.get("name"),
@@ -309,13 +332,19 @@ class EnableBankingConnector:
                     )
                     account_db_id = existing["id"]
                 else:
+                    cash_type = str(acc.get("cash_account_type") or "").upper()
+                    prod_low = f"{acc_name} {acc.get('product') or ''} {acc.get('details') or ''}".lower()
+                    is_savings = cash_type in ("SVGS", "SAVINGS") or any(
+                        kw in prod_low for kw in ("extra-konto", "extrakonto", "tagesgeld", "sparkonto", "livret", "epargne", "épargne")
+                    )
+                    acc_type = "savings" if is_savings else "checking"
                     c2 = conn.execute(
                         """
                         INSERT INTO accounts
                             (connection_id, external_id, name, institution, account_type, iban, currency, balance, created_at)
-                        VALUES (?, ?, ?, ?, 'checking', ?, ?, 0.0, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?)
                         """,
-                        (connection_id, external_id, acc_name, aspsp_name, iban, currency, now),
+                        (connection_id, external_id, acc_name, aspsp_name, acc_type, iban, currency, now),
                     )
                     account_db_id = int(c2.lastrowid)
                 linked_accounts.append(

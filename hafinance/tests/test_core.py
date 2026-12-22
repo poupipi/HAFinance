@@ -126,6 +126,19 @@ def test_enable_banking_helpers():
     )
     assert bal == 250.55
 
+    # ASPSP search prioritizes exact/prefix/word matches (e.g. 'ING' before 'Sparkasse Göttingen')
+    eb = EnableBankingConnector()
+    eb._request = lambda method, path, params=None, **kw: {  # type: ignore[method-assign]
+        "aspsps": [
+            {"name": "BNP Paribas Wealth Management - Private Banking", "country": "DE", "bic": "BNPADEFF"},
+            {"name": "Sparkasse Göttingen", "country": "DE", "bic": "NOLADE21GOE"},
+            {"name": "ING-DiBa", "country": "DE", "bic": "INGDDEFF"},
+            {"name": "ING", "country": "DE", "bic": "INGDDEFFXXX"},
+        ]
+    }
+    res = eb.list_aspsps(country="DE", search="ING")
+    assert [r["name"] for r in res[:2]] == ["ING", "ING-DiBa"]
+
 
 def test_loan_amortization_with_sondertilgung():
     sched_base = compute_amortization_schedule(

@@ -619,16 +619,16 @@ export async function renderSync() {
         box.innerHTML = `<div class="muted">Aucune banque trouvée pour "${esc(search)}" (${esc(country)}).</div>`;
         return;
       }
-      box.innerHTML = list
-        .slice(0, 6)
+      box.innerHTML = `<div style="max-height:280px;overflow-y:auto;">${list
+        .slice(0, 20)
         .map(
           (b) => `
         <div class="account-row" style="padding:6px 0;">
-          <span><strong>${esc(b.name)}</strong> (${esc(b.country)})</span>
+          <span><strong>${esc(b.name)}</strong> (${esc(b.country)})${b.bic ? ` <code style="font-size:0.74rem;opacity:0.75;">${esc(b.bic)}</code>` : ""}</span>
           <button class="btn btn-sm btn-start-aspsp" data-name="${esc(b.name)}" data-country="${esc(b.country)}">Connecter →</button>
         </div>`
         )
-        .join("");
+        .join("")}</div>`;
 
       box.querySelectorAll(".btn-start-aspsp").forEach((btn) => {
         btn.addEventListener("click", async () => {
