@@ -2,11 +2,47 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter, defaultdict
+from datetime import date
 from typing import Any
 
 from app.database import Database, db as default_db
+
+
+def _norm_iban(raw: str | None) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (raw or "").strip().upper())
+
+
+def _extract_ibans_from_raw(
+    raw_json: str | dict[str, Any] | None,
+    amount: float,
+    counterparty_iban: str | None = None,
+) -> tuple[str, str]:
+    """Return (sender_iban, recipient_iban) extracted from Enable Banking / Finanzguru raw_json."""
+    data: dict[str, Any] = {}
+    if isinstance(raw_json, dict):
+        data = raw_json
+    elif isinstance(raw_json, str) and raw_json.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+
+    da = data.get("debtor_account")
+    ca = data.get("creditor_account")
+    debtor_iban = _norm_iban(da.get("iban") if isinstance(da, dict) else "")
+    creditor_iban = _norm_iban(ca.get("iban") if isinstance(ca, dict) else "")
+    cp_iban = _norm_iban(counterparty_iban or data.get("counterparty_iban"))
+
+    if amount < 0:
+        return debtor_iban, (creditor_iban or cp_iban)
+    if amount > 0:
+        return (debtor_iban or cp_iban), creditor_iban
+    return debtor_iban, creditor_iban
 
 _UMLAUT_MAP = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 _LEGAL_AND_NOISE_RE = re.compile(
@@ -125,6 +161,12 @@ class CategorizerService:
                 dict(r)
                 for r in conn.execute("SELECT id, name, kind FROM categories").fetchall()
             ]
+            acc_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, name, account_type, iban FROM accounts WHERE is_active = 1"
+                ).fetchall()
+            ]
             hist_rows = conn.execute(
                 """
                 SELECT t.counterparty, t.amount, t.category_id, c.name AS cat_name
@@ -182,11 +224,44 @@ class CategorizerService:
             if total >= 2 and best_n / total >= 0.90:
                 history_token[k] = best_cid
 
+        acc_by_id: dict[int, dict[str, Any]] = {}
+        cash_iban_to_id: dict[str, int] = {}
+        inv_ibans: set[str] = set()
+        inv_depot_nums: set[str] = set()
+        for a in acc_rows:
+            aid = int(a["id"])
+            atype = a.get("account_type") or ""
+            niban = _norm_iban(a.get("iban"))
+            acc_by_id[aid] = {"id": aid, "account_type": atype, "iban": niban, "name": a.get("name") or ""}
+            if atype in ("checking", "savings") and len(niban) >= 12:
+                cash_iban_to_id[niban] = aid
+            elif atype == "investment" and niban:
+                if len(niban) >= 12 and niban[:2].isalpha():
+                    inv_ibans.add(niban)
+                elif niban.isdigit() and len(niban) >= 7:
+                    inv_depot_nums.add(niban)
+
+        transfer_cat_id = (
+            cats_by_lower.get("virements internes")
+            or next((int(c["id"]) for c in cats if c.get("kind") == "transfer"), None)
+        )
+        investment_cat_id = (
+            cats_by_lower.get("épargne & investissement")
+            or cats_by_lower.get("epargne & investissement")
+            or next((int(c["id"]) for c in cats if c.get("kind") == "investment"), None)
+        )
+
         self._ctx = {
             "rules": rules,
             "cats_by_id": cats_by_id,
             "cats_by_lower": cats_by_lower,
             "default_cat_id": default_cat_id,
+            "transfer_cat_id": transfer_cat_id,
+            "investment_cat_id": investment_cat_id,
+            "acc_by_id": acc_by_id,
+            "cash_iban_to_id": cash_iban_to_id,
+            "inv_ibans": inv_ibans,
+            "inv_depot_nums": inv_depot_nums,
             "history_exact": history_exact,
             "history_brand": history_brand,
             "history_token": history_token,
@@ -233,12 +308,90 @@ class CategorizerService:
 
         return None
 
+    def _match_account_transfer(
+        self,
+        account_id: int | None,
+        counterparty: str,
+        description: str,
+        amount: float,
+        raw_json: str | dict[str, Any] | None,
+        counterparty_iban: str | None,
+        ctx: dict[str, Any],
+    ) -> tuple[int | None, str | None]:
+        """Detect own-account transfers using registered IBANs / brokerage account numbers.
+
+        Returns (category_id, kind_tag) where kind_tag is 'internal_transfer', 'investment_transfer', or None:
+          1. Sender IBAN is a registered checking/savings account AND recipient IBAN is a different
+             registered checking/savings account -> 'Virements internes'.
+          2. Outgoing debit (amount < 0) from a registered checking/savings account to a registered
+             investment account (by IBAN or Depotnummer) -> 'Épargne & Investissement'.
+        """
+        if account_id is None or amount == 0:
+            return None, None
+        own_acc = ctx["acc_by_id"].get(int(account_id))
+        if not own_acc or own_acc["account_type"] not in ("checking", "savings"):
+            return None, None
+
+        own_iban = own_acc["iban"]
+        sender_iban, recipient_iban = _extract_ibans_from_raw(raw_json, amount, counterparty_iban=counterparty_iban)
+        if amount < 0:
+            sender_iban = sender_iban or own_iban
+        elif amount > 0:
+            recipient_iban = recipient_iban or own_iban
+
+        cash_iban_to_id = ctx["cash_iban_to_id"]
+        if (
+            sender_iban
+            and recipient_iban
+            and sender_iban in cash_iban_to_id
+            and recipient_iban in cash_iban_to_id
+            and cash_iban_to_id[sender_iban] != cash_iban_to_id[recipient_iban]
+        ):
+            if ctx["transfer_cat_id"] is not None:
+                return ctx["transfer_cat_id"], "internal_transfer"
+
+        # Checking/savings -> Investment account transfer (outgoing debit only)
+        if amount < 0 and ctx["investment_cat_id"] is not None:
+            inv_ibans: set[str] = ctx["inv_ibans"]
+            inv_depot_nums: set[str] = ctx["inv_depot_nums"]
+            if recipient_iban and (recipient_iban in inv_ibans or recipient_iban in inv_depot_nums):
+                return ctx["investment_cat_id"], "investment_transfer"
+            if inv_ibans or inv_depot_nums:
+                haystack_upper = f"{counterparty or ''} {description or ''}".upper()
+                haystack_compact = re.sub(r"[^A-Z0-9]", "", haystack_upper)
+                for iban in inv_ibans:
+                    if iban in haystack_compact:
+                        return ctx["investment_cat_id"], "investment_transfer"
+                for dnum in inv_depot_nums:
+                    if re.search(rf"(?<!\d){re.escape(dnum)}(?!\d)", haystack_upper):
+                        return ctx["investment_cat_id"], "investment_transfer"
+
+        return None, None
+
+    def match_account_transfer_only(
+        self,
+        account_id: int | None,
+        counterparty: str,
+        description: str,
+        amount: float,
+        raw_json: str | dict[str, Any] | None = None,
+        counterparty_iban: str | None = None,
+    ) -> int | None:
+        ctx = self._get_context()
+        cid, _ = self._match_account_transfer(
+            account_id, counterparty, description, amount, raw_json, counterparty_iban, ctx
+        )
+        return cid
+
     def match_category_id(
         self,
         counterparty: str,
         description: str,
         amount: float = 0.0,
         rules: list[dict[str, Any]] | None = None,
+        account_id: int | None = None,
+        raw_json: str | dict[str, Any] | None = None,
+        counterparty_iban: str | None = None,
     ) -> int | None:
         ctx = self._get_context()
         active_rules = rules if rules is not None else ctx["rules"]
@@ -251,6 +404,13 @@ class CategorizerService:
         combined = f"{cp} {desc}".strip()
         cp_fold = _fold(cp)
         desc_fold = _fold(desc)
+
+        # 0. Exact own-account transfer detection (checking<->checking IBANs & checking->investment)
+        acc_tr_cid, _ = self._match_account_transfer(
+            account_id, cp, desc, amount, raw_json, counterparty_iban, ctx
+        )
+        if acc_tr_cid is not None:
+            return acc_tr_cid
 
         # 1. Sign- & description-aware structural bank signatures
         struct_cid = self._match_structural(cp_fold, desc_fold, amount, cats_by_lower)
@@ -377,6 +537,144 @@ class CategorizerService:
                     updated += 1
         return updated
 
+    def classify_account_transfers(self, only_uncategorized: bool = False) -> dict[str, int]:
+        """Classify transfers between registered checking/savings accounts ('Virements internes')
+        and transfers from checking/savings to investment accounts ('Épargne & Investissement').
+
+        Uses:
+          1. Exact sender & recipient IBANs (or brokerage Depotnummer) on registered accounts.
+          2. Mirror-pair fallback (-X / +X within ±3 days between 2 different checking/savings accounts)
+             only when no external counterparty IBAN contradicts it.
+        """
+        self.invalidate_cache()
+        ctx = self._get_context()
+        default_cat_id = ctx["default_cat_id"]
+        transfer_cid = ctx["transfer_cat_id"]
+        inv_cid = ctx["investment_cat_id"]
+        cash_ids = {aid for aid, a in ctx["acc_by_id"].items() if a["account_type"] in ("checking", "savings")}
+        cash_ibans = set(ctx["cash_iban_to_id"].keys())
+
+        if not cash_ids or (transfer_cid is None and inv_cid is None):
+            return {
+                "updated": 0,
+                "internal_transfers": 0,
+                "internal_transfers_iban": 0,
+                "internal_transfers_mirror": 0,
+                "investment_transfers": 0,
+            }
+
+        internal_iban = 0
+        internal_mirror = 0
+        inv_count = 0
+        ph = ",".join("?" for _ in cash_ids)
+
+        with self.db.session() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT id, account_id, booking_date, amount, counterparty, description, category_id, raw_json
+                    FROM transactions
+                    WHERE account_id IN ({ph}) AND amount != 0
+                    ORDER BY booking_date ASC, id ASC
+                    """,
+                    sorted(cash_ids),
+                ).fetchall()
+            ]
+
+            updated_ids: set[int] = set()
+
+            # Pass 1: Exact IBAN & brokerage ref matching
+            for r in rows:
+                if only_uncategorized and default_cat_id is not None and r["category_id"] not in (None, default_cat_id):
+                    continue
+                target_cid, kind = self._match_account_transfer(
+                    r["account_id"],
+                    r.get("counterparty") or "",
+                    r.get("description") or "",
+                    float(r["amount"] or 0.0),
+                    r.get("raw_json"),
+                    None,
+                    ctx,
+                )
+                if target_cid is not None and target_cid != r["category_id"]:
+                    conn.execute(
+                        "UPDATE transactions SET category_id = ? WHERE id = ?",
+                        (target_cid, r["id"]),
+                    )
+                    r["category_id"] = target_cid
+                    updated_ids.add(int(r["id"]))
+                    if kind == "internal_transfer":
+                        internal_iban += 1
+                    elif kind == "investment_transfer":
+                        inv_count += 1
+
+            # Pass 2: Mirror-pair fallback (-X / +X within ±3 days on two distinct cash accounts,
+            #         strictly skipping rows whose known counterparty IBAN belongs to an external party!)
+            if transfer_cid is not None and len(cash_ids) >= 2:
+                debits_by_amt: dict[int, list[dict[str, Any]]] = defaultdict(list)
+                credits_by_amt: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+                for r in rows:
+                    amt = float(r["amount"] or 0.0)
+                    cents = int(round(abs(amt) * 100))
+                    if cents <= 0:
+                        continue
+                    s_iban, r_iban = _extract_ibans_from_raw(r.get("raw_json"), amt)
+                    cp_iban = r_iban if amt < 0 else s_iban
+                    # Never mirror-pair if we know the counterparty IBAN is an external (non-own-cash) account!
+                    if cp_iban and cp_iban not in cash_ibans:
+                        continue
+                    try:
+                        bdate = date.fromisoformat(str(r["booking_date"])[:10])
+                    except ValueError:
+                        continue
+                    entry = {**r, "_bdate": bdate}
+                    if amt < 0:
+                        debits_by_amt[cents].append(entry)
+                    else:
+                        credits_by_amt[cents].append(entry)
+
+                used_credit_ids: set[int] = set()
+                for cents, debits in debits_by_amt.items():
+                    credits = credits_by_amt.get(cents)
+                    if not credits:
+                        continue
+                    for deb in debits:
+                        best_cred = None
+                        best_gap = 4
+                        for cred in credits:
+                            if cred["id"] in used_credit_ids:
+                                continue
+                            if cred["account_id"] == deb["account_id"]:
+                                continue
+                            gap = abs((cred["_bdate"] - deb["_bdate"]).days)
+                            if gap < best_gap:
+                                best_gap = gap
+                                best_cred = cred
+                        if best_cred is None:
+                            continue
+                        used_credit_ids.add(best_cred["id"])
+                        for leg in (deb, best_cred):
+                            if only_uncategorized and default_cat_id is not None and leg["category_id"] not in (None, default_cat_id):
+                                continue
+                            if leg["category_id"] != transfer_cid:
+                                conn.execute(
+                                    "UPDATE transactions SET category_id = ? WHERE id = ?",
+                                    (transfer_cid, leg["id"]),
+                                )
+                                leg["category_id"] = transfer_cid
+                                updated_ids.add(int(leg["id"]))
+                                internal_mirror += 1
+
+        return {
+            "updated": len(updated_ids),
+            "internal_transfers": internal_iban + internal_mirror,
+            "internal_transfers_iban": internal_iban,
+            "internal_transfers_mirror": internal_mirror,
+            "investment_transfers": inv_count,
+        }
+
     def recategorize_all(self, only_uncategorized: bool = True) -> int:
         self.invalidate_cache()
         ctx = self._get_context()
@@ -386,18 +684,23 @@ class CategorizerService:
         with self.db.session() as conn:
             if only_uncategorized and default_cat_id is not None:
                 rows = conn.execute(
-                    "SELECT id, counterparty, description, amount, category_id FROM transactions "
+                    "SELECT id, account_id, counterparty, description, amount, category_id, raw_json FROM transactions "
                     "WHERE category_id IS NULL OR category_id = ?",
                     (default_cat_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, counterparty, description, amount, category_id FROM transactions"
+                    "SELECT id, account_id, counterparty, description, amount, category_id, raw_json FROM transactions"
                 ).fetchall()
 
             for row in rows:
                 new_cat = self.match_category_id(
-                    row["counterparty"], row["description"], row["amount"], rules=rules
+                    row["counterparty"],
+                    row["description"],
+                    row["amount"],
+                    rules=rules,
+                    account_id=row["account_id"],
+                    raw_json=row["raw_json"],
                 )
                 # SAFETY: NEVER decategorize an already-categorized transaction back to "Non catégorisé"!
                 if default_cat_id is not None and new_cat == default_cat_id and row["category_id"] not in (None, default_cat_id):

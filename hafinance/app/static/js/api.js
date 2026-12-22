@@ -187,6 +187,7 @@ export const api = {
     apiRequest(`api/rules/${id}/apply?only_uncategorized=${onlyUncategorized ? "true" : "false"}`, { method: "POST" }),
   applyRules: (onlyUncategorized = true) =>
     apiRequest(`api/rules/apply?only_uncategorized=${onlyUncategorized ? "true" : "false"}`, { method: "POST" }),
+  detectAccountTransfers: () => apiRequest("api/rules/detect-account-transfers", { method: "POST" }),
   learnRulesFromHistory: () => apiRequest("api/rules/learn-from-history", { method: "POST" }),
 
   aiStatus: () => apiRequest("api/ai/status"),

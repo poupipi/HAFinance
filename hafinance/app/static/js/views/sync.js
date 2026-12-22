@@ -499,7 +499,8 @@ export async function renderSync() {
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h3>Règles de catégorisation auto (${rules.length})</h3>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="btn btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
+            <button class="btn btn-sm" id="btn-detect-transfers" title="Classer automatiquement tous les virements entre tes comptes courants/épargne en Virements internes et les virements vers tes comptes bourse en Épargne & Investissement">🔁 Virements internes & Bourse</button>
+            <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
             <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
           </div>
         </div>
@@ -1265,6 +1266,23 @@ export async function renderSync() {
           : "Aucune catégorie vide à supprimer.",
         "success"
       );
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-detect-transfers")?.addEventListener("click", async () => {
+    try {
+      const res = await api.detectAccountTransfers();
+      if (res.updated > 0) {
+        toast(
+          `${res.updated} opération(s) classée(s) : ${res.internal_transfers} virement(s) interne(s), ${res.investment_transfers} versement(s) Épargne & Investissement !`,
+          "success"
+        );
+      } else {
+        toast("Tous les virements entre tes comptes et vers tes comptes bourse sont déjà correctement classés.", "info");
+      }
       renderSync();
     } catch (err) {
       toast(err.message, "error");

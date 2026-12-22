@@ -1659,6 +1659,13 @@ def apply_rules(only_uncategorized: bool = True) -> dict[str, Any]:
     return {"updated": updated}
 
 
+@app.post("/api/rules/detect-account-transfers")
+def detect_account_transfers(only_uncategorized: bool = False) -> dict[str, Any]:
+    """Detect & classify internal transfers between registered checking/savings accounts
+    and outgoing transfers to registered investment accounts."""
+    return CategorizerService(db).classify_account_transfers(only_uncategorized=only_uncategorized)
+
+
 @app.post("/api/rules/learn-from-history")
 def learn_rules_from_history(min_occurrences: int = Query(2, ge=2, le=20)) -> dict[str, Any]:
     """Generate/update high-priority local counterparty rules from consistent categorized history."""
@@ -1828,7 +1835,12 @@ def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str
                 tx["counterparty"],
                 tx["description"],
             )
-            cat_id = categorizer.match_category_id(tx["counterparty"], tx["description"], tx["amount"])
+            cat_id = categorizer.match_category_id(
+                tx["counterparty"],
+                tx["description"],
+                tx["amount"],
+                account_id=account_id,
+            )
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO transactions
@@ -1853,6 +1865,9 @@ def _process_bank_csv_bytes(account_id: int, raw: bytes, fname: str) -> dict[str
                 imported += 1
             else:
                 skipped += 1
+
+    if imported > 0:
+        categorizer.classify_account_transfers(only_uncategorized=True)
 
     db.log_sync_run(
         source="bank_csv",
@@ -1939,6 +1954,7 @@ def _process_finanzguru_xlsx_bytes(
                 if acc_iban:
                     iban_to_id[acc_iban] = target_account_id
                 name_to_id[display_name.lower()] = target_account_id
+                categorizer.invalidate_cache()
             elif fallback_account_id is not None:
                 target_account_id = fallback_account_id
 
@@ -1952,13 +1968,27 @@ def _process_finanzguru_xlsx_bytes(
                 skipped += 1
                 continue
 
-            cat_id = (
-                cat_name_to_id.get(tx["mapped_category"])
-                if tx["mapped_category"]
-                else None
+            cat_id = categorizer.match_account_transfer_only(
+                target_account_id,
+                tx["counterparty"],
+                tx["description"],
+                tx["amount"],
+                counterparty_iban=tx.get("counterparty_iban"),
             )
             if not cat_id:
-                cat_id = categorizer.match_category_id(tx["counterparty"], tx["description"], tx["amount"])
+                cat_id = (
+                    cat_name_to_id.get(tx["mapped_category"])
+                    if tx["mapped_category"]
+                    else None
+                )
+            if not cat_id:
+                cat_id = categorizer.match_category_id(
+                    tx["counterparty"],
+                    tx["description"],
+                    tx["amount"],
+                    account_id=target_account_id,
+                    counterparty_iban=tx.get("counterparty_iban"),
+                )
 
             h = make_hash(
                 "fg_xlsx",
@@ -2023,6 +2053,9 @@ def _process_finanzguru_xlsx_bytes(
                 routed_accounts[label] = routed_accounts.get(label, 0) + 1
             else:
                 skipped += 1
+
+    if imported > 0:
+        categorizer.classify_account_transfers(only_uncategorized=True)
 
     msg = f"{imported} opération(s) Finanzguru importée(s), {skipped} doublon(s)"
     if accounts_created:

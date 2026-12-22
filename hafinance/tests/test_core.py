@@ -2902,6 +2902,161 @@ def test_recurring_income_bonus_asymmetric_tolerance(tmp_path: Path, monkeypatch
         assert conf_evs[0]["amount"] == pytest.approx(4510.0)
 
 
+def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Transfers between two registered checking/savings accounts -> 'Virements internes';
+    transfers from checking -> registered investment account (by IBAN or Depotnummer) -> 'Épargne & Investissement';
+    external accounts (spouse, loan) are NEVER misclassified as internal transfers."""
+    import json as _json
+    import app.main as main_mod
+    from app.services.categorizer import CategorizerService
+
+    test_db = Database(tmp_path / "auto_transfers.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        transfer_cid = cats["Virements internes"]
+        inv_cid = cats["Épargne & Investissement"]
+        loan_cid = cats["Logement & Crédit"]
+        inc_cid = cats["Salaire & Revenus"]
+        uncat_cid = cats["Non catégorisé"]
+
+        # Two registered checking accounts + 1 investment (IBAN) + 1 investment (Depotnummer) + 1 loan account
+        acc_perso = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('Compte Perso', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 2000, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        acc_commun = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('Compte Commun', 'DKB', 'checking', 'DE44500105175407324931', 'EUR', 4000, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('CTO Bourse', 'SG', 'investment', 'FR7630003012340001234567890', 'EUR', 15000, 1, '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('ING Direkt-Depot', 'ING', 'investment', '8020999888', 'EUR', 25000, 1, '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('ING Credit', 'ING', 'loan', 'DE12500105170648489890', 'EUR', -300000, 1, '2026-01-01T00:00:00Z')"
+        )
+
+    # 1. Instant match_category_id checks (used during live Enable Banking sync)
+    cat_svc = CategorizerService(test_db)
+    # Perso -> Commun (both checking IBANs!) => Virements internes
+    assert (
+        cat_svc.match_category_id(
+            "Compte Commun",
+            "PMNT ponctuel",
+            -175.0,
+            account_id=acc_perso,
+            raw_json=_json.dumps(
+                {
+                    "debtor_account": {"iban": "DE89370400440532013000"},
+                    "creditor_account": {"iban": "DE44500105175407324931"},
+                }
+            ),
+        )
+        == transfer_cid
+    )
+    # Commun <- Perso (credit leg, both checking IBANs!) => Virements internes
+    assert (
+        cat_svc.match_category_id(
+            "Perso",
+            "PMNT ponctuel",
+            175.0,
+            account_id=acc_commun,
+            raw_json=_json.dumps(
+                {
+                    "debtor_account": {"iban": "DE89370400440532013000"},
+                    "creditor_account": {"iban": "DE44500105175407324931"},
+                }
+            ),
+        )
+        == transfer_cid
+    )
+    # Perso -> Investment account by IBAN => Épargne & Investissement
+    assert (
+        cat_svc.match_category_id(
+            "SG Bourse",
+            "Alimentation CTO",
+            -500.0,
+            account_id=acc_perso,
+            raw_json=_json.dumps({"creditor_account": {"iban": "FR7630003012340001234567890"}}),
+        )
+        == inv_cid
+    )
+    # Perso -> Investment account by Depotnummer in description => Épargne & Investissement
+    assert (
+        cat_svc.match_category_id(
+            "ING Bank",
+            "Umbuchung Depot 8020999888",
+            -300.0,
+            account_id=acc_perso,
+        )
+        == inv_cid
+    )
+
+    with test_db.session() as conn:
+        # 2. Retroactive API /api/rules/detect-account-transfers across existing DB rows
+        def add_tx(acc: int, dh: str, dt: str, amt: float, cp: str, desc: str, cid: int, raw: dict | None = None) -> int:
+            return conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, raw_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', ?, ?, ?, ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc, dh, dt, amt, cp, desc, cid, _json.dumps(raw) if raw else None),
+            ).lastrowid
+
+        # Previously misclassified +3900€ on Commun (from Perso IBAN) -> must become Virements internes!
+        tx_int_in = add_tx(
+            acc_commun, "i1", "2026-11-30", 3900.0, "Perso", "PMNT", inc_cid,
+            {"debtor_account": {"iban": "DE89370400440532013000"}, "creditor_account": {"iban": "DE44500105175407324931"}},
+        )
+        tx_int_out = add_tx(
+            acc_perso, "i2", "2026-11-30", -3900.0, "Commun", "PMNT", uncat_cid,
+            {"debtor_account": {"iban": "DE89370400440532013000"}, "creditor_account": {"iban": "DE44500105175407324931"}},
+        )
+        # Legacy one-off transfer without IBAN -> mirror-pair fallback catches BOTH sides!
+        tx_mir_out = add_tx(acc_perso, "m1", "2026-10-12", -240.0, "Umbuchung", "Remboursement courses", uncat_cid)
+        tx_mir_in = add_tx(acc_commun, "m2", "2026-10-13", 240.0, "Perso", "Remboursement courses", inc_cid)
+        # Outgoing transfer to registered CTO IBAN -> must become Épargne & Investissement!
+        tx_inv = add_tx(
+            acc_perso, "b1", "2026-11-05", -600.0, "SG", "Virement CTO", uncat_cid,
+            {"creditor_account": {"iban": "FR7630003012340001234567890"}},
+        )
+        # External spouse contribution (external IBAN NOT registered) -> MUST stay Salaire & Revenus!
+        tx_ext = add_tx(
+            acc_commun, "e1", "2026-11-28", 1200.0, "Conjoint", "Participation foyer", inc_cid,
+            {"debtor_account": {"iban": "DE99500105170000111222"}},
+        )
+        # Mortgage payment to registered LOAN account IBAN -> MUST stay Logement & Crédit!
+        tx_loan = add_tx(
+            acc_commun, "l1", "2026-11-30", -2525.42, "ING", "Baufinanzierung", loan_cid,
+            {"creditor_account": {"iban": "DE12500105170648489890"}},
+        )
+
+    with TestClient(main_mod.app) as client:
+        res = client.post("/api/rules/detect-account-transfers")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["internal_transfers_iban"] == 2
+        assert body["internal_transfers_mirror"] == 2
+        assert body["investment_transfers"] == 1
+        assert body["updated"] == 5
+
+        assert client.get(f"/api/transactions/{tx_int_in}").json()["category_id"] == transfer_cid
+        assert client.get(f"/api/transactions/{tx_int_out}").json()["category_id"] == transfer_cid
+        assert client.get(f"/api/transactions/{tx_mir_out}").json()["category_id"] == transfer_cid
+        assert client.get(f"/api/transactions/{tx_mir_in}").json()["category_id"] == transfer_cid
+        assert client.get(f"/api/transactions/{tx_inv}").json()["category_id"] == inv_cid
+        # Protected: external spouse income & mortgage loan payment untouched!
+        assert client.get(f"/api/transactions/{tx_ext}").json()["category_id"] == inc_cid
+        assert client.get(f"/api/transactions/{tx_loan}").json()["category_id"] == loan_cid
+
+
+
 
 
 

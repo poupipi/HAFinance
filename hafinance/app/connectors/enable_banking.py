@@ -534,7 +534,11 @@ class EnableBankingConnector:
                     for raw_tx in raw_txs:
                         norm = self.normalize_transaction(acc["id"], raw_tx)
                         cat_id = categorizer.match_category_id(
-                            norm["counterparty"], norm["description"], norm["amount"]
+                            norm["counterparty"],
+                            norm["description"],
+                            norm["amount"],
+                            account_id=norm["account_id"],
+                            raw_json=norm["raw_json"],
                         )
                         cur = conn.execute(
                             """
@@ -570,6 +574,12 @@ class EnableBankingConnector:
             except Exception as exc:
                 logger.exception("Erreur synchro Enable Banking compte %s", acc["name"])
                 errors.append(f"{acc['name']}: {exc}")
+
+        if total_imported > 0:
+            try:
+                categorizer.classify_account_transfers(only_uncategorized=True)
+            except Exception:
+                logger.exception("Erreur détection virements internes post-synchro")
 
         if not errors:
             status = "success"
