@@ -2816,6 +2816,93 @@ def test_cashflow_forecast_per_account_30_60_90_and_threshold(tmp_path: Path, mo
         assert r_clr.json()["threshold"] is None
 
 
+def test_recurring_income_bonus_asymmetric_tolerance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Salaries with occasional large bonuses (>30% above base) stay linked to recurring income,
+    never go overdue, reject tiny expense reimbursements mixed in, and project conservatively at base salary."""
+    import calendar
+    from datetime import date, timedelta
+    import app.main as main_mod
+    import app.routers as routers_mod
+
+    today = date.today()
+
+    def _months_ago(d: date, m: int, offset_days: int = 0) -> str:
+        y = d.year
+        mo = d.month - m
+        while mo <= 0:
+            mo += 12
+            y -= 1
+        day = min(d.day, calendar.monthrange(y, mo)[1])
+        return (date(y, mo, day) + timedelta(days=offset_days)).isoformat()
+
+    test_db = Database(tmp_path / "bonus_inc.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(routers_mod, "_db_override", test_db, raising=False)
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        sal_cat = cats["Salaire & Revenus"]
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, currency, balance, is_active, created_at) "
+            "VALUES ('Compte Perso', 'DKB', 'checking', 'EUR', 3000.0, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+
+        def add_tx(dh: str, dt: str, amt: float, desc: str) -> int:
+            return conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'EUR', 'AeroGroup GmbH', ?, ?, 'BOOK', '2026-01-01T00:00:00Z')",
+                (acc_id, dh, dt, amt, desc, sal_cat),
+            ).lastrowid
+
+        # 3 normal base salaries (4500€) + 1 large bonus month (+60% = 7200€, most recent!) + 1 tiny 45€ expense reimbursement
+        s1 = add_tx("s1", _months_ago(today, 4, 12), 4500.0, "Gehalt normal 1")
+        s2 = add_tx("s2", _months_ago(today, 3, 12), 4520.0, "Gehalt normal 2")
+        s3 = add_tx("s3", _months_ago(today, 2, 12), 4500.0, "Gehalt normal 3")
+        s_bonus = add_tx("s4", _months_ago(today, 1, 12), 7200.0, "Gehalt + Bonus annuel")
+        tiny_refund = add_tx("s_ref", _months_ago(today, 1, 5), 45.0, "Note de frais train")
+
+    with TestClient(main_mod.app) as client:
+        # 1. Auto-detected cashflow forecast includes the bonus month for last_date, yet projects conservative base (~4500€)!
+        fc_auto = client.get(f"/api/cashflow/forecast?days=30&account_id={acc_id}&include_detected_incomes=true").json()
+        sal_evs = [e for e in fc_auto["events"] if "AeroGroup" in e["name"]]
+        assert len(sal_evs) == 1
+        assert sal_evs[0]["amount"] == pytest.approx(4500.0, abs=25.0)  # Conservative base, NOT 7200€!
+
+        # 2. Mixing a tiny 45€ expense claim with a 4500€ salary MUST still be rejected (>5x ratio)
+        bad = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [s1, tiny_refund]}).json()
+        assert bad["valid"] is False
+
+        # 3. Selecting normal salary + bonus month (+60%) is ALLOWED for incomes, with conservative base & bonus_warning!
+        prev = client.post("/api/recurring/from-transactions/preview", json={"tx_ids": [s1, s2, s_bonus]}).json()
+        assert prev["valid"] is True
+        assert prev["direction"] == "income"
+        assert prev["expected_amount"] == pytest.approx(4510.0)
+        assert prev["bonus_warning"] is not None
+
+        # 4. Confirm the recurring salary -> overview attaches ALL 4 salary months (including 7200€ bonus),
+        #    excludes the 45€ tiny reimbursement, and keeps is_overdue=False!
+        created = client.post(
+            "/api/recurring/from-transactions",
+            json={"tx_ids": [s1, s2, s_bonus], "name": "Salaire AeroGroup", "frequency": "monthly"},
+        )
+        assert created.status_code == 200
+
+        ov = client.get("/api/recurring?months=12").json()
+        sal_item = next(i for i in ov["confirmed_incomes"] if i["name"] == "Salaire AeroGroup")
+        assert sal_item["occurrences"] == 4
+        assert sal_item["is_overdue"] is False
+        matched_amts = sorted(float(t["amount"]) for t in sal_item["transactions"])
+        assert matched_amts == [4500.0, 4500.0, 4520.0, 7200.0]  # Bonus included, 45€ excluded!
+
+        # 5. Forecast uses the confirmed conservative base (4510€) at next month's date
+        fc_conf = client.get(f"/api/cashflow/forecast?days=30&account_id={acc_id}").json()
+        conf_evs = [e for e in fc_conf["events"] if e["name"] == "Salaire AeroGroup"]
+        assert len(conf_evs) == 1
+        assert conf_evs[0]["amount"] == pytest.approx(4510.0)
+
+
+
 
 
 

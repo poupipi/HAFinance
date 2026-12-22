@@ -146,11 +146,15 @@ class CashflowForecastService:
         for (acc_id, mkey), items in grouped.items():
             if len(items) < 2:
                 continue
-            amts = [float(it["amount"]) for it in items]
-            med = statistics.median(amts)
-            if med <= 0:
+            amts = sorted(float(it["amount"]) for it in items)
+            base_idx = min(len(amts) - 1, max(0, (len(amts) - 1) // 3))
+            base_ref = amts[base_idx] if len(amts) >= 3 else amts[0]
+            if base_ref <= 0:
                 continue
-            consistent = [it for it in items if abs(float(it["amount"]) - med) <= max(2.0, med * 0.25)]
+            low = min(base_ref - 2.0, base_ref * 0.75)
+            high = max(base_ref + 2.0, base_ref * 5.0)
+            # Include bonus months for cadence & last_date tracking so salary never goes "overdue"
+            consistent = [it for it in items if low <= float(it["amount"]) <= high]
             if len(consistent) < 2:
                 continue
             dates = [date.fromisoformat(str(it["booking_date"])[:10]) for it in consistent]
@@ -162,9 +166,10 @@ class CashflowForecastService:
             if (today - last_d).days > MAX_OVERDUE_DAYS.get(freq, 65):
                 continue
             latest = consistent[-1]
-            # Use median of the 3 most recent occurrences so recent raises are reflected accurately
-            recent_amts = [float(it["amount"]) for it in consistent[-3:]]
-            est_amt = round(float(statistics.median(recent_amts)), 2)
+            # Project conservatively from regular (non-bonus) months so bonuses don't inflate forecasts
+            regular = [it for it in consistent if abs(float(it["amount"]) - base_ref) <= max(2.0, base_ref * 0.25)]
+            ref_pool = regular[-3:] if regular else consistent[-3:]
+            est_amt = round(float(statistics.median([float(it["amount"]) for it in ref_pool])), 2)
             detected.append(
                 {
                     "name": (latest.get("counterparty") or latest.get("description") or mkey).strip()[:60],

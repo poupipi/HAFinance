@@ -302,7 +302,7 @@ export async function renderAnalytics() {
           <option value="">Tous les comptes courants</option>
           ${accOpts}
         </select>
-        <label style="display:flex;align-items:center;gap:7px;font-size:0.84rem;cursor:pointer;">
+        <label style="display:flex;align-items:center;gap:7px;font-size:0.84rem;cursor:pointer;" title="Automatiquement décoché sur un compte individuel (pour voir les virements de participation foyer) et recoché sur Tous les comptes">
           <input type="checkbox" id="an-ex-transfers" ${f.exclude_transfers ? "checked" : ""} style="width:auto;" />
           Exclure virements internes
         </label>
@@ -845,8 +845,18 @@ export async function renderAnalytics() {
       state.analyticsFilters.date_to = "";
       state.analyticsFilters.range_mode = "preset";
     }
-    state.analyticsFilters.account_id = document.getElementById("an-account").value;
-    state.analyticsFilters.exclude_transfers = document.getElementById("an-ex-transfers").checked;
+    const prevAcc = String(state.analyticsFilters.account_id || "");
+    const nextAcc = String(document.getElementById("an-account").value || "");
+    state.analyticsFilters.account_id = nextAcc;
+    if (source === "account") {
+      if (!prevAcc && nextAcc) {
+        state.analyticsFilters.exclude_transfers = false;
+      } else if (prevAcc && !nextAcc) {
+        state.analyticsFilters.exclude_transfers = true;
+      }
+    } else {
+      state.analyticsFilters.exclude_transfers = document.getElementById("an-ex-transfers").checked;
+    }
     state.analyticsFilters.exclude_investments = document.getElementById("an-ex-investments").checked;
     state.analyticsSelectedSeg = null;
     renderAnalytics();
@@ -860,7 +870,8 @@ export async function renderAnalytics() {
   });
 
   document.getElementById("an-period")?.addEventListener("change", () => refresh("period"));
-  ["an-account", "an-ex-transfers", "an-ex-investments"].forEach((id) => {
+  document.getElementById("an-account")?.addEventListener("change", () => refresh("account"));
+  ["an-ex-transfers", "an-ex-investments"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", () => refresh());
   });
 

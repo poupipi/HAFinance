@@ -235,6 +235,22 @@ def parse_match_pattern(pattern: str) -> tuple[str, float | None]:
     return pattern.strip().lower(), None
 
 
+def _amount_matches_recurring(abs_amt: float, ref_amt: float, direction: str = "expense") -> bool:
+    """Match a transaction amount against a recurring item's reference amount.
+
+    - Expenses: strict symmetric ±25% (min ±2€) so separate contracts at the same merchant never collide.
+    - Incomes: asymmetric tolerance — keeps the -25% floor (ignores tiny refunds/expense claims)
+      while allowing upward spikes up to 5x base (bonuses, 13th month, annual incentives).
+    """
+    if ref_amt <= 0:
+        return True
+    if direction == "income":
+        low = min(ref_amt - 2.0, ref_amt * 0.75)
+        high = max(ref_amt + 2.0, ref_amt * 5.0)
+        return low <= abs_amt <= high
+    return abs(abs_amt - ref_amt) <= max(2.0, ref_amt * 0.25)
+
+
 def classify_cadence(dates: list[date]) -> tuple[str, float] | None:
     """Return (frequency, interval_consistency_score) or None if not periodic."""
     unique_dates = sorted(set(dates))
@@ -481,7 +497,7 @@ class RecurringService:
             if ref_amt > 0:
                 matched = [
                     t for t in candidates
-                    if abs(abs(float(t["amount"])) - ref_amt) <= max(2.0, ref_amt * 0.25)
+                    if _amount_matches_recurring(abs(float(t["amount"])), ref_amt, item_dir)
                 ]
             else:
                 matched = candidates
@@ -831,10 +847,13 @@ class RecurringService:
             for key, items in income_by_key.items():
                 months = {str(it["booking_date"])[:7] for it in items}
                 if len(months) >= 2:
-                    amts = [float(it["amount"]) for it in items]
-                    med = statistics.median(amts)
-                    if med > 0:
-                        consistent = sum(1 for a in amts if abs(a - med) / med <= 0.30)
+                    amts = sorted(float(it["amount"]) for it in items)
+                    base_idx = min(len(amts) - 1, max(0, (len(amts) - 1) // 3))
+                    base_ref = amts[base_idx] if len(amts) >= 3 else amts[0]
+                    if base_ref > 0:
+                        consistent = sum(
+                            1 for a in amts if _amount_matches_recurring(a, base_ref, "income")
+                        )
                         if consistent >= 2:
                             sample_cp = (items[-1].get("counterparty") or key)[:30]
                             recurring_income_keys[key] = f"Revenu régulier ({sample_cp})"
@@ -870,7 +889,7 @@ class RecurringService:
                         )
                     if not is_match:
                         continue
-                    if ref_amt <= 0 or abs(abs_amt - ref_amt) <= max(2.0, ref_amt * 0.25):
+                    if _amount_matches_recurring(abs_amt, ref_amt, item_dir):
                         return name
                 return None
 
@@ -1013,9 +1032,10 @@ class RecurringService:
                 "transactions": tx_summaries,
             }
 
-        # 4. Consistent amounts within ±10%
+        # 4. Consistent amounts: strict ±10% for expenses; asymmetric bonus-friendly tolerance for incomes (up to 5x base)
         abs_amts = [abs(a) for a in amts]
         med_amt = round(float(statistics.median(abs_amts)), 2)
+        bonus_warning: str | None = None
         if len(abs_amts) == 2:
             avg_amt = (abs_amts[0] + abs_amts[1]) / 2.0
             rel_diff = abs(abs_amts[0] - abs_amts[1]) / avg_amt if avg_amt > 0 else 1.0
@@ -1026,6 +1046,34 @@ class RecurringService:
             max_dev = max(deviations)
             amt_ok = max_dev <= 0.10 + 1e-6
             max_dev_pct = round(max_dev * 100.0, 1)
+
+        if not amt_ok and direction == "income":
+            min_a = min(abs_amts)
+            max_a = max(abs_amts)
+            if min_a > 0 and (max_a / min_a) <= 5.0 + 1e-6:
+                # Conservative base salary (median of lower non-bonus cluster)
+                base_cluster = [a for a in abs_amts if a <= min_a * 1.15]
+                med_amt = round(float(statistics.median(base_cluster)), 2)
+                amt_ok = True
+                bonus_warning = (
+                    f"Variations détectées ({min_a:.2f} € → {max_a:.2f} €, ex. prime / 13e mois) : "
+                    f"le montant de base retenu pour les prévisions est {med_amt:.2f} € (hors pics), "
+                    f"et les mois de bonus resteront automatiquement rattachés."
+                )
+            else:
+                return {
+                    "valid": False,
+                    "error": (
+                        f"L'écart entre les montants est trop élevé "
+                        f"(min : {min_a:.2f} €, max : {max_a:.2f} €). "
+                        f"Vérifie qu'un petit remboursement ponctuel n'est pas mélangé avec ton salaire."
+                    ),
+                    "direction": direction,
+                    "counterparty": (rows[-1].get("counterparty") or "").strip(),
+                    "expected_amount": med_amt,
+                    "tx_ids": unique_ids,
+                    "transactions": tx_summaries,
+                }
 
         if not amt_ok:
             return {
@@ -1064,9 +1112,10 @@ class RecurringService:
         if non_uncat:
             sugg_cat_id = Counter(non_uncat).most_common(1)[0][0]
         elif direction == "income":
-            sugg_cat_id = cat_name_to_id.get("Revenus & Salaires") or next(
-                (c["id"] for c in cat_rows if c.get("kind") == "income"),
-                uncat_id,
+            sugg_cat_id = (
+                cat_name_to_id.get("Salaire & Revenus")
+                or cat_name_to_id.get("Revenus & Salaires")
+                or next((c["id"] for c in cat_rows if c.get("kind") == "income"), uncat_id)
             )
         else:
             sugg_cat_id = suggest_recurring_category(
@@ -1087,6 +1136,7 @@ class RecurringService:
             "match_pattern": match_pattern,
             "mandate_id": common_mref or None,
             "expected_amount": med_amt,
+            "bonus_warning": bonus_warning,
             "detected_frequency": detected_freq,
             "frequency_auto": detected_freq is not None,
             "frequency_message": freq_msg,

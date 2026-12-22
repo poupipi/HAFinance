@@ -231,7 +231,7 @@ export async function openCreateRecurringModal({ initialTxIds = [], onCreated = 
       currentPreview = null;
       formEl.classList.add("hidden");
       statusEl.innerHTML = `<div class="muted" style="font-size:0.84rem;padding:10px 12px;border:1px dashed var(--border);border-radius:10px;">
-        Sélectionne 1 ou plusieurs transactions du même destinataire (montants à ±10 %) pour créer l'abonnement ou revenu fixe.
+        Sélectionne 1 ou plusieurs transactions du même destinataire (dépenses à ±10 %, revenus tolérant les primes/bonus) pour créer l'abonnement ou revenu fixe.
       </div>`;
       updateSubmitState();
       return;
@@ -267,6 +267,9 @@ export async function openCreateRecurringModal({ initialTxIds = [], onCreated = 
       const freqBanner = res.frequency_auto
         ? `<div style="margin-top:6px;font-size:0.8rem;color:#86efac;">✅ ${esc(res.frequency_message)}</div>`
         : `<div style="margin-top:6px;font-size:0.8rem;color:#fcd34d;">⚠️ ${esc(res.frequency_message)}</div>`;
+      const bonusBanner = res.bonus_warning
+        ? `<div style="margin-top:6px;font-size:0.8rem;color:#93c5fd;">💡 ${esc(res.bonus_warning)}</div>`
+        : "";
 
       statusEl.innerHTML = `
         <div style="padding:11px 14px;border-radius:10px;border:1px solid rgba(34,197,94,0.35);background:rgba(34,197,94,0.08);">
@@ -280,6 +283,7 @@ export async function openCreateRecurringModal({ initialTxIds = [], onCreated = 
             <strong class="num ${isIncome ? "positive" : "negative"}" style="font-size:1.05rem;">${amtText}</strong>
           </div>
           ${freqBanner}
+          ${bonusBanner}
         </div>`;
 
       formEl.classList.remove("hidden");
