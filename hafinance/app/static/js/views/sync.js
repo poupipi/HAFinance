@@ -7,7 +7,7 @@ export async function renderSync() {
   const actions = document.getElementById("topbar-actions");
   actions.innerHTML = "";
 
-  const [ebStatus, ebConns, accounts, categories, rules, syncRuns, aiStatus, amzImap] = await Promise.all([
+  const [ebStatus, ebConns, accounts, categories, rules, syncRuns, aiStatus, amzImap, ingFints] = await Promise.all([
     api.ebStatus(),
     api.ebConnections(),
     api.accounts(),
@@ -16,6 +16,7 @@ export async function renderSync() {
     api.syncRuns(),
     api.aiStatus(),
     api.amazonImapStatus(),
+    api.ingFintsStatus(),
   ]);
 
   const checkAccounts = accounts.filter((a) => a.account_type === "checking" || a.account_type === "savings");
@@ -111,6 +112,75 @@ export async function renderSync() {
         <h3 style="font-size:0.9rem;margin:0 0 6px;">Connexions actives</h3>
         ${connsHtml}
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <div class="section-header" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h3>1b. ING Allemagne — FinTS 3.0 (Extra-Konto + Direkt-Depot, lecture seule)</h3>
+          <div class="muted" style="font-size:0.8rem;">
+            Synchronise automatiquement tes <strong>Extra-Konten</strong> (soldes + transactions) et tes <strong>Direkt-Depots</strong> (positions ETF/actions et nouveaux achats / Sparpläne), même <strong>sans ING Girokonto</strong>.
+          </div>
+        </div>
+        <span class="badge ${ingFints.configured ? "badge-savings" : "badge-loan"}">
+          ${ingFints.configured ? "✓ Configuré (lecture seule)" : "Non configuré"}
+        </span>
+      </div>
+
+      <form id="form-ing-fints-config" style="margin-bottom:10px;">
+        <div class="form-grid">
+          <div class="field">
+            <label>Identifiant ING (Benutzername)</label>
+            <input name="user_id" value="${esc(ingFints.user_id || "")}" placeholder="Ton Benutzername ING" required autocomplete="username" />
+          </div>
+          <div class="field">
+            <label>Mot de passe / PIN ING (stocké localement)</label>
+            <input type="password" name="pin" placeholder="${ingFints.pin_configured ? "•••••••• (laisser vide pour conserver)" : "Mot de passe / PIN ING"}" autocomplete="new-password" />
+          </div>
+          <div class="field">
+            <label>Product-ID FinTS (optionnel — gratuit sur fints.org)</label>
+            <input name="product_id" value="${esc(ingFints.product_id || "")}" placeholder="Optionnel (si exigé par ING)" />
+          </div>
+          <div class="field">
+            <label>Serveur FinTS ING</label>
+            <input name="url" value="${esc(ingFints.url || "https://fints.ing.de/fints/")}" placeholder="https://fints.ing.de/fints/" />
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;">
+          <label style="display:flex;align-items:center;gap:7px;font-size:0.82rem;cursor:pointer;">
+            <input type="checkbox" name="enabled" ${ingFints.enabled ? "checked" : ""} style="width:auto;" />
+            <span>Synchroniser automatiquement ING Extra-Konto & Direkt-Depot toutes les 12 h</span>
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-sm" type="submit">💾 Enregistrer</button>
+            ${ingFints.configured ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-ing-fints-test">🔌 Tester & Lister comptes ING</button>` : ""}
+            ${ingFints.pin_configured ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-ing-fints-clear">🗑 Effacer PIN</button>` : ""}
+          </div>
+        </div>
+      </form>
+
+      ${
+        ingFints.configured
+          ? `
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border);">
+          <select id="ing-fints-days" style="width:auto;min-width:170px;">
+            <option value="30">30 derniers jours</option>
+            <option value="90" selected>90 derniers jours</option>
+            <option value="180">6 derniers mois</option>
+            <option value="365">12 derniers mois</option>
+          </select>
+          <button type="button" class="btn btn-success btn-sm" id="btn-ing-fints-sync">↻ Synchroniser ING FinTS maintenant</button>
+          ${
+            ingFints.last_sync
+              ? `<span class="muted" style="font-size:0.78rem;">Dernière synchro : ${esc(fmtDateTime(ingFints.last_sync))}${ingFints.last_status ? ` — ${esc(ingFints.last_status)}` : ""}</span>`
+              : ""
+          }
+        </div>`
+          : `<div class="muted" style="font-size:0.77rem;padding-top:8px;border-top:1px solid var(--border);">
+              🔒 <strong>Sécurité :</strong> ING limite son serveur FinTS strictement à la <strong>lecture seule</strong> (aucun virement ni ordre de bourse possible). Tes identifiants restent chiffrés localement sur ton Home Assistant. Les dépôts sont associés automatiquement par <strong>Depotnummer</strong> et tes PRU existants sont préservés.
+            </div>`
+      }
+      <div id="ing-fints-result-box" class="hidden" style="margin-top:10px;"></div>
     </div>
 
     <div class="grid-3">
@@ -651,6 +721,124 @@ export async function renderSync() {
     } catch (err) {
       toast(err.message, "error");
     }
+  });
+
+  const ingBox = document.getElementById("ing-fints-result-box");
+  const handleIngFintsResponse = (res) => {
+    if (!ingBox) return;
+    ingBox.classList.remove("hidden");
+    if (res.status === "need_tan") {
+      const isDecoupled = Boolean(res.decoupled);
+      ingBox.innerHTML = `
+        <div class="step-box" style="margin:0;border:1px solid rgba(59,130,246,0.5);background:rgba(59,130,246,0.08);">
+          <div style="font-weight:700;margin-bottom:6px;">🔐 Validation ING requise</div>
+          <div style="font-size:0.84rem;margin-bottom:10px;">${esc(res.challenge || "Valide la demande dans ton app ING Banking to go.")}</div>
+          <form id="form-ing-fints-tan" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            ${
+              isDecoupled
+                ? `<button type="submit" class="btn btn-success btn-sm">✓ J'ai validé dans l'app ING</button>`
+                : `<input name="tan" placeholder="Code TAN ING" required style="width:auto;min-width:160px;" />
+                   <button type="submit" class="btn btn-success btn-sm">✓ Valider le TAN</button>`
+            }
+          </form>
+        </div>`;
+      document.getElementById("form-ing-fints-tan")?.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        const submitBtn = ev.target.querySelector("button[type='submit']");
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const nextRes = await api.ingFintsConfirmTan(res.tan_id, fd.get("tan") || "");
+          handleIngFintsResponse(nextRes);
+        } catch (err) {
+          toast(err.message, "error");
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+      return;
+    }
+
+    if (res.ok && Array.isArray(res.accounts)) {
+      const rowsHtml = res.accounts
+        .map(
+          (a) =>
+            `<div class="account-row" style="padding:4px 0;font-size:0.82rem;">
+              <span><strong>${esc(a.product_name)}</strong> ${a.owner_name ? `<span class="muted">(${esc(a.owner_name)})</span>` : ""}</span>
+              <span><span class="badge badge-${esc(a.account_type)}">${accountTypeLabel(a.account_type)}</span> <code style="font-size:0.75rem;">${esc(a.iban || a.account_number)}</code></span>
+            </div>`
+        )
+        .join("");
+      ingBox.innerHTML = `
+        <div class="step-box" style="margin:0;border:1px solid rgba(34,197,94,0.45);background:rgba(34,197,94,0.08);">
+          <div style="font-weight:700;color:#86efac;margin-bottom:6px;">✅ ${esc(res.message)}</div>
+          ${rowsHtml || `<div class="muted" style="font-size:0.8rem;">Aucun compte retourné.</div>`}
+        </div>`;
+      toast(res.message, "success");
+      return;
+    }
+
+    ingBox.innerHTML = `
+      <div class="step-box" style="margin:0;border:1px solid rgba(34,197,94,0.45);background:rgba(34,197,94,0.08);font-size:0.83rem;">
+        ✅ ${esc(res.message || "Synchronisation ING FinTS terminée !")}
+      </div>`;
+    toast(res.message || "Synchronisation ING FinTS terminée !", "success");
+    renderSync();
+  };
+
+  document.getElementById("form-ing-fints-config")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api.ingFintsSaveConfig({
+        user_id: String(fd.get("user_id") || "").trim(),
+        pin: String(fd.get("pin") || "") || null,
+        product_id: String(fd.get("product_id") || "").trim(),
+        url: String(fd.get("url") || "").trim(),
+        enabled: fd.get("enabled") === "on",
+      });
+      toast("Configuration ING FinTS enregistrée !", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-ing-fints-test")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "⏳ Connexion ING…";
+    try {
+      const res = await api.ingFintsTest();
+      handleIngFintsResponse(res);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🔌 Tester & Lister comptes ING";
+    }
+  });
+
+  document.getElementById("btn-ing-fints-sync")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const days = Number(document.getElementById("ing-fints-days")?.value || 90);
+    btn.disabled = true;
+    btn.textContent = "⏳ Synchro ING en cours…";
+    try {
+      const res = await api.ingFintsSync(days);
+      handleIngFintsResponse(res);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "↻ Synchroniser ING FinTS maintenant";
+    }
+  });
+
+  document.getElementById("btn-ing-fints-clear")?.addEventListener("click", async () => {
+    if (!window.confirm("Effacer le PIN ING FinTS enregistré localement et désactiver la synchro auto ?")) return;
+    await api.ingFintsClearPin();
+    toast("PIN ING FinTS effacé.", "info");
+    renderSync();
   });
 
   document.getElementById("form-eb-complete")?.addEventListener("submit", async (e) => {

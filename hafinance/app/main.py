@@ -19,6 +19,7 @@ from app import __version__
 from app.config import settings
 from app.connectors.amazon_imap import AmazonImapConnector
 from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
+from app.connectors.ing_fints import IngFinTSConnector
 from app.database import db, make_hash, utc_now_iso
 from app.importers.amazon_csv import import_and_reconcile_amazon_csv, reconcile_amazon_orders
 from app.importers.csv_importer import parse_bank_csv
@@ -121,6 +122,13 @@ def scheduled_bank_sync() -> None:
             logger.exception("Erreur job synchro Enable Banking: %s", exc)
 
     try:
+        ing_fints = IngFinTSConnector(db)
+        if ing_fints.get_config()["enabled"] and ing_fints.get_config()["configured"]:
+            ing_fints.sync_all(days_back=90)
+    except Exception as exc:
+        logger.warning("Erreur job synchro ING FinTS: %s", exc)
+
+    try:
         amz_imap = AmazonImapConnector(db)
         if amz_imap.get_status()["enabled"]:
             amz_imap.sync_orders(days_back=30)
@@ -196,12 +204,14 @@ async def _static_no_cache_middleware(request: Request, call_next):
 
 from app.routers.admin import router as admin_router
 from app.routers.analytics import router as analytics_router
+from app.routers.ing_fints import router as ing_fints_router
 from app.routers.investments import _upsert_security_and_trade, router as investments_router
 from app.routers.loans import router as loans_router
 
 app.include_router(analytics_router)
 app.include_router(investments_router)
 app.include_router(loans_router)
+app.include_router(ing_fints_router)
 app.include_router(admin_router)
 
 

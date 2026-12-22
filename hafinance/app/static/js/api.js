@@ -235,6 +235,14 @@ export const api = {
   ebConnections: () => apiRequest("api/enablebanking/connections"),
   ebSync: () => apiRequest("api/enablebanking/sync", { method: "POST" }),
 
+  ingFintsStatus: () => apiRequest("api/ing-fints/status"),
+  ingFintsSaveConfig: (payload) => apiRequest("api/ing-fints/config", { method: "POST", body: payload }),
+  ingFintsClearPin: () => apiRequest("api/ing-fints/pin", { method: "DELETE" }),
+  ingFintsTest: () => apiRequest("api/ing-fints/test", { method: "POST" }),
+  ingFintsSync: (daysBack = 90) => apiRequest(`api/ing-fints/sync?days_back=${daysBack}`, { method: "POST" }),
+  ingFintsConfirmTan: (tanId, tan = "") =>
+    apiRequest("api/ing-fints/confirm-tan", { method: "POST", body: { tan_id: tanId, tan } }),
+
   portfolio: (accountId = "") =>
     apiRequest(accountId ? `api/investments/portfolio?account_id=${encodeURIComponent(accountId)}` : "api/investments/portfolio"),
   trades: (accountId = "") =>

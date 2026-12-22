@@ -3097,6 +3097,220 @@ def test_auto_classify_internal_and_brokerage_account_transfers(tmp_path: Path, 
         assert client.get(f"/api/transactions/{tx_ext}").json()["category_id"] == inc_cid
 
 
+def test_ing_fints_extra_konto_and_direkt_depot_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """ING FinTS connector syncs Extra-Konto (balance + MT940 transactions with internal/investment auto-cat)
+    and Direkt-Depot holdings (routing by Depotnummer, incremental Sparplan buy delta preserving PRU, 0 dupes)."""
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace
+    import app.main as main_mod
+    import app.routers as routers_mod
+    from app.connectors.ing_fints import IngFinTSConnector, classify_ing_fints_account
+
+    test_db = Database(tmp_path / "ing_fints.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(routers_mod, "_db_override", test_db, raising=False)
+
+    # Account type classification checks
+    assert classify_ing_fints_account({"product_name": "Extra-Konto"}) == "savings"
+    assert classify_ing_fints_account({"product_name": "Direkt-Depot"}) == "investment"
+    assert classify_ing_fints_account({"product_name": "Baufinanzierung"}) == "loan"
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        transfer_cid = cats["Virements internes"]
+        inv_cid = cats["Épargne & Investissement"]
+
+        # Pre-existing DKB checking account + ING Direkt-Depot (matched by Depotnummer 8020111222!)
+        conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('DKB Perso', 'DKB', 'checking', 'DE89370400440532013000', 'EUR', 3000.0, 1, '2026-01-01T00:00:00Z')"
+        )
+        depot_acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, is_active, created_at) "
+            "VALUES ('Mon Direkt-Depot', 'ING', 'investment', '8020111222', 'EUR', 0.0, 1, '2026-01-01T00:00:00Z')"
+        ).lastrowid
+
+    # Build a realistic mock FinTS3PinTanClient
+    sync_round = {"n": 1}
+
+    class FakeFinTSClient:
+        init_tan_response = None
+        selected_tan_medium = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get_current_tan_mechanism(self):
+            return "900"
+
+        def is_tan_media_required(self):
+            return False
+
+        def deconstruct(self, including_private=False):
+            return b"cached-state"
+
+        def get_information(self):
+            return {
+                "bank": {"name": "ING"},
+                "accounts": [
+                    {
+                        "account_number": "5555111122",
+                        "iban": "DE55500105175555111122",
+                        "product_name": "Extra-Konto",
+                        "owner_name": ["Max Mustermann"],
+                        "currency": "EUR",
+                        "supported_operations": {},
+                    },
+                    {
+                        "account_number": "8020111222",
+                        "iban": "",
+                        "product_name": "Direkt-Depot",
+                        "owner_name": ["Max Mustermann"],
+                        "currency": "EUR",
+                        "supported_operations": {},
+                    },
+                    {
+                        "account_number": "2012000099",
+                        "iban": "DE12500105170648489890",
+                        "product_name": "Baufinanzierung",
+                        "owner_name": ["Max Mustermann"],
+                        "currency": "EUR",
+                        "supported_operations": {},
+                    },
+                ],
+            }
+
+        def get_sepa_accounts(self):
+            return []
+
+        def get_balance(self, sa):
+            return SimpleNamespace(amount=SimpleNamespace(amount=Decimal("850.00"), currency="EUR"))
+
+        def get_transactions(self, sa, start_date=None, end_date=None):
+            return [
+                SimpleNamespace(
+                    data={
+                        "date": date(2026, 12, 1),
+                        "entry_date": date(2026, 12, 1),
+                        "amount": SimpleNamespace(amount=Decimal("500.00"), currency="EUR"),
+                        "applicant_name": "Max Mustermann",
+                        "applicant_iban": "DE89370400440532013000",
+                        "purpose": "Alimentation Extra-Konto",
+                        "posting_text": "Gutschrift",
+                    }
+                ),
+                SimpleNamespace(
+                    data={
+                        "date": date(2026, 12, 2),
+                        "entry_date": date(2026, 12, 2),
+                        "amount": SimpleNamespace(amount=Decimal("-300.00"), currency="EUR"),
+                        "applicant_name": "ING-DiBa",
+                        "purpose": "Wertpapierkauf Sparplan ISIN IE00B4L5Y983 Depot 8020111222",
+                        "posting_text": "Wertpapierabrechnung",
+                    }
+                ),
+            ]
+
+        def get_holdings(self, sa):
+            if sync_round["n"] == 1:
+                return [
+                    SimpleNamespace(
+                        ISIN="IE00B4L5Y983",
+                        name="iShares Core MSCI World UCITS ETF",
+                        pieces=Decimal("10.0"),
+                        market_value=Decimal("100.00"),
+                        total_value=Decimal("1000.00"),
+                        acquisitionprice=Decimal("80.00"),
+                        value_symbol="EUR",
+                        valuation_date=date(2026, 12, 10),
+                    )
+                ]
+            # Round 2: Sparplan executed -> +3 shares bought at 105€ (new weighted PRU = (800 + 315) / 13 = 85.769231€)
+            return [
+                SimpleNamespace(
+                    ISIN="IE00B4L5Y983",
+                    name="iShares Core MSCI World UCITS ETF",
+                    pieces=Decimal("13.0"),
+                    market_value=Decimal("105.00"),
+                    total_value=Decimal("1365.00"),
+                    acquisitionprice=Decimal("85.769231"),
+                    value_symbol="EUR",
+                    valuation_date=date(2026, 12, 15),
+                )
+            ]
+
+    monkeypatch.setattr(IngFinTSConnector, "_build_client", lambda self, from_data=None: FakeFinTSClient())
+
+    with TestClient(main_mod.app) as client:
+        # 1. Config persistence (PIN never leaked)
+        r_cfg = client.post(
+            "/api/ing-fints/config",
+            json={"user_id": "max_ing", "pin": "secret123", "product_id": "TEST-PROD", "enabled": True},
+        )
+        assert r_cfg.status_code == 200
+        cfg = r_cfg.json()
+        assert cfg["configured"] is True
+        assert cfg["pin_configured"] is True
+        assert "secret123" not in str(cfg)
+
+        # 2. Test connection discovers Extra-Konto + Direkt-Depot (and ignores Baufinanzierung during sync)
+        r_test = client.post("/api/ing-fints/test")
+        assert r_test.status_code == 200
+        tb = r_test.json()
+        assert tb["ok"] is True
+        assert tb["cash_accounts_count"] == 1
+        assert tb["depots_count"] == 1
+
+        # 3. Sync Round 1: creates Extra-Konto (savings, 850€), imports 2 tx (auto-cat!), and populates existing Direkt-Depot
+        r_s1 = client.post("/api/ing-fints/sync?days_back=90").json()
+        assert r_s1["status"] == "success"
+        assert r_s1["transactions_imported"] == 2
+        assert r_s1["trades_added"] == 1
+        assert r_s1["depots"][0]["account_id"] == depot_acc_id  # Routed to existing account by Depotnummer!
+
+        # Verify Extra-Konto transactions auto-categorized: DKB->Extra-Konto = Virements internes, ETF buy = Épargne & Investissement!
+        extra_id = r_s1["cash_accounts"][0]["account_id"]
+        extra_txs = client.get(f"/api/transactions?account_id={extra_id}").json()["items"]
+        tx_in = next(t for t in extra_txs if t["amount"] > 0)
+        tx_buy = next(t for t in extra_txs if t["amount"] < 0)
+        assert tx_in["category_id"] == transfer_cid
+        assert tx_buy["category_id"] == inv_cid
+
+        pf1 = client.get(f"/api/investments/portfolio?account_id={depot_acc_id}").json()
+        assert len(pf1["holdings"]) == 1
+        assert pf1["holdings"][0]["quantity"] == pytest.approx(10.0)
+        assert pf1["total_cost"] == pytest.approx(800.0)
+        assert pf1["total_value"] == pytest.approx(1000.0)
+
+        # 4. Sync Round 2 (Sparplan +3 shares): adds ONLY the +3 share buy trade, preserving initial PRU!
+        sync_round["n"] = 2
+        r_s2 = client.post("/api/ing-fints/sync?days_back=90").json()
+        assert r_s2["transactions_imported"] == 0  # 0 duplicate Extra-Konto transactions!
+        assert r_s2["trades_added"] == 1  # Incremental +3 share buy!
+
+        pf2 = client.get(f"/api/investments/portfolio?account_id={depot_acc_id}").json()
+        assert pf2["holdings"][0]["quantity"] == pytest.approx(13.0)
+        assert pf2["total_cost"] == pytest.approx(1115.0, abs=0.2)  # 800 + 3*105!
+        assert pf2["total_value"] == pytest.approx(1365.0)
+
+        # 5. Re-running Round 2 is strictly idempotent (0 new trades, 0 new transactions!)
+        r_s3 = client.post("/api/ing-fints/sync?days_back=90").json()
+        assert r_s3["transactions_imported"] == 0
+        assert r_s3["trades_added"] == 0
+
+        # 6. Clear PIN resets configured & enabled cleanly
+        r_clr = client.delete("/api/ing-fints/pin").json()
+        assert r_clr["pin_configured"] is False
+        assert r_clr["configured"] is False
+        assert r_clr["enabled"] is False
+
+
+
 
 
 
