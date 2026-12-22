@@ -103,7 +103,6 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE INDEX IF NOT EXISTS idx_tx_account_date ON transactions(account_id, booking_date DESC);
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(booking_date DESC);
 CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_id);
-CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(tx_type);
 
 CREATE TABLE IF NOT EXISTS securities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

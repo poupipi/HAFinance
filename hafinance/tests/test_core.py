@@ -3382,6 +3382,55 @@ def test_ing_fints_extra_konto_and_direkt_depot_sync(tmp_path: Path, monkeypatch
         assert r_clr["enabled"] is False
 
 
+def test_init_db_migrates_legacy_transactions_table_without_tx_type(tmp_path: Path):
+    """Existing pre-1.8.0 databases lacking `transactions.tx_type` must migrate cleanly on startup."""
+    import sqlite3 as _sqlite3
+
+    db_file = tmp_path / "legacy_pre_180.db"
+    raw_conn = _sqlite3.connect(str(db_file))
+    raw_conn.executescript(
+        """
+        CREATE TABLE accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            institution TEXT NOT NULL,
+            account_type TEXT NOT NULL,
+            iban TEXT,
+            currency TEXT NOT NULL DEFAULT 'EUR',
+            balance REAL NOT NULL DEFAULT 0.0,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL,
+            dedup_hash TEXT NOT NULL UNIQUE,
+            booking_date TEXT NOT NULL,
+            amount REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'EUR',
+            counterparty TEXT DEFAULT '',
+            description TEXT DEFAULT '',
+            category_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'BOOK',
+            raw_json TEXT,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    migrated = Database(db_file)
+    migrated.init_db()
+    with migrated.session() as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+        assert "tx_type" in cols
+        assert "notes" in cols
+        idxs = {r["name"] for r in conn.execute("PRAGMA index_list(transactions)").fetchall()}
+        assert "idx_tx_type" in idxs
+
+
+
 
 
 
