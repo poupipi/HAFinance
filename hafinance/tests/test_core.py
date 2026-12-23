@@ -3761,6 +3761,29 @@ def test_rules_with_iban_direction_and_amount_conditions(tmp_path: Path, monkeyp
             c_etf = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_etf,)).fetchone()[0]
         assert c_etf == cats["Épargne & Investissement"]
 
+        # Explicit apply_single_rule with overwrite=True MUST overwrite a positive credit
+        # currently in "Remboursements & Retours" to the rule's target expense category (e.g. E.ON Guthaben)
+        with test_db.session() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO categories (name, kind, color, icon) VALUES ('Remboursements & Retours', 'income', '#38bdf8', 'tag')"
+            )
+            refund_id = conn.execute("SELECT id FROM categories WHERE name = 'Remboursements & Retours'").fetchone()[0]
+            tx_eon_credit = conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, tx_type, status, created_at) "
+                "VALUES (?, 'adv-eon-credit', '2026-12-05', 145.0, 'EUR', 'E.ON Energie Deutschland', 'Guthaben Gas', ?, 'entree', 'BOOK', '2026-12-05T00:00:00Z')",
+                (acc_id, refund_id),
+            ).lastrowid
+        r_eon = client.post(
+            "/api/rules",
+            json={"name": "E.ON gaz", "pattern": "E.ON", "category_id": cats["Logement & Crédit"]},
+        )
+        assert r_eon.status_code == 200
+        r_eon_id = r_eon.json()["id"]
+        assert client.post(f"/api/rules/{r_eon_id}/apply?only_uncategorized=false").json()["updated"] == 1
+        with test_db.session() as conn:
+            c_eon = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_eon_credit,)).fetchone()[0]
+        assert c_eon == cats["Logement & Crédit"]
+
 
 
 
