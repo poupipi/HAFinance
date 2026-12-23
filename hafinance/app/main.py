@@ -262,11 +262,53 @@ class CategoryBulkCreate(BaseModel):
 
 class RuleCreate(BaseModel):
     name: str
-    pattern: str
+    pattern: str = ""
     match_field: str = Field("any", pattern="^(any|counterparty|description)$")
     category_id: int
     priority: int = 50
     is_regex: bool = False
+    direction: str = Field("any", pattern="^(any|debit|credit)$")
+    amount_min: float | None = Field(None, ge=0)
+    amount_max: float | None = Field(None, ge=0)
+    creditor_iban: str = ""
+    debtor_iban: str = ""
+
+
+def _normalize_rule_iban_list(raw: str | None, label: str) -> str:
+    """Normalize 'DE12 3456..., DE98...' into 'DE123456..., DE98...' and validate each entry."""
+    from app.services.categorizer import parse_iban_list
+
+    ibans = sorted(parse_iban_list(raw or ""))
+    for ib in ibans:
+        if len(ib) < 5 or len(ib) > 34:
+            raise HTTPException(status_code=400, detail=f"{label} invalide : '{ib}' (5 à 34 caractères attendus).")
+    return ", ".join(ibans)
+
+
+def _validate_rule_conditions(
+    pattern: str,
+    is_regex: bool,
+    amount_min: float | None,
+    amount_max: float | None,
+    creditor_iban: str,
+    debtor_iban: str,
+) -> None:
+    import re as _re
+
+    if pattern and len(pattern) < 2:
+        raise HTTPException(status_code=400, detail="Le motif de la règle doit contenir au moins 2 caractères.")
+    if pattern and is_regex:
+        try:
+            _re.compile(pattern)
+        except _re.error as exc:
+            raise HTTPException(status_code=400, detail=f"Expression régulière invalide : {exc}") from exc
+    if amount_min is not None and amount_max is not None and amount_min > amount_max:
+        raise HTTPException(status_code=400, detail="Le montant minimum doit être inférieur ou égal au montant maximum.")
+    if not (pattern or amount_min is not None or amount_max is not None or creditor_iban or debtor_iban):
+        raise HTTPException(
+            status_code=400,
+            detail="Une règle doit avoir au moins une condition : mot-clé / regex, montant, IBAN créditeur ou IBAN débiteur.",
+        )
 
 
 
@@ -1706,13 +1748,18 @@ def list_rules() -> list[dict[str, Any]]:
 @app.post("/api/rules")
 def create_rule(payload: RuleCreate) -> dict[str, Any]:
     clean_pattern = payload.pattern.strip()
-    if len(clean_pattern) < 2:
-        raise HTTPException(status_code=400, detail="Le motif de la règle doit contenir au moins 2 caractères.")
+    creditor_iban = _normalize_rule_iban_list(payload.creditor_iban, "IBAN créditeur")
+    debtor_iban = _normalize_rule_iban_list(payload.debtor_iban, "IBAN débiteur")
+    _validate_rule_conditions(
+        clean_pattern, payload.is_regex, payload.amount_min, payload.amount_max, creditor_iban, debtor_iban
+    )
     with db.session() as conn:
         cur = conn.execute(
             """
-            INSERT INTO categorization_rules (name, pattern, match_field, category_id, priority, is_regex, enabled)
-            VALUES (?, ?, ?, ?, ?, ?, 1)
+            INSERT INTO categorization_rules
+                (name, pattern, match_field, category_id, priority, is_regex, enabled,
+                 direction, amount_min, amount_max, creditor_iban, debtor_iban)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -1721,6 +1768,11 @@ def create_rule(payload: RuleCreate) -> dict[str, Any]:
                 payload.category_id,
                 payload.priority,
                 1 if payload.is_regex else 0,
+                payload.direction,
+                payload.amount_min,
+                payload.amount_max,
+                creditor_iban,
+                debtor_iban,
             ),
         )
         row = conn.execute("SELECT * FROM categorization_rules WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -1735,31 +1787,43 @@ class RulePatch(BaseModel):
     priority: int | None = None
     is_regex: bool | None = None
     enabled: bool | None = None
+    direction: str | None = Field(None, pattern="^(any|debit|credit)$")
+    amount_min: float | None = Field(None, ge=0)
+    amount_max: float | None = Field(None, ge=0)
+    creditor_iban: str | None = None
+    debtor_iban: str | None = None
 
 
 @app.patch("/api/rules/{rule_id}")
 def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
-    import re as _re
-
     with db.session() as conn:
         existing = conn.execute("SELECT * FROM categorization_rules WHERE id = ?", (rule_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Règle introuvable.")
+        sent = payload.model_fields_set
 
         next_name = existing["name"] if payload.name is None else payload.name.strip()
         if not next_name:
             raise HTTPException(status_code=400, detail="Le nom de la règle ne peut pas être vide.")
 
-        next_pattern = existing["pattern"] if payload.pattern is None else payload.pattern.strip()
-        if len(next_pattern) < 2:
-            raise HTTPException(status_code=400, detail="Le motif de la règle doit contenir au moins 2 caractères.")
-
+        next_pattern = (existing["pattern"] or "") if payload.pattern is None else payload.pattern.strip()
         next_is_regex = bool(existing["is_regex"]) if payload.is_regex is None else bool(payload.is_regex)
-        if next_is_regex:
-            try:
-                _re.compile(next_pattern)
-            except _re.error as exc:
-                raise HTTPException(status_code=400, detail=f"Expression régulière invalide : {exc}") from exc
+        next_direction = (existing["direction"] or "any") if payload.direction is None else payload.direction
+        next_amount_min = payload.amount_min if "amount_min" in sent else existing["amount_min"]
+        next_amount_max = payload.amount_max if "amount_max" in sent else existing["amount_max"]
+        next_creditor = (
+            _normalize_rule_iban_list(payload.creditor_iban, "IBAN créditeur")
+            if payload.creditor_iban is not None
+            else (existing["creditor_iban"] or "")
+        )
+        next_debtor = (
+            _normalize_rule_iban_list(payload.debtor_iban, "IBAN débiteur")
+            if payload.debtor_iban is not None
+            else (existing["debtor_iban"] or "")
+        )
+        _validate_rule_conditions(
+            next_pattern, next_is_regex, next_amount_min, next_amount_max, next_creditor, next_debtor
+        )
 
         next_cat_id = existing["category_id"] if payload.category_id is None else int(payload.category_id)
         cat_row = conn.execute("SELECT id FROM categories WHERE id = ?", (next_cat_id,)).fetchone()
@@ -1776,7 +1840,8 @@ def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
         conn.execute(
             """
             UPDATE categorization_rules
-            SET name = ?, pattern = ?, match_field = ?, category_id = ?, priority = ?, is_regex = ?, enabled = ?
+            SET name = ?, pattern = ?, match_field = ?, category_id = ?, priority = ?, is_regex = ?, enabled = ?,
+                direction = ?, amount_min = ?, amount_max = ?, creditor_iban = ?, debtor_iban = ?
             WHERE id = ?
             """,
             (
@@ -1787,6 +1852,11 @@ def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
                 next_priority,
                 1 if next_is_regex else 0,
                 next_enabled,
+                next_direction,
+                next_amount_min,
+                next_amount_max,
+                next_creditor,
+                next_debtor,
                 rule_id,
             ),
         )

@@ -77,7 +77,12 @@ CREATE TABLE IF NOT EXISTS categorization_rules (
     category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
     priority INTEGER NOT NULL DEFAULT 100,
     is_regex INTEGER NOT NULL DEFAULT 0,
-    enabled INTEGER NOT NULL DEFAULT 1
+    enabled INTEGER NOT NULL DEFAULT 1,
+    direction TEXT NOT NULL DEFAULT 'any',
+    amount_min REAL,
+    amount_max REAL,
+    creditor_iban TEXT NOT NULL DEFAULT '',
+    debtor_iban TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -339,6 +344,17 @@ class Database:
                 conn.execute("ALTER TABLE amazon_orders ADD COLUMN asin TEXT DEFAULT ''")
             if "website" not in amz_cols:
                 conn.execute("ALTER TABLE amazon_orders ADD COLUMN website TEXT DEFAULT 'amazon.de'")
+            rule_cols = {r["name"] for r in conn.execute("PRAGMA table_info(categorization_rules)").fetchall()}
+            if "direction" not in rule_cols:
+                conn.execute("ALTER TABLE categorization_rules ADD COLUMN direction TEXT NOT NULL DEFAULT 'any'")
+            if "amount_min" not in rule_cols:
+                conn.execute("ALTER TABLE categorization_rules ADD COLUMN amount_min REAL")
+            if "amount_max" not in rule_cols:
+                conn.execute("ALTER TABLE categorization_rules ADD COLUMN amount_max REAL")
+            if "creditor_iban" not in rule_cols:
+                conn.execute("ALTER TABLE categorization_rules ADD COLUMN creditor_iban TEXT NOT NULL DEFAULT ''")
+            if "debtor_iban" not in rule_cols:
+                conn.execute("ALTER TABLE categorization_rules ADD COLUMN debtor_iban TEXT NOT NULL DEFAULT ''")
             rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(recurring_items)").fetchall()}
             if "direction" not in rec_cols:
                 conn.execute("ALTER TABLE recurring_items ADD COLUMN direction TEXT NOT NULL DEFAULT 'expense'")

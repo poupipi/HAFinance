@@ -11,6 +11,89 @@ function normSearch(val) {
     .toLowerCase();
 }
 
+const RULE_FIELD_LABELS = { counterparty: "Tiers seul", description: "Libellé seul" };
+const RULE_DIR_LABELS = { debit: "Débit (sortie)", credit: "Crédit (entrée)" };
+
+function ruleConditionChips(r) {
+  const chips = [];
+  if (r.match_field && r.match_field !== "any" && (r.pattern || "").trim()) {
+    chips.push(`🔤 ${RULE_FIELD_LABELS[r.match_field] || r.match_field}`);
+  }
+  if (r.direction && r.direction !== "any") chips.push(r.direction === "debit" ? "➖ Débit" : "➕ Crédit");
+  const hasMin = r.amount_min !== null && r.amount_min !== undefined;
+  const hasMax = r.amount_max !== null && r.amount_max !== undefined;
+  if (hasMin && hasMax) chips.push(`💶 ${fmtEur(r.amount_min)} – ${fmtEur(r.amount_max)}`);
+  else if (hasMin) chips.push(`💶 ≥ ${fmtEur(r.amount_min)}`);
+  else if (hasMax) chips.push(`💶 ≤ ${fmtEur(r.amount_max)}`);
+  if ((r.creditor_iban || "").trim()) chips.push(`⬅ Créditeur : ${r.creditor_iban}`);
+  if ((r.debtor_iban || "").trim()) chips.push(`➡ Débiteur : ${r.debtor_iban}`);
+  return chips;
+}
+
+function ruleAdvancedFieldsHtml(r = {}) {
+  const mf = r.match_field || "any";
+  const dir = r.direction || "any";
+  const numVal = (v) => (v === null || v === undefined ? "" : esc(v));
+  return `
+    <div class="form-grid" style="align-items:end;margin-top:8px;margin-bottom:0;">
+      <div class="field">
+        <label>Mot-clé appliqué sur</label>
+        <select class="rule-adv-field">
+          <option value="any" ${mf === "any" ? "selected" : ""}>Tiers + Libellé (recommandé)</option>
+          <option value="counterparty" ${mf === "counterparty" ? "selected" : ""}>Tiers (nom) uniquement</option>
+          <option value="description" ${mf === "description" ? "selected" : ""}>Libellé uniquement</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Sens</label>
+        <select class="rule-adv-direction">
+          <option value="any" ${dir === "any" ? "selected" : ""}>Débit et crédit</option>
+          <option value="debit" ${dir === "debit" ? "selected" : ""}>${RULE_DIR_LABELS.debit}</option>
+          <option value="credit" ${dir === "credit" ? "selected" : ""}>${RULE_DIR_LABELS.credit}</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Montant min (€, valeur absolue)</label>
+        <input type="number" step="0.01" min="0" class="rule-adv-min" value="${numVal(r.amount_min)}" placeholder="ex. 3900" />
+      </div>
+      <div class="field">
+        <label>Montant max (€, valeur absolue)</label>
+        <input type="number" step="0.01" min="0" class="rule-adv-max" value="${numVal(r.amount_max)}" placeholder="ex. 3900" />
+      </div>
+      <div class="field">
+        <label>IBAN créditeur (bénéficiaire)</label>
+        <input type="text" class="rule-adv-cred" value="${esc(r.creditor_iban || "")}" placeholder="DE12 3456… (plusieurs : séparer par ,)" style="font-family:monospace;" />
+      </div>
+      <div class="field">
+        <label>IBAN débiteur (émetteur)</label>
+        <input type="text" class="rule-adv-deb" value="${esc(r.debtor_iban || "")}" placeholder="DE98 7654… (plusieurs : séparer par ,)" style="font-family:monospace;" />
+      </div>
+    </div>`;
+}
+
+function readRuleAdvanced(container) {
+  const num = (sel) => {
+    const raw = String(container.querySelector(sel)?.value ?? "").trim().replace(",", ".");
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.abs(n) : null;
+  };
+  return {
+    match_field: container.querySelector(".rule-adv-field")?.value || "any",
+    direction: container.querySelector(".rule-adv-direction")?.value || "any",
+    amount_min: num(".rule-adv-min"),
+    amount_max: num(".rule-adv-max"),
+    creditor_iban: String(container.querySelector(".rule-adv-cred")?.value || "").trim(),
+    debtor_iban: String(container.querySelector(".rule-adv-deb")?.value || "").trim(),
+  };
+}
+
+function ruleHasAnyCondition(pattern, adv) {
+  return Boolean(
+    (pattern || "").trim() || adv.amount_min !== null || adv.amount_max !== null || adv.creditor_iban || adv.debtor_iban
+  );
+}
+
 export async function renderSync() {
   const root = document.getElementById("view-root");
   const actions = document.getElementById("topbar-actions");
@@ -412,7 +495,7 @@ export async function renderSync() {
         </form>
       </div>`;
   } else if (subTab === "categories") {
-    const rf = state.syncRuleFilter || (state.syncRuleFilter = { name: "", pattern: "", category: "", sortCol: "", sortDir: "asc" });
+    const rf = state.syncRuleFilter || (state.syncRuleFilter = { name: "", pattern: "", cond: "", category: "", sortCol: "", sortDir: "asc" });
     const cf = state.syncCatFilter || (state.syncCatFilter = { name: "", kind: "", usage: "", sortCol: "", sortDir: "asc" });
     const ruleCatNames = Array.from(new Set(rules.map((r) => r.category_name).filter(Boolean))).sort((a, b) =>
       a.localeCompare(b, "fr")
@@ -434,10 +517,19 @@ export async function renderSync() {
         <form id="form-new-rule" style="margin-bottom:14px;">
           <div class="form-grid" style="align-items:end;">
             <div class="field"><label>Nom</label><input name="name" placeholder="Ex: Boulangerie" required /></div>
-            <div class="field"><label>Mot-clé ou Regex</label><input name="pattern" placeholder="BÄCKEREI|PAUL" required /></div>
+            <div class="field"><label>Mot-clé ou Regex (optionnel si autre condition)</label><input name="pattern" placeholder="BÄCKEREI|PAUL" /></div>
             <div class="field"><label>Catégorie</label><select name="category_id">${catOpts}</select></div>
             <div><button class="btn btn-sm" type="submit">+ Ajouter la règle</button></div>
           </div>
+          <details style="margin-top:4px;">
+            <summary style="cursor:pointer;font-size:0.82rem;font-weight:600;color:var(--text-muted);">
+              ➕ Conditions avancées (IBAN créditeur / débiteur, montant, sens, champ du mot-clé)
+            </summary>
+            ${ruleAdvancedFieldsHtml()}
+            <div class="muted" style="font-size:0.76rem;margin-top:6px;">
+              Toutes les conditions renseignées doivent être vraies (ET). Le montant est comparé en valeur absolue ; combine-le avec le <strong>Sens</strong> pour distinguer dépenses et revenus.
+            </div>
+          </details>
         </form>
         <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
           <table style="font-size:0.84rem;">
@@ -445,6 +537,7 @@ export async function renderSync() {
               <tr>
                 <th class="th-sort-rule" data-col="name" style="cursor:pointer;user-select:none;">Nom <span class="sort-ind" data-for="rule-name"></span></th>
                 <th class="th-sort-rule" data-col="pattern" style="cursor:pointer;user-select:none;">Mot-clé / Regex <span class="sort-ind" data-for="rule-pattern"></span></th>
+                <th>Conditions</th>
                 <th class="th-sort-rule" data-col="category_name" style="cursor:pointer;user-select:none;">Catégorie <span class="sort-ind" data-for="rule-category_name"></span></th>
                 <th class="num">Action</th>
               </tr>
@@ -454,6 +547,9 @@ export async function renderSync() {
                 </th>
                 <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
                   <input id="filter-rule-pattern" type="search" value="${esc(rf.pattern)}" placeholder="🔎 Filtrer par mot-clé / regex…" style="padding:5px 8px;font-size:0.79rem;width:100%;" />
+                </th>
+                <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
+                  <input id="filter-rule-cond" type="search" value="${esc(rf.cond || "")}" placeholder="🔎 IBAN, montant, débit…" style="padding:5px 8px;font-size:0.79rem;width:100%;" />
                 </th>
                 <th style="padding:6px 8px;text-transform:none;letter-spacing:0;">
                   <select id="filter-rule-cat" style="padding:5px 8px;font-size:0.79rem;width:100%;">
@@ -1103,14 +1199,19 @@ export async function renderSync() {
   const renderRulesTable = () => {
     const tbody = document.getElementById("rules-tbody");
     if (!tbody) return;
-    const rf = state.syncRuleFilter || (state.syncRuleFilter = { name: "", pattern: "", category: "", sortCol: "", sortDir: "asc" });
+    const rf = state.syncRuleFilter || (state.syncRuleFilter = { name: "", pattern: "", cond: "", category: "", sortCol: "", sortDir: "asc" });
     const qName = normSearch(rf.name);
     const qPat = normSearch(rf.pattern);
+    const qCond = normSearch(rf.cond || "");
     const qCat = rf.category || "";
 
     let list = rules.filter((r) => {
       if (qName && !normSearch(r.name).includes(qName)) return false;
       if (qPat && !normSearch(r.pattern).includes(qPat)) return false;
+      if (qCond) {
+        const condText = normSearch(ruleConditionChips(r).join(" ")).replace(/\s+/g, "");
+        if (!condText.includes(qCond.replace(/\s+/g, ""))) return false;
+      }
       if (qCat && r.category_name !== qCat) return false;
       return true;
     });
@@ -1123,7 +1224,7 @@ export async function renderSync() {
     }
 
     const countEl = document.getElementById("rules-filter-count");
-    const hasFilter = Boolean(qName || qPat || qCat);
+    const hasFilter = Boolean(qName || qPat || qCond || qCat);
     if (countEl) countEl.textContent = hasFilter ? `${list.length} / ${rules.length}` : String(rules.length);
     document.getElementById("btn-clear-rule-filters")?.classList.toggle("hidden", !hasFilter);
     ["name", "pattern", "category_name"].forEach((col) => {
@@ -1153,19 +1254,36 @@ export async function renderSync() {
                         </label>
                       </div>
                     </td>
+                    <td class="muted" style="font-size:0.76rem;">⬇ Conditions ci-dessous</td>
                     <td><select class="edit-rule-cat" style="padding:5px 8px;font-size:0.82rem;width:100%;">${editCatOpts}</select></td>
                     <td class="num" style="white-space:nowrap;">
                       <button type="button" class="btn btn-success btn-sm btn-save-rule" data-id="${r.id}" title="Enregistrer (Entrée)" style="padding:4px 9px;">✓</button>
                       <button type="button" class="btn btn-ghost btn-sm btn-cancel-rule" title="Annuler (Échap)" style="padding:4px 8px;">✕</button>
                     </td>
+                  </tr>
+                  <tr data-edit-rule-adv="${r.id}" style="background:rgba(59,130,246,0.08);">
+                    <td colspan="5" style="padding-top:0;">${ruleAdvancedFieldsHtml(r)}</td>
                   </tr>`;
               }
               return `
                 <tr>
                   <td><strong>${esc(r.name)}</strong></td>
                   <td>
-                    <code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code>
-                    ${r.is_regex ? `<span class="badge" style="font-size:0.68rem;margin-left:4px;opacity:0.8;">regex</span>` : ""}
+                    ${
+                      (r.pattern || "").trim()
+                        ? `<code style="font-size:0.78rem;color:var(--text-muted);word-break:break-word;">${esc(r.pattern)}</code>`
+                        : `<span class="muted" style="font-size:0.76rem;">— aucun mot-clé</span>`
+                    }
+                    ${r.is_regex && (r.pattern || "").trim() ? `<span class="badge" style="font-size:0.68rem;margin-left:4px;opacity:0.8;">regex</span>` : ""}
+                  </td>
+                  <td>
+                    <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                      ${
+                        ruleConditionChips(r)
+                          .map((c) => `<span class="badge" style="font-size:0.7rem;font-weight:500;word-break:break-all;">${esc(c)}</span>`)
+                          .join("") || `<span class="muted" style="font-size:0.76rem;">—</span>`
+                      }
+                    </div>
                   </td>
                   <td><span class="badge">${esc(r.category_name)}</span></td>
                   <td class="num" style="white-space:nowrap;">
@@ -1175,7 +1293,7 @@ export async function renderSync() {
                 </tr>`;
             })
             .join("")
-        : `<tr><td colspan="4" class="muted" style="text-align:center;padding:16px;">${rules.length ? "Aucune règle ne correspond aux filtres." : "Aucune règle définie."}</td></tr>`;
+        : `<tr><td colspan="5" class="muted" style="text-align:center;padding:16px;">${rules.length ? "Aucune règle ne correspond aux filtres." : "Aucune règle définie."}</td></tr>`;
 
       tbody.querySelectorAll(".btn-edit-rule").forEach((b) =>
         b.addEventListener("click", () => {
@@ -1193,8 +1311,13 @@ export async function renderSync() {
           const pattern = editRow.querySelector(".edit-rule-pattern")?.value.trim() || "";
           const category_id = Number(editRow.querySelector(".edit-rule-cat")?.value);
           const is_regex = Boolean(editRow.querySelector(".edit-rule-regex")?.checked);
+          const adv = readRuleAdvanced(tbody);
+          if (!ruleHasAnyCondition(pattern, adv)) {
+            toast("Ajoute au moins une condition : mot-clé, montant, IBAN créditeur ou débiteur.", "error");
+            return;
+          }
           try {
-            await api.patchRule(id, { name, pattern, category_id, is_regex });
+            await api.patchRule(id, { name, pattern, category_id, is_regex, ...adv });
             toast(`Règle "${name}" mise à jour !`, "success");
             renderSync();
           } catch (err) {
@@ -1210,7 +1333,7 @@ export async function renderSync() {
           const chk = editRow.querySelector(".edit-rule-regex");
           if (chk && String(ev.target.value).includes("|")) chk.checked = true;
         });
-        editRow.addEventListener("keydown", (ev) => {
+        [editRow, tbody.querySelector("tr[data-edit-rule-adv]")].filter(Boolean).forEach((rowEl) => rowEl.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") {
             ev.preventDefault();
             saveEdit();
@@ -1219,7 +1342,7 @@ export async function renderSync() {
             editingRuleId = null;
             drawRulesRows();
           }
-        });
+        }));
       }
 
       tbody.querySelectorAll(".btn-del-rule").forEach((b) =>
@@ -1363,6 +1486,10 @@ export async function renderSync() {
       state.syncRuleFilter.pattern = e.target.value;
       renderRulesTable();
     });
+    document.getElementById("filter-rule-cond")?.addEventListener("input", (e) => {
+      state.syncRuleFilter.cond = e.target.value;
+      renderRulesTable();
+    });
     document.getElementById("filter-rule-cat")?.addEventListener("change", (e) => {
       state.syncRuleFilter.category = e.target.value;
       renderRulesTable();
@@ -1371,6 +1498,9 @@ export async function renderSync() {
       state.syncRuleFilter.name = "";
       state.syncRuleFilter.pattern = "";
       state.syncRuleFilter.category = "";
+      state.syncRuleFilter.cond = "";
+      const condInput = document.getElementById("filter-rule-cond");
+      if (condInput) condInput.value = "";
       const n = document.getElementById("filter-rule-name");
       const p = document.getElementById("filter-rule-pattern");
       const c = document.getElementById("filter-rule-cat");
@@ -1449,14 +1579,25 @@ export async function renderSync() {
   document.getElementById("form-new-rule")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    await api.createRule({
-      name: fd.get("name"),
-      pattern: fd.get("pattern"),
-      category_id: Number(fd.get("category_id")),
-      is_regex: String(fd.get("pattern")).includes("|"),
-    });
-    toast("Règle ajoutée !", "success");
-    renderSync();
+    const pattern = String(fd.get("pattern") || "").trim();
+    const adv = readRuleAdvanced(e.target);
+    if (!ruleHasAnyCondition(pattern, adv)) {
+      toast("Ajoute au moins une condition : mot-clé, montant, IBAN créditeur ou débiteur.", "error");
+      return;
+    }
+    try {
+      await api.createRule({
+        name: fd.get("name"),
+        pattern,
+        category_id: Number(fd.get("category_id")),
+        is_regex: pattern.includes("|"),
+        ...adv,
+      });
+      toast("Règle ajoutée !", "success");
+      renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
 
   document.getElementById("btn-harmonize-colors")?.addEventListener("click", async () => {

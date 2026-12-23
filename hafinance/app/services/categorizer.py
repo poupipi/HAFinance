@@ -6,7 +6,8 @@ import json
 import re
 from collections import Counter, defaultdict
 from datetime import date
-from typing import Any
+from functools import lru_cache
+from typing import Any, Callable
 
 from app.database import Database, db as default_db
 
@@ -43,6 +44,98 @@ def _extract_ibans_from_raw(
     if amount > 0:
         return (debtor_iban or cp_iban), creditor_iban
     return debtor_iban, creditor_iban
+
+@lru_cache(maxsize=512)
+def parse_iban_list(raw: str | None) -> frozenset[str]:
+    """Parse a rule IBAN condition ('DE12..., DE34...' separated by , ; or newlines) into normalized IBANs."""
+    return frozenset(n for n in (_norm_iban(p) for p in re.split(r"[,;\n]+", raw or "")) if n)
+
+
+def resolve_tx_ibans(
+    raw_json: str | dict[str, Any] | None,
+    amount: float,
+    counterparty_iban: str | None = None,
+    own_iban: str | None = None,
+) -> tuple[str, str]:
+    """Return (debtor_iban, creditor_iban) of a transaction.
+
+    Debit (amount < 0): debtor = own account, creditor = counterparty.
+    Credit (amount > 0): debtor = counterparty, creditor = own account.
+    Falls back to the booked account IBAN when the bank payload omits the own side.
+    """
+    debtor, creditor = _extract_ibans_from_raw(raw_json, amount, counterparty_iban=counterparty_iban)
+    own = _norm_iban(own_iban)
+    if amount < 0:
+        debtor = debtor or own
+    elif amount > 0:
+        creditor = creditor or own
+    return debtor, creditor
+
+
+def rule_has_conditions(rule: dict[str, Any]) -> bool:
+    """A rule needs at least a keyword, an amount bound or an IBAN condition to be active."""
+    return bool(
+        (rule.get("pattern") or "").strip()
+        or rule.get("amount_min") is not None
+        or rule.get("amount_max") is not None
+        or parse_iban_list(rule.get("creditor_iban"))
+        or parse_iban_list(rule.get("debtor_iban"))
+    )
+
+
+def rule_matches(
+    rule: dict[str, Any],
+    counterparty: str,
+    description: str,
+    amount: float,
+    iban_resolver: Callable[[], tuple[str, str]],
+) -> bool:
+    """Evaluate ALL conditions of a rule (AND): keyword/regex, direction, amount range, IBANs."""
+    if not rule_has_conditions(rule):
+        return False
+
+    pattern = (rule.get("pattern") or "").strip()
+    if pattern:
+        cp = (counterparty or "").strip()
+        desc = (description or "").strip()
+        field = rule.get("match_field") or "any"
+        haystack = cp if field == "counterparty" else (desc if field == "description" else f"{cp} {desc}".strip())
+        if not haystack:
+            return False
+        if rule.get("is_regex"):
+            try:
+                if not re.search(pattern, haystack, flags=re.IGNORECASE):
+                    return False
+            except re.error:
+                return False
+        elif pattern.lower() not in haystack.lower():
+            return False
+
+    amt = float(amount or 0.0)
+    direction = rule.get("direction") or "any"
+    if direction == "debit" and not amt < 0:
+        return False
+    if direction == "credit" and not amt > 0:
+        return False
+
+    abs_amt = abs(amt)
+    amin = rule.get("amount_min")
+    amax = rule.get("amount_max")
+    if amin is not None and abs_amt < float(amin) - 1e-9:
+        return False
+    if amax is not None and abs_amt > float(amax) + 1e-9:
+        return False
+
+    cred_set = parse_iban_list(rule.get("creditor_iban"))
+    deb_set = parse_iban_list(rule.get("debtor_iban"))
+    if cred_set or deb_set:
+        debtor_iban, creditor_iban = iban_resolver()
+        if cred_set and creditor_iban not in cred_set:
+            return False
+        if deb_set and debtor_iban not in deb_set:
+            return False
+    return True
+
 
 _UMLAUT_MAP = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 _LEGAL_AND_NOISE_RE = re.compile(
@@ -125,12 +218,7 @@ class CategorizerService:
     def _load_rules(self) -> list[dict[str, Any]]:
         with self.db.session() as conn:
             rows = conn.execute(
-                """
-                SELECT id, name, pattern, match_field, category_id, priority, is_regex
-                FROM categorization_rules
-                WHERE enabled = 1
-                ORDER BY priority ASC, id ASC
-                """
+                "SELECT * FROM categorization_rules WHERE enabled = 1 ORDER BY priority ASC, id ASC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -149,12 +237,7 @@ class CategorizerService:
             rules = [
                 dict(r)
                 for r in conn.execute(
-                    """
-                    SELECT id, name, pattern, match_field, category_id, priority, is_regex
-                    FROM categorization_rules
-                    WHERE enabled = 1
-                    ORDER BY priority ASC, id ASC
-                    """
+                    "SELECT * FROM categorization_rules WHERE enabled = 1 ORDER BY priority ASC, id ASC"
                 ).fetchall()
             ]
             cats = [
@@ -456,27 +539,23 @@ class CategorizerService:
 
         refund_cid = self._resolve_cat(cats_by_lower, ("Remboursements & Retours", "Remboursements & Santé"))
 
-        # 2. Explicit categorization rules (with sign-aware refund safeguard for credits)
-        for rule in active_rules:
-            field = rule["match_field"]
-            haystack = cp if field == "counterparty" else (desc if field == "description" else combined)
-            if not haystack:
-                continue
-            pattern = rule["pattern"]
-            matched = False
-            if rule["is_regex"]:
-                try:
-                    if re.search(pattern, haystack, flags=re.IGNORECASE):
-                        matched = True
-                except re.error:
-                    continue
-            else:
-                if pattern.lower() in haystack.lower():
-                    matched = True
+        # 2. Explicit categorization rules: keyword/regex + optional direction, amount range,
+        #    creditor IBAN & debtor IBAN conditions (all combined with AND).
+        iban_cache: dict[str, tuple[str, str]] = {}
 
-            if matched:
+        def _iban_resolver() -> tuple[str, str]:
+            if "v" not in iban_cache:
+                own_iban = ""
+                if account_id is not None:
+                    own_iban = (ctx["acc_by_id"].get(int(account_id)) or {}).get("iban", "")
+                iban_cache["v"] = resolve_tx_ibans(raw_json, amount, counterparty_iban, own_iban)
+            return iban_cache["v"]
+
+        for rule in active_rules:
+            if rule_matches(rule, cp, desc, amount, _iban_resolver):
                 rule_cid = int(rule["category_id"])
-                if amount > 0 and refund_cid is not None:
+                # Refund safeguard only when the rule does not explicitly target credits
+                if amount > 0 and refund_cid is not None and (rule.get("direction") or "any") == "any":
                     cat_meta = cats_by_id.get(rule_cid)
                     if cat_meta and cat_meta.get("kind") == "expense":
                         return refund_cid
@@ -514,54 +593,47 @@ class CategorizerService:
 
         updated = 0
         with self.db.session() as conn:
-            rule = conn.execute(
+            rule_row = conn.execute(
                 "SELECT * FROM categorization_rules WHERE id = ? AND enabled = 1",
                 (int(rule_id),),
             ).fetchone()
-            if not rule:
+            if not rule_row:
                 return 0
-            pattern = (rule["pattern"] or "").strip()
-            if not pattern:
+            rule = dict(rule_row)
+            if not rule_has_conditions(rule):
                 return 0
+            if rule.get("is_regex") and (rule.get("pattern") or "").strip():
+                try:
+                    re.compile(rule["pattern"])
+                except re.error:
+                    return 0
 
-            field = rule["match_field"]
-            is_regex = bool(rule["is_regex"])
             rule_cid = int(rule["category_id"])
             if default_cat_id is not None and rule_cid == default_cat_id:
                 return 0
+            explicit_direction = (rule.get("direction") or "any") != "any"
 
+            base_sql = "SELECT id, account_id, counterparty, description, amount, category_id, raw_json FROM transactions"
             if only_uncategorized and default_cat_id is not None:
                 rows = conn.execute(
-                    "SELECT id, counterparty, description, amount, category_id FROM transactions "
-                    "WHERE category_id IS NULL OR category_id = ?",
+                    f"{base_sql} WHERE category_id IS NULL OR category_id = ?",
                     (default_cat_id,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT id, counterparty, description, amount, category_id FROM transactions"
-                ).fetchall()
+                rows = conn.execute(base_sql).fetchall()
 
             for row in rows:
-                cp = (row["counterparty"] or "").strip()
-                desc = (row["description"] or "").strip()
-                combined = f"{cp} {desc}".strip()
-                haystack = cp if field == "counterparty" else (desc if field == "description" else combined)
-                if not haystack:
-                    continue
-                matched = False
-                if is_regex:
-                    try:
-                        matched = bool(re.search(pattern, haystack, flags=re.IGNORECASE))
-                    except re.error:
-                        return 0
-                else:
-                    matched = pattern.lower() in haystack.lower()
-                if not matched:
+                amt = float(row["amount"] or 0.0)
+                own_iban = (ctx["acc_by_id"].get(int(row["account_id"])) or {}).get("iban", "")
+
+                def _resolver(r=row, a=amt, o=own_iban) -> tuple[str, str]:
+                    return resolve_tx_ibans(r["raw_json"], a, None, o)
+
+                if not rule_matches(rule, row["counterparty"] or "", row["description"] or "", amt, _resolver):
                     continue
 
-                amt = float(row["amount"] or 0.0)
                 target_cid = rule_cid
-                if amt > 0 and refund_cid is not None:
+                if amt > 0 and refund_cid is not None and not explicit_direction:
                     cat_meta = cats_by_id.get(rule_cid)
                     if cat_meta and cat_meta.get("kind") == "expense":
                         target_cid = refund_cid

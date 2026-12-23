@@ -3581,6 +3581,132 @@ def test_patch_categorization_rule_updates_and_validates(tmp_path: Path, monkeyp
     assert tx_cat == cats["Restaurants & Sorties"]
 
 
+def test_rules_with_iban_direction_and_amount_conditions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Rules support creditor_iban, debtor_iban, direction, amount_min/amount_max (with or without keyword)."""
+    import json
+    import app.main as main_mod
+
+    test_db = Database(tmp_path / "rules_adv.db")
+    test_db.init_db()
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    own_iban = "DE11120300001000000001"
+    landlord_iban = "DE22500105175407324931"
+    partner_iban = "DE33500105175407324999"
+
+    with test_db.session() as conn:
+        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        acc_id = conn.execute(
+            "INSERT INTO accounts (name, institution, account_type, iban, currency, balance, created_at) "
+            "VALUES ('Compte Commun', 'DKB', 'checking', ?, 'EUR', 4000, '2026-01-01T00:00:00Z')",
+            (own_iban,),
+        ).lastrowid
+
+        # Tx 1: Debit to landlord IBAN (no keyword needed, debtor falls back to own_iban)
+        raw_rent = json.dumps({"creditor_account": {"iban": landlord_iban}})
+        tx_rent = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, raw_json, created_at) "
+            "VALUES (?, 'adv-rent', '2026-12-01', -1450.0, 'EUR', 'M. Bailleur', 'Virement mensuel', ?, 'BOOK', ?, '2026-12-01T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"], raw_rent),
+        ).lastrowid
+
+        # Tx 2: Credit of 3900 EUR from partner IBAN (creditor falls back to own_iban)
+        raw_contrib = json.dumps({"debtor_account": {"iban": partner_iban}})
+        tx_contrib = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, raw_json, created_at) "
+            "VALUES (?, 'adv-contrib', '2026-12-02', 3900.0, 'EUR', 'Conjoint', 'Virement', ?, 'BOOK', ?, '2026-12-02T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"], raw_contrib),
+        ).lastrowid
+
+        # Tx 3: Small 50 EUR credit from same partner IBAN (must NOT match amount_min=3500 rule)
+        tx_small = conn.execute(
+            "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, status, raw_json, created_at) "
+            "VALUES (?, 'adv-small', '2026-12-03', 50.0, 'EUR', 'Conjoint', 'Remboursement resto', ?, 'BOOK', ?, '2026-12-03T00:00:00Z')",
+            (acc_id, cats["Non catégorisé"], raw_contrib),
+        ).lastrowid
+
+    with TestClient(main_mod.app) as client:
+        # Validation checks
+        assert client.post("/api/rules", json={"name": "Empty", "category_id": cats["Logement & Crédit"]}).status_code == 400
+        assert (
+            client.post(
+                "/api/rules",
+                json={"name": "BadRange", "category_id": cats["Logement & Crédit"], "amount_min": 500, "amount_max": 100},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/rules",
+                json={"name": "BadIban", "category_id": cats["Logement & Crédit"], "creditor_iban": "DE1"},
+            ).status_code
+            == 400
+        )
+
+        # Rule 1: Pure creditor_iban + debtor_iban (own account) + debit, NO keyword
+        r1 = client.post(
+            "/api/rules",
+            json={
+                "name": "Loyer par IBAN",
+                "pattern": "",
+                "category_id": cats["Logement & Crédit"],
+                "direction": "debit",
+                "creditor_iban": "DE22 5001 0517 5407 3249 31",
+                "debtor_iban": own_iban,
+            },
+        )
+        assert r1.status_code == 200
+        r1_data = r1.json()
+        assert r1_data["creditor_iban"] == landlord_iban
+        assert r1_data["debtor_iban"] == own_iban
+
+        # Rule 2: debtor_iban + credit + amount range [3500, 4200]
+        r2 = client.post(
+            "/api/rules",
+            json={
+                "name": "Participation foyer",
+                "pattern": "",
+                "category_id": cats["Salaire & Revenus"],
+                "direction": "credit",
+                "debtor_iban": partner_iban,
+                "amount_min": 3500.0,
+                "amount_max": 4200.0,
+            },
+        )
+        assert r2.status_code == 200
+        r2_id = r2.json()["id"]
+
+        # Apply all rules
+        r_apply = client.post("/api/rules/apply?only_uncategorized=true")
+        assert r_apply.status_code == 200
+        assert r_apply.json()["updated"] == 2
+
+        with test_db.session() as conn:
+            c_rent = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_rent,)).fetchone()[0]
+            c_contrib = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_contrib,)).fetchone()[0]
+            c_small = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_small,)).fetchone()[0]
+        assert c_rent == cats["Logement & Crédit"]
+        assert c_contrib == cats["Salaire & Revenus"]
+        assert c_small == cats["Non catégorisé"]  # 50 EUR outside [3500, 4200]
+
+        # Patch Rule 2: clear amount_min & amount_max -> now matches tx_small too via applySingleRule
+        r_patch = client.patch(
+            f"/api/rules/{r2_id}",
+            json={"amount_min": None, "amount_max": None},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["amount_min"] is None
+        assert r_patch.json()["amount_max"] is None
+
+        r_single = client.post(f"/api/rules/{r2_id}/apply?only_uncategorized=true")
+        assert r_single.status_code == 200
+        assert r_single.json()["updated"] == 1
+
+        with test_db.session() as conn:
+            c_small_after = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_small,)).fetchone()[0]
+        assert c_small_after == cats["Salaire & Revenus"]
+
+
 
 
 
