@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import { fmtDate, fmtDateTime, fmtEur, fmtMonth } from "../charts.js";
 import { accountTypeLabel, esc, state, toast } from "../shared.js";
+import { openTransactionModal } from "./tx_modal.js";
 
 const VALID_SUBTABS = ["connections", "accounts", "categories", "maintenance"];
 
@@ -519,7 +520,10 @@ export async function renderSync() {
             <div class="field"><label>Nom</label><input name="name" placeholder="Ex: Boulangerie" required /></div>
             <div class="field"><label>Mot-clé ou Regex (optionnel si autre condition)</label><input name="pattern" placeholder="BÄCKEREI|PAUL" /></div>
             <div class="field"><label>Catégorie</label><select name="category_id">${catOpts}</select></div>
-            <div><button class="btn btn-sm" type="submit">+ Ajouter la règle</button></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-sm" type="submit">+ Ajouter la règle</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="btn-test-new-rule" title="Prévisualiser les opérations qui correspondent à cette règle sans rien modifier">🧪 Tester</button>
+            </div>
           </div>
           <details style="margin-top:4px;">
             <summary style="cursor:pointer;font-size:0.82rem;font-weight:600;color:var(--text-muted);">
@@ -531,6 +535,7 @@ export async function renderSync() {
             </div>
           </details>
         </form>
+        <div id="rule-test-box" class="hidden" style="margin-bottom:14px;"></div>
         <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
           <table style="font-size:0.84rem;">
             <thead>
@@ -1196,6 +1201,73 @@ export async function renderSync() {
   });
 
   // === Categories, Rules & AI sub-tab handlers ===
+  const runRulePreview = async (ruleLabel, payload) => {
+    const box = document.getElementById("rule-test-box");
+    if (!box) return;
+    if (!ruleHasAnyCondition(payload.pattern, payload)) {
+      toast("Ajoute au moins une condition (mot-clé, montant ou IBAN) avant de tester.", "error");
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="step-box" style="margin:0;"><span class="muted">🧪 Test de la règle <strong>${esc(ruleLabel || "en cours")}</strong>…</span></div>`;
+    try {
+      const res = await api.previewRule(payload);
+      const rowsHtml = res.items.length
+        ? res.items
+            .map(
+              (t) => `
+            <tr class="rule-preview-tx-row" data-tx-id="${t.id}" style="cursor:pointer;" title="Cliquer pour voir le détail de cette opération">
+              <td style="white-space:nowrap;">${esc(fmtDate(t.booking_date))}</td>
+              <td><span class="badge">${esc(t.account_name)}</span></td>
+              <td>
+                <div style="font-weight:600;">${esc(t.counterparty || "—")}</div>
+                <div class="muted" style="font-size:0.76rem;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.description || "")}</div>
+              </td>
+              <td><span class="dot" style="background:${esc(t.category_color)}"></span> ${esc(t.category_name)}</td>
+              <td class="num ${t.amount >= 0 ? "positive" : "negative"}" style="font-weight:600;">${t.amount >= 0 ? "+" : ""}${fmtEur(t.amount)}</td>
+            </tr>`
+            )
+            .join("")
+        : `<tr><td colspan="5" class="muted" style="text-align:center;padding:14px;">Aucune opération ne correspond à cette règle.</td></tr>`;
+
+      box.innerHTML = `
+        <div class="step-box" style="margin:0;border:1px solid rgba(59,130,246,0.45);background:rgba(59,130,246,0.06);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <strong>🧪 Test : ${esc(ruleLabel || "Nouvelle règle")}</strong>
+              <span class="badge badge-checking">${res.total_matched} opération(s) trouvée(s)</span>
+              ${res.uncategorized_matched ? `<span class="badge badge-loan">${res.uncategorized_matched} non catégorisée(s)</span>` : ""}
+              ${
+                res.target_category_name
+                  ? `<span class="muted" style="font-size:0.79rem;">→ <strong>${esc(res.target_category_name)}</strong> (${res.would_change} changement(s), ${res.already_target} déjà classée(s))</span>`
+                  : ""
+              }
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-close-rule-test" style="padding:3px 9px;">✕ Fermer</button>
+          </div>
+          <div class="table-wrap" style="max-height:280px;overflow-y:auto;">
+            <table style="font-size:0.8rem;">
+              <thead><tr><th>Date</th><th>Compte</th><th>Tiers &amp; Libellé</th><th>Catégorie actuelle</th><th class="num">Montant</th></tr></thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+          ${res.total_matched > res.items.length ? `<div class="muted" style="font-size:0.75rem;margin-top:6px;">Affichage des ${res.items.length} opérations les plus récentes sur ${res.total_matched} correspondantes.</div>` : ""}
+        </div>`;
+
+      document.getElementById("btn-close-rule-test")?.addEventListener("click", () => {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+      });
+      box.querySelectorAll(".rule-preview-tx-row").forEach((tr) =>
+        tr.addEventListener("click", () => openTransactionModal(Number(tr.dataset.txId), { categories }))
+      );
+      box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      box.innerHTML = `<div class="step-box" style="margin:0;border-color:rgba(239,68,68,0.45);"><span class="negative">Erreur : ${esc(err.message)}</span></div>`;
+      toast(err.message, "error");
+    }
+  };
+
   const renderRulesTable = () => {
     const tbody = document.getElementById("rules-tbody");
     if (!tbody) return;
@@ -1257,6 +1329,7 @@ export async function renderSync() {
                     <td class="muted" style="font-size:0.76rem;">⬇ Conditions ci-dessous</td>
                     <td><select class="edit-rule-cat" style="padding:5px 8px;font-size:0.82rem;width:100%;">${editCatOpts}</select></td>
                     <td class="num" style="white-space:nowrap;">
+                      <button type="button" class="btn btn-secondary btn-sm btn-test-edit-rule" title="Tester cette règle avant d'enregistrer" style="padding:4px 8px;margin-right:4px;">🧪</button>
                       <button type="button" class="btn btn-success btn-sm btn-save-rule" data-id="${r.id}" title="Enregistrer (Entrée)" style="padding:4px 9px;">✓</button>
                       <button type="button" class="btn btn-ghost btn-sm btn-cancel-rule" title="Annuler (Échap)" style="padding:4px 8px;">✕</button>
                     </td>
@@ -1287,6 +1360,7 @@ export async function renderSync() {
                   </td>
                   <td><span class="badge">${esc(r.category_name)}</span></td>
                   <td class="num" style="white-space:nowrap;">
+                    <button type="button" class="btn btn-secondary btn-sm btn-test-rule" data-id="${r.id}" title="Tester cette règle (afficher les opérations correspondantes)" style="padding:4px 8px;margin-right:4px;">🧪</button>
                     <button type="button" class="btn btn-secondary btn-sm btn-edit-rule" data-id="${r.id}" title="Modifier cette règle" style="padding:4px 8px;margin-right:4px;">✏️</button>
                     <button type="button" class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle" style="padding:4px 8px;">🗑</button>
                   </td>
@@ -1294,6 +1368,24 @@ export async function renderSync() {
             })
             .join("")
         : `<tr><td colspan="5" class="muted" style="text-align:center;padding:16px;">${rules.length ? "Aucune règle ne correspond aux filtres." : "Aucune règle définie."}</td></tr>`;
+
+      tbody.querySelectorAll(".btn-test-rule").forEach((b) =>
+        b.addEventListener("click", () => {
+          const r = rules.find((x) => x.id === Number(b.dataset.id));
+          if (!r) return;
+          runRulePreview(r.name, {
+            pattern: r.pattern || "",
+            match_field: r.match_field || "any",
+            category_id: r.category_id,
+            is_regex: Boolean(r.is_regex),
+            direction: r.direction || "any",
+            amount_min: r.amount_min ?? null,
+            amount_max: r.amount_max ?? null,
+            creditor_iban: r.creditor_iban || "",
+            debtor_iban: r.debtor_iban || "",
+          });
+        })
+      );
 
       tbody.querySelectorAll(".btn-edit-rule").forEach((b) =>
         b.addEventListener("click", () => {
@@ -1324,6 +1416,14 @@ export async function renderSync() {
             toast(err.message, "error");
           }
         };
+        editRow.querySelector(".btn-test-edit-rule")?.addEventListener("click", () => {
+          const name = editRow.querySelector(".edit-rule-name")?.value.trim() || "Règle en cours d'édition";
+          const pattern = editRow.querySelector(".edit-rule-pattern")?.value.trim() || "";
+          const category_id = Number(editRow.querySelector(".edit-rule-cat")?.value) || null;
+          const is_regex = Boolean(editRow.querySelector(".edit-rule-regex")?.checked);
+          const adv = readRuleAdvanced(tbody);
+          runRulePreview(name, { pattern, category_id, is_regex, ...adv });
+        });
         editRow.querySelector(".btn-save-rule")?.addEventListener("click", saveEdit);
         editRow.querySelector(".btn-cancel-rule")?.addEventListener("click", () => {
           editingRuleId = null;
@@ -1574,6 +1674,22 @@ export async function renderSync() {
     } catch (err) {
       toast(err.message, "error");
     }
+  });
+
+  document.getElementById("btn-test-new-rule")?.addEventListener("click", () => {
+    const form = document.getElementById("form-new-rule");
+    if (!form) return;
+    const fd = new FormData(form);
+    const name = String(fd.get("name") || "").trim() || "Nouvelle règle";
+    const pattern = String(fd.get("pattern") || "").trim();
+    const category_id = Number(fd.get("category_id")) || null;
+    const adv = readRuleAdvanced(form);
+    runRulePreview(name, {
+      pattern,
+      category_id,
+      is_regex: pattern.includes("|"),
+      ...adv,
+    });
   });
 
   document.getElementById("form-new-rule")?.addEventListener("submit", async (e) => {

@@ -3706,6 +3706,29 @@ def test_rules_with_iban_direction_and_amount_conditions(tmp_path: Path, monkeyp
             c_small_after = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_small,)).fetchone()[0]
         assert c_small_after == cats["Salaire & Revenus"]
 
+        # Preview endpoint dry-runs without modifying any transaction
+        r_prev = client.post(
+            "/api/rules/preview",
+            json={
+                "pattern": "",
+                "category_id": cats["Courses & Alimentation"],
+                "direction": "credit",
+                "debtor_iban": partner_iban,
+                "amount_min": 1000.0,
+            },
+        )
+        assert r_prev.status_code == 200
+        prev = r_prev.json()
+        assert prev["total_matched"] == 1
+        assert prev["would_change"] == 1
+        assert prev["items"][0]["id"] == tx_contrib
+        assert prev["items"][0]["amount"] == 3900.0
+
+        # DB untouched by preview
+        with test_db.session() as conn:
+            still_sal = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_contrib,)).fetchone()[0]
+        assert still_sal == cats["Salaire & Revenus"]
+
 
 
 

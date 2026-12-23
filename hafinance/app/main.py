@@ -1879,6 +1879,41 @@ def delete_rule(rule_id: int) -> dict[str, Any]:
     return {"deleted": True}
 
 
+class RulePreviewPayload(BaseModel):
+    pattern: str = ""
+    match_field: str = Field("any", pattern="^(any|counterparty|description)$")
+    category_id: int | None = None
+    is_regex: bool = False
+    direction: str = Field("any", pattern="^(any|debit|credit)$")
+    amount_min: float | None = Field(None, ge=0)
+    amount_max: float | None = Field(None, ge=0)
+    creditor_iban: str = ""
+    debtor_iban: str = ""
+    limit: int = Field(100, ge=1, le=500)
+
+
+@app.post("/api/rules/preview")
+def preview_rule(payload: RulePreviewPayload) -> dict[str, Any]:
+    clean_pattern = payload.pattern.strip()
+    creditor_iban = _normalize_rule_iban_list(payload.creditor_iban, "IBAN créditeur")
+    debtor_iban = _normalize_rule_iban_list(payload.debtor_iban, "IBAN débiteur")
+    _validate_rule_conditions(
+        clean_pattern, payload.is_regex, payload.amount_min, payload.amount_max, creditor_iban, debtor_iban
+    )
+    rule_dict = {
+        "pattern": clean_pattern,
+        "match_field": payload.match_field,
+        "category_id": payload.category_id,
+        "is_regex": 1 if payload.is_regex else 0,
+        "direction": payload.direction,
+        "amount_min": payload.amount_min,
+        "amount_max": payload.amount_max,
+        "creditor_iban": creditor_iban,
+        "debtor_iban": debtor_iban,
+    }
+    return CategorizerService(db).preview_rule(rule_dict, limit=payload.limit)
+
+
 @app.post("/api/rules/{rule_id}/apply")
 def apply_single_rule(rule_id: int, only_uncategorized: bool = False) -> dict[str, Any]:
     updated = CategorizerService(db).apply_single_rule(rule_id, only_uncategorized=only_uncategorized)

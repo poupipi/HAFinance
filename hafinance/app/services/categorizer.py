@@ -646,6 +646,89 @@ class CategorizerService:
                     updated += 1
         return updated
 
+    def preview_rule(self, rule: dict[str, Any], limit: int = 100) -> dict[str, Any]:
+        """Dry-run a rule against all transactions and return matching operations without writing to DB."""
+        ctx = self._get_context()
+        cats_by_id = ctx["cats_by_id"]
+        default_cat_id = ctx["default_cat_id"]
+        rule_cid = int(rule["category_id"]) if rule.get("category_id") else None
+        target_cat_name = (cats_by_id.get(rule_cid) or {}).get("name", "") if rule_cid else ""
+
+        if not rule_has_conditions(rule):
+            return {
+                "total_matched": 0,
+                "uncategorized_matched": 0,
+                "would_change": 0,
+                "already_target": 0,
+                "target_category_name": target_cat_name,
+                "items": [],
+            }
+
+        with self.db.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.id, t.account_id, t.booking_date, t.amount, t.counterparty, t.description,
+                       t.category_id, t.raw_json,
+                       a.name AS account_name,
+                       COALESCE(c.name, 'Non catégorisé') AS category_name,
+                       COALESCE(c.color, '#64748b') AS category_color
+                FROM transactions t
+                JOIN accounts a ON t.account_id = a.id
+                LEFT JOIN categories c ON t.category_id = c.id
+                ORDER BY t.booking_date DESC, t.id DESC
+                """
+            ).fetchall()
+
+        total_matched = 0
+        uncat_matched = 0
+        would_change = 0
+        already_target = 0
+        items: list[dict[str, Any]] = []
+
+        for row in rows:
+            amt = float(row["amount"] or 0.0)
+            own_iban = (ctx["acc_by_id"].get(int(row["account_id"])) or {}).get("iban", "")
+
+            def _resolver(r=row, a=amt, o=own_iban) -> tuple[str, str]:
+                return resolve_tx_ibans(r["raw_json"], a, None, o)
+
+            if not rule_matches(rule, row["counterparty"] or "", row["description"] or "", amt, _resolver):
+                continue
+
+            total_matched += 1
+            cur_cid = row["category_id"]
+            if cur_cid is None or (default_cat_id is not None and cur_cid == default_cat_id):
+                uncat_matched += 1
+            if rule_cid is not None:
+                if cur_cid == rule_cid:
+                    already_target += 1
+                else:
+                    would_change += 1
+
+            if len(items) < limit:
+                items.append(
+                    {
+                        "id": int(row["id"]),
+                        "booking_date": row["booking_date"],
+                        "account_name": row["account_name"],
+                        "counterparty": row["counterparty"] or "",
+                        "description": row["description"] or "",
+                        "amount": amt,
+                        "category_id": cur_cid,
+                        "category_name": row["category_name"],
+                        "category_color": row["category_color"],
+                    }
+                )
+
+        return {
+            "total_matched": total_matched,
+            "uncategorized_matched": uncat_matched,
+            "would_change": would_change,
+            "already_target": already_target,
+            "target_category_name": target_cat_name,
+            "items": items,
+        }
+
     def classify_account_transfers(self, only_uncategorized: bool = False) -> dict[str, int]:
         """Classify transfers between registered checking/savings accounts ('Virements internes')
         and transfers from checking/savings to investment accounts ('Épargne & Investissement').
