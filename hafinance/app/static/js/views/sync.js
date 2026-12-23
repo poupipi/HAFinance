@@ -509,10 +509,14 @@ export async function renderSync() {
       <div class="card" style="margin-bottom:20px;">
         <div class="section-header" style="flex-wrap:wrap;gap:8px;">
           <h2 style="margin:0;">⚡ Règles automatiques (<span id="rules-filter-count">${rules.length}</span>)</h2>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.79rem;cursor:pointer;padding:4px 9px;border:1px solid var(--border);border-radius:8px;background:var(--bg);" title="Par défaut, l'application d'une règle ne touche qu'aux opérations 'Non catégorisé'. Coche cette case pour remplacer aussi la catégorie existante des opérations correspondantes.">
+              <input type="checkbox" id="chk-rules-overwrite" style="width:auto;" />
+              <span>Remplacer catégories existantes</span>
+            </label>
             <button class="btn btn-sm" id="btn-detect-transfers" title="Recalculer le type automatique (Virement interne, Achat/Vente actions, Remboursement crédit, Achat, Entrée) sur tout l'historique sans toucher à tes catégories">🔁 Recalculer les types auto</button>
             <button class="btn btn-secondary btn-sm" id="btn-learn-rules" title="Créer automatiquement des règles locales à partir des marchands déjà classés dans ton historique">✨ Apprendre de l'historique</button>
-            <button class="btn btn-secondary btn-sm" id="btn-apply-rules">▶ Appliquer à tout</button>
+            <button class="btn btn-secondary btn-sm" id="btn-apply-rules" title="Appliquer toutes les règles (uniquement aux non catégorisées, ou en remplaçant si la case est cochée)">▶ Appliquer à tout</button>
           </div>
         </div>
         <form id="form-new-rule" style="margin-bottom:14px;">
@@ -1201,7 +1205,29 @@ export async function renderSync() {
   });
 
   // === Categories, Rules & AI sub-tab handlers ===
-  const runRulePreview = async (ruleLabel, payload) => {
+  const applySingleRuleAction = async (ruleObj, overwrite) => {
+    if (!ruleObj) return;
+    if (overwrite) {
+      const ok = window.confirm(
+        `Appliquer la règle "${ruleObj.name}" (→ ${ruleObj.category_name}) en REMPLAÇANT aussi la catégorie existante de toutes les opérations correspondantes ?`
+      );
+      if (!ok) return;
+    }
+    try {
+      const res = await api.applySingleRule(ruleObj.id, !overwrite);
+      toast(
+        res.updated > 0
+          ? `Règle "${ruleObj.name}" appliquée : ${res.updated} opération(s) mise(s) à jour.`
+          : `Règle "${ruleObj.name}" : aucune opération à modifier (${overwrite ? "toutes déjà dans cette catégorie ou aucune correspondance" : "aucune opération non catégorisée correspondante"}).`,
+        res.updated > 0 ? "success" : "info"
+      );
+      if (res.updated > 0) renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  const runRulePreview = async (ruleLabel, payload, existingRule = null) => {
     const box = document.getElementById("rule-test-box");
     if (!box) return;
     if (!ruleHasAnyCondition(payload.pattern, payload)) {
@@ -1243,7 +1269,19 @@ export async function renderSync() {
                   : ""
               }
             </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-close-rule-test" style="padding:3px 9px;">✕ Fermer</button>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              ${
+                existingRule && res.uncategorized_matched > 0
+                  ? `<button type="button" class="btn btn-success btn-sm" id="btn-preview-apply-uncat" style="padding:3px 9px;" title="Appliquer cette règle uniquement aux opérations non catégorisées">▶ Appliquer (${res.uncategorized_matched} non cat.)</button>`
+                  : ""
+              }
+              ${
+                existingRule && res.would_change > res.uncategorized_matched
+                  ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-preview-apply-overwrite" style="padding:3px 9px;" title="Appliquer cette règle et remplacer aussi les catégories existantes">▶ Appliquer &amp; remplacer (${res.would_change} op.)</button>`
+                  : ""
+              }
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-close-rule-test" style="padding:3px 9px;">✕ Fermer</button>
+            </div>
           </div>
           <div class="table-wrap" style="max-height:280px;overflow-y:auto;">
             <table style="font-size:0.8rem;">
@@ -1254,6 +1292,12 @@ export async function renderSync() {
           ${res.total_matched > res.items.length ? `<div class="muted" style="font-size:0.75rem;margin-top:6px;">Affichage des ${res.items.length} opérations les plus récentes sur ${res.total_matched} correspondantes.</div>` : ""}
         </div>`;
 
+      document.getElementById("btn-preview-apply-uncat")?.addEventListener("click", () =>
+        applySingleRuleAction(existingRule, false)
+      );
+      document.getElementById("btn-preview-apply-overwrite")?.addEventListener("click", () =>
+        applySingleRuleAction(existingRule, true)
+      );
       document.getElementById("btn-close-rule-test")?.addEventListener("click", () => {
         box.classList.add("hidden");
         box.innerHTML = "";
@@ -1361,6 +1405,7 @@ export async function renderSync() {
                   <td><span class="badge">${esc(r.category_name)}</span></td>
                   <td class="num" style="white-space:nowrap;">
                     <button type="button" class="btn btn-secondary btn-sm btn-test-rule" data-id="${r.id}" title="Tester cette règle (afficher les opérations correspondantes)" style="padding:4px 8px;margin-right:4px;">🧪</button>
+                    <button type="button" class="btn btn-success btn-sm btn-apply-one-rule" data-id="${r.id}" title="Appliquer uniquement cette règle (suit la case « Remplacer catégories existantes »)" style="padding:4px 8px;margin-right:4px;">▶</button>
                     <button type="button" class="btn btn-secondary btn-sm btn-edit-rule" data-id="${r.id}" title="Modifier cette règle" style="padding:4px 8px;margin-right:4px;">✏️</button>
                     <button type="button" class="btn btn-danger btn-sm btn-del-rule" data-id="${r.id}" title="Supprimer cette règle" style="padding:4px 8px;">🗑</button>
                   </td>
@@ -1373,17 +1418,29 @@ export async function renderSync() {
         b.addEventListener("click", () => {
           const r = rules.find((x) => x.id === Number(b.dataset.id));
           if (!r) return;
-          runRulePreview(r.name, {
-            pattern: r.pattern || "",
-            match_field: r.match_field || "any",
-            category_id: r.category_id,
-            is_regex: Boolean(r.is_regex),
-            direction: r.direction || "any",
-            amount_min: r.amount_min ?? null,
-            amount_max: r.amount_max ?? null,
-            creditor_iban: r.creditor_iban || "",
-            debtor_iban: r.debtor_iban || "",
-          });
+          runRulePreview(
+            r.name,
+            {
+              pattern: r.pattern || "",
+              match_field: r.match_field || "any",
+              category_id: r.category_id,
+              is_regex: Boolean(r.is_regex),
+              direction: r.direction || "any",
+              amount_min: r.amount_min ?? null,
+              amount_max: r.amount_max ?? null,
+              creditor_iban: r.creditor_iban || "",
+              debtor_iban: r.debtor_iban || "",
+            },
+            r
+          );
+        })
+      );
+
+      tbody.querySelectorAll(".btn-apply-one-rule").forEach((b) =>
+        b.addEventListener("click", () => {
+          const r = rules.find((x) => x.id === Number(b.dataset.id));
+          const overwrite = Boolean(document.getElementById("chk-rules-overwrite")?.checked);
+          applySingleRuleAction(r, overwrite);
         })
       );
 
@@ -1770,8 +1827,22 @@ export async function renderSync() {
   });
 
   document.getElementById("btn-apply-rules")?.addEventListener("click", async () => {
-    const res = await api.applyRules();
-    toast(`${res.updated} opération(s) recatégorisée(s).`, "success");
+    const overwrite = Boolean(document.getElementById("chk-rules-overwrite")?.checked);
+    if (
+      overwrite &&
+      !window.confirm(
+        "Appliquer TOUTES les règles automatiques en remplaçant aussi les catégories déjà définies sur les opérations correspondantes ?"
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await api.applyRules(!overwrite);
+      toast(`${res.updated} opération(s) recatégorisée(s).`, "success");
+      if (res.updated > 0) renderSync();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
 
   document.getElementById("chk-ai-auto-new")?.addEventListener("change", async (e) => {
