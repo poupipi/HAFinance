@@ -249,9 +249,7 @@ export async function openTransactionModal(txId) {
             <div class="detail-label">Catégorie (personnalisable)</div>
             <div class="detail-value" style="display:flex;flex-direction:column;gap:6px;">
               <select id="modal-tx-cat-select" style="width:100%;padding:5px 8px;font-size:0.84rem;${categorySelectStyle(modalCat)}">${catOpts}</select>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-create-rule" style="align-self:flex-start;padding:3px 8px;font-size:0.76rem;" title="Créer une règle automatique pour classer ce tiers et les futurs achats similaires">
-                ⚡ Toujours classer ce tiers dans cette catégorie
-              </button>
+              <div id="modal-rule-status-box"></div>
             </div>
           </div>
           <div class="detail-item">
@@ -287,6 +285,124 @@ export async function openTransactionModal(txId) {
         switchTab("transactions");
       });
     });
+    const renderModalRuleBox = () => {
+      const box = backdrop.querySelector("#modal-rule-status-box");
+      if (!box) return;
+      const selEl = backdrop.querySelector("#modal-tx-cat-select");
+      const selectedCatId = Number(selEl?.value || tx.category_id || 0);
+      const chosenCat = categories.find((c) => Number(c.id) === selectedCatId);
+      const activeRule = tx.matching_rule || null;
+      const extraRulesCount = Math.max(0, (tx.matching_rules?.length || 0) - 1);
+
+      if (activeRule) {
+        const sameCat = Number(activeRule.category_id) === selectedCatId;
+        const condSummary = [
+          activeRule.pattern ? `<code>${esc(activeRule.pattern)}</code>` : "",
+          activeRule.creditor_iban ? `IBAN créditeur` : "",
+          activeRule.debtor_iban ? `IBAN débiteur` : "",
+          activeRule.amount_min !== null && activeRule.amount_min !== undefined
+            ? `≥ ${fmtEur(activeRule.amount_min)}`
+            : "",
+          activeRule.amount_max !== null && activeRule.amount_max !== undefined
+            ? `≤ ${fmtEur(activeRule.amount_max)}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" • ");
+
+        box.innerHTML = `
+          <div style="font-size:0.77rem;padding:6px 8px;border-radius:8px;background:rgba(59,130,246,0.09);border:1px solid rgba(59,130,246,0.28);display:flex;flex-direction:column;gap:5px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>⚡ Règle active : <strong>${esc(activeRule.name)}</strong> → <strong>${esc(activeRule.category_name)}</strong>${extraRulesCount ? ` <span class="muted">(+${extraRulesCount} autre${extraRulesCount > 1 ? "s" : ""})</span>` : ""}</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-open-rule" style="padding:1px 7px;font-size:0.73rem;" title="Ouvrir cette règle dans Synchro & Réglages">✏️ Voir / éditer</button>
+            </div>
+            ${condSummary ? `<div class="muted" style="font-size:0.73rem;">Condition : ${condSummary}</div>` : ""}
+            ${
+              sameCat
+                ? `<div class="muted" style="font-size:0.73rem;">✓ Cette opération est déjà couverte par cette règle automatique.</div>`
+                : `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-modal-update-rule" style="padding:3px 8px;font-size:0.75rem;" title="Mettre à jour la règle existante au lieu d'en créer une en doublon">
+                      🔄 Mettre à jour la règle vers « ${esc(chosenCat?.name || "")} »
+                    </button>
+                  </div>`
+            }
+          </div>`;
+
+        box.querySelector("#btn-modal-open-rule")?.addEventListener("click", () => {
+          state.syncSubTab = "categories";
+          state.syncRuleFilter = {
+            ...(state.syncRuleFilter || { pattern: "", cond: "", category: "", sortCol: "", sortDir: "asc" }),
+            name: activeRule.name,
+            pattern: "",
+            cond: "",
+            category: "",
+          };
+          closeModal();
+          switchTab("sync");
+        });
+
+        box.querySelector("#btn-modal-update-rule")?.addEventListener("click", async () => {
+          if (!chosenCat) return;
+          try {
+            await api.patchRule(activeRule.id, { category_id: selectedCatId });
+            await api.updateTxCategory(tx.id, selectedCatId);
+            const res = await api.applySingleRule(activeRule.id, false);
+            tx.matching_rule = { ...activeRule, category_id: selectedCatId, category_name: chosenCat.name };
+            toast(
+              `Règle « ${activeRule.name} » mise à jour → ${chosenCat.name} (${res.updated || 0} autre(s) opération(s) mise(s) à jour) !`,
+              "success"
+            );
+            renderModalRuleBox();
+            renderCurrentTab();
+          } catch (err) {
+            toast(err.message || "Impossible de mettre à jour la règle.", "error");
+          }
+        });
+      } else {
+        box.innerHTML = `
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-create-rule" style="align-self:flex-start;padding:3px 8px;font-size:0.76rem;" title="Créer une règle automatique pour classer ce tiers et les futurs achats similaires">
+            ⚡ Toujours classer ce tiers dans cette catégorie
+          </button>`;
+
+        box.querySelector("#btn-modal-create-rule")?.addEventListener("click", async () => {
+          if (!chosenCat) {
+            toast("Sélectionne d'abord une catégorie.", "error");
+            return;
+          }
+          const hasCp = Boolean((tx.counterparty || "").trim());
+          const defaultPattern = hasCp
+            ? tx.counterparty.trim()
+            : (tx.description || "").trim().slice(0, 40);
+          const pattern = window.prompt(
+            `Motif à reconnaître pour classer automatiquement dans « ${chosenCat.name} » :\n(insensible à la casse, tu peux raccourcir pour couvrir plus de variantes)`,
+            defaultPattern
+          );
+          if (!pattern || !pattern.trim()) return;
+          const cleanPattern = pattern.trim();
+          try {
+            const createdRule = await api.createRule({
+              name: `Auto: ${cleanPattern.slice(0, 36)}`,
+              pattern: cleanPattern,
+              match_field: hasCp ? "counterparty" : "any",
+              category_id: selectedCatId,
+              priority: 15,
+              is_regex: false,
+            });
+            await api.updateTxCategory(tx.id, selectedCatId);
+            const res = await api.applySingleRule(createdRule.id, false);
+            toast(
+              `Règle « ${cleanPattern} » → ${chosenCat.name} créée et appliquée (${res.updated || 0} autre(s) opération(s) mise(s) à jour) !`,
+              "success"
+            );
+            closeModal();
+            renderCurrentTab();
+          } catch (err) {
+            toast(err.message || "Impossible de créer la règle.", "error");
+          }
+        });
+      }
+    };
+
     backdrop.querySelector("#modal-tx-cat-select")?.addEventListener("change", async (e) => {
       const newCatId = e.target.value;
       await api.updateTxCategory(tx.id, newCatId);
@@ -298,8 +414,11 @@ export async function openTransactionModal(txId) {
         e.target.style.backgroundColor = blendWithThemeSurface(chosen.color, isLight ? 0.16 : 0.24);
         e.target.style.borderLeft = `4px solid ${chosen.color}`;
       }
+      renderModalRuleBox();
       toast("Catégorie mise à jour.", "success");
     });
+
+    renderModalRuleBox();
 
     const saveNote = async () => {
       const btn = backdrop.querySelector("#btn-modal-save-note");
@@ -323,46 +442,6 @@ export async function openTransactionModal(txId) {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         saveNote();
-      }
-    });
-
-    backdrop.querySelector("#btn-modal-create-rule")?.addEventListener("click", async () => {
-      const selEl = backdrop.querySelector("#modal-tx-cat-select");
-      const selectedCatId = Number(selEl?.value || tx.category_id || 0);
-      const chosenCat = categories.find((c) => Number(c.id) === selectedCatId);
-      if (!chosenCat) {
-        toast("Sélectionne d'abord une catégorie.", "error");
-        return;
-      }
-      const hasCp = Boolean((tx.counterparty || "").trim());
-      const defaultPattern = hasCp
-        ? tx.counterparty.trim()
-        : (tx.description || "").trim().slice(0, 40);
-      const pattern = window.prompt(
-        `Motif à reconnaître pour classer automatiquement dans « ${chosenCat.name} » :\n(insensible à la casse, tu peux raccourcir pour couvrir plus de variantes)`,
-        defaultPattern
-      );
-      if (!pattern || !pattern.trim()) return;
-      const cleanPattern = pattern.trim();
-      try {
-        const createdRule = await api.createRule({
-          name: `Auto: ${cleanPattern.slice(0, 36)}`,
-          pattern: cleanPattern,
-          match_field: hasCp ? "counterparty" : "any",
-          category_id: selectedCatId,
-          priority: 15,
-          is_regex: false,
-        });
-        await api.updateTxCategory(tx.id, selectedCatId);
-        const res = await api.applySingleRule(createdRule.id, false);
-        toast(
-          `Règle « ${cleanPattern} » → ${chosenCat.name} créée et appliquée (${res.updated || 0} autre(s) opération(s) mise(s) à jour) !`,
-          "success"
-        );
-        closeModal();
-        renderCurrentTab();
-      } catch (err) {
-        toast(err.message || "Impossible de créer la règle.", "error");
       }
     });
   } catch (err) {

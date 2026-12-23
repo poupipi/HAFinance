@@ -3729,6 +3729,13 @@ def test_rules_with_iban_direction_and_amount_conditions(tmp_path: Path, monkeyp
             still_sal = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_contrib,)).fetchone()[0]
         assert still_sal == cats["Salaire & Revenus"]
 
+        # Transaction detail exposes the active matching_rule so UI never creates duplicate rules
+        det_rent = client.get(f"/api/transactions/{tx_rent}").json()
+        assert det_rent["matching_rule"] is not None
+        assert det_rent["matching_rule"]["name"] == "Loyer par IBAN"
+        assert det_rent["matching_rule"]["category_name"] == "Logement & Crédit"
+        assert len(det_rent["matching_rules"]) >= 1
+
 
 
 

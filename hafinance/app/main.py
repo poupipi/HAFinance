@@ -1543,6 +1543,9 @@ def get_transaction_detail(tx_id: int) -> dict[str, Any]:
                 }
 
     tx["amazon_match"] = amazon_match
+    matching_rules = CategorizerService(db).find_matching_rules_for_tx(tx)
+    tx["matching_rule"] = matching_rules[0] if matching_rules else None
+    tx["matching_rules"] = matching_rules
     tx.pop("raw_json", None)
     return tx
 

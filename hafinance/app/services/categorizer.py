@@ -729,6 +729,52 @@ class CategorizerService:
             "items": items,
         }
 
+    def find_matching_rules_for_tx(self, tx: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return all enabled categorization rules matching a transaction, ordered by priority."""
+        ctx = self._get_context()
+        cats_by_id = ctx["cats_by_id"]
+        amt = float(tx.get("amount") or 0.0)
+        cp = (tx.get("counterparty") or "").strip()
+        desc = (tx.get("description") or "").strip()
+        acc_id = tx.get("account_id")
+        own_iban = (
+            tx.get("account_iban")
+            or ((ctx["acc_by_id"].get(int(acc_id)) or {}).get("iban", "") if acc_id is not None else "")
+        )
+        cp_iban = (tx.get("counterparty_account") or {}).get("iban")
+        raw_json = tx.get("raw_json") if tx.get("raw_json") is not None else tx.get("raw_data")
+
+        iban_cache: dict[str, tuple[str, str]] = {}
+
+        def _resolver() -> tuple[str, str]:
+            if "v" not in iban_cache:
+                iban_cache["v"] = resolve_tx_ibans(raw_json, amt, cp_iban, own_iban)
+            return iban_cache["v"]
+
+        matches: list[dict[str, Any]] = []
+        for rule in ctx["rules"]:
+            if rule_matches(rule, cp, desc, amt, _resolver):
+                cid = int(rule["category_id"])
+                cmeta = cats_by_id.get(cid) or {}
+                matches.append(
+                    {
+                        "id": int(rule["id"]),
+                        "name": rule["name"],
+                        "pattern": rule.get("pattern") or "",
+                        "match_field": rule.get("match_field") or "any",
+                        "is_regex": bool(rule.get("is_regex")),
+                        "direction": rule.get("direction") or "any",
+                        "amount_min": rule.get("amount_min"),
+                        "amount_max": rule.get("amount_max"),
+                        "creditor_iban": rule.get("creditor_iban") or "",
+                        "debtor_iban": rule.get("debtor_iban") or "",
+                        "priority": int(rule.get("priority") or 50),
+                        "category_id": cid,
+                        "category_name": cmeta.get("name") or "",
+                    }
+                )
+        return matches
+
     def classify_account_transfers(self, only_uncategorized: bool = False) -> dict[str, int]:
         """Classify transfers between registered checking/savings accounts ('Virements internes')
         and transfers from checking/savings to investment accounts ('Épargne & Investissement').
