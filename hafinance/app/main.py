@@ -272,6 +272,14 @@ class RuleCreate(BaseModel):
     amount_max: float | None = Field(None, ge=0)
     creditor_iban: str = ""
     debtor_iban: str = ""
+    tx_type: str = ""
+
+
+def _normalize_rule_tx_type(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if val and val not in TX_TYPE_VALUES:
+        raise HTTPException(status_code=400, detail=f"Type d'opération invalide : '{val}'.")
+    return val
 
 
 def _normalize_rule_iban_list(raw: str | None, label: str) -> str:
@@ -292,6 +300,7 @@ def _validate_rule_conditions(
     amount_max: float | None,
     creditor_iban: str,
     debtor_iban: str,
+    tx_type: str = "",
 ) -> None:
     import re as _re
 
@@ -304,10 +313,10 @@ def _validate_rule_conditions(
             raise HTTPException(status_code=400, detail=f"Expression régulière invalide : {exc}") from exc
     if amount_min is not None and amount_max is not None and amount_min > amount_max:
         raise HTTPException(status_code=400, detail="Le montant minimum doit être inférieur ou égal au montant maximum.")
-    if not (pattern or amount_min is not None or amount_max is not None or creditor_iban or debtor_iban):
+    if not (pattern or tx_type or amount_min is not None or amount_max is not None or creditor_iban or debtor_iban):
         raise HTTPException(
             status_code=400,
-            detail="Une règle doit avoir au moins une condition : mot-clé / regex, montant, IBAN créditeur ou IBAN débiteur.",
+            detail="Une règle doit avoir au moins une condition : mot-clé / regex, type d'opération, montant, IBAN créditeur ou IBAN débiteur.",
         )
 
 
@@ -1753,16 +1762,17 @@ def create_rule(payload: RuleCreate) -> dict[str, Any]:
     clean_pattern = payload.pattern.strip()
     creditor_iban = _normalize_rule_iban_list(payload.creditor_iban, "IBAN créditeur")
     debtor_iban = _normalize_rule_iban_list(payload.debtor_iban, "IBAN débiteur")
+    tx_type = _normalize_rule_tx_type(payload.tx_type)
     _validate_rule_conditions(
-        clean_pattern, payload.is_regex, payload.amount_min, payload.amount_max, creditor_iban, debtor_iban
+        clean_pattern, payload.is_regex, payload.amount_min, payload.amount_max, creditor_iban, debtor_iban, tx_type
     )
     with db.session() as conn:
         cur = conn.execute(
             """
             INSERT INTO categorization_rules
                 (name, pattern, match_field, category_id, priority, is_regex, enabled,
-                 direction, amount_min, amount_max, creditor_iban, debtor_iban)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                 direction, amount_min, amount_max, creditor_iban, debtor_iban, tx_type)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -1776,6 +1786,7 @@ def create_rule(payload: RuleCreate) -> dict[str, Any]:
                 payload.amount_max,
                 creditor_iban,
                 debtor_iban,
+                tx_type,
             ),
         )
         row = conn.execute("SELECT * FROM categorization_rules WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -1795,6 +1806,7 @@ class RulePatch(BaseModel):
     amount_max: float | None = Field(None, ge=0)
     creditor_iban: str | None = None
     debtor_iban: str | None = None
+    tx_type: str | None = None
 
 
 @app.patch("/api/rules/{rule_id}")
@@ -1824,8 +1836,13 @@ def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
             if payload.debtor_iban is not None
             else (existing["debtor_iban"] or "")
         )
+        next_tx_type = (
+            _normalize_rule_tx_type(payload.tx_type)
+            if payload.tx_type is not None
+            else (existing["tx_type"] or "")
+        )
         _validate_rule_conditions(
-            next_pattern, next_is_regex, next_amount_min, next_amount_max, next_creditor, next_debtor
+            next_pattern, next_is_regex, next_amount_min, next_amount_max, next_creditor, next_debtor, next_tx_type
         )
 
         next_cat_id = existing["category_id"] if payload.category_id is None else int(payload.category_id)
@@ -1844,7 +1861,7 @@ def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
             """
             UPDATE categorization_rules
             SET name = ?, pattern = ?, match_field = ?, category_id = ?, priority = ?, is_regex = ?, enabled = ?,
-                direction = ?, amount_min = ?, amount_max = ?, creditor_iban = ?, debtor_iban = ?
+                direction = ?, amount_min = ?, amount_max = ?, creditor_iban = ?, debtor_iban = ?, tx_type = ?
             WHERE id = ?
             """,
             (
@@ -1860,6 +1877,7 @@ def update_rule(rule_id: int, payload: RulePatch) -> dict[str, Any]:
                 next_amount_max,
                 next_creditor,
                 next_debtor,
+                next_tx_type,
                 rule_id,
             ),
         )
@@ -1892,6 +1910,7 @@ class RulePreviewPayload(BaseModel):
     amount_max: float | None = Field(None, ge=0)
     creditor_iban: str = ""
     debtor_iban: str = ""
+    tx_type: str = ""
     limit: int = Field(100, ge=1, le=500)
 
 
@@ -1900,8 +1919,9 @@ def preview_rule(payload: RulePreviewPayload) -> dict[str, Any]:
     clean_pattern = payload.pattern.strip()
     creditor_iban = _normalize_rule_iban_list(payload.creditor_iban, "IBAN créditeur")
     debtor_iban = _normalize_rule_iban_list(payload.debtor_iban, "IBAN débiteur")
+    tx_type = _normalize_rule_tx_type(payload.tx_type)
     _validate_rule_conditions(
-        clean_pattern, payload.is_regex, payload.amount_min, payload.amount_max, creditor_iban, debtor_iban
+        clean_pattern, payload.is_regex, payload.amount_min, payload.amount_max, creditor_iban, debtor_iban, tx_type
     )
     rule_dict = {
         "pattern": clean_pattern,
@@ -1913,6 +1933,7 @@ def preview_rule(payload: RulePreviewPayload) -> dict[str, Any]:
         "amount_max": payload.amount_max,
         "creditor_iban": creditor_iban,
         "debtor_iban": debtor_iban,
+        "tx_type": tx_type,
     }
     return CategorizerService(db).preview_rule(rule_dict, limit=payload.limit)
 

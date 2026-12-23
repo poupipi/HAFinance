@@ -14,9 +14,20 @@ function normSearch(val) {
 
 const RULE_FIELD_LABELS = { counterparty: "Tiers seul", description: "Libellé seul" };
 const RULE_DIR_LABELS = { debit: "Débit (sortie)", credit: "Crédit (entrée)" };
+const RULE_TX_TYPE_LABELS = {
+  achat: "🛒 Achat",
+  entree: "💶 Entrée",
+  virement_interne: "🔁 Virement interne",
+  achat_actions: "📈 Achat d'actions",
+  vente_actions: "📉 Vente d'actions",
+  remboursement_credit: "🏠 Remboursement crédit",
+};
 
 function ruleConditionChips(r) {
   const chips = [];
+  if ((r.tx_type || "").trim()) {
+    chips.push(RULE_TX_TYPE_LABELS[r.tx_type] || r.tx_type);
+  }
   if (r.match_field && r.match_field !== "any" && (r.pattern || "").trim()) {
     chips.push(`🔤 ${RULE_FIELD_LABELS[r.match_field] || r.match_field}`);
   }
@@ -34,9 +45,20 @@ function ruleConditionChips(r) {
 function ruleAdvancedFieldsHtml(r = {}) {
   const mf = r.match_field || "any";
   const dir = r.direction || "any";
+  const tt = r.tx_type || "";
   const numVal = (v) => (v === null || v === undefined ? "" : esc(v));
+  const txTypeOpts = Object.entries(RULE_TX_TYPE_LABELS)
+    .map(([k, lbl]) => `<option value="${k}" ${tt === k ? "selected" : ""}>${esc(lbl)}</option>`)
+    .join("");
   return `
     <div class="form-grid" style="align-items:end;margin-top:8px;margin-bottom:0;">
+      <div class="field">
+        <label>Type d'opération</label>
+        <select class="rule-adv-tx-type">
+          <option value="" ${!tt ? "selected" : ""}>Tous les types</option>
+          ${txTypeOpts}
+        </select>
+      </div>
       <div class="field">
         <label>Mot-clé appliqué sur</label>
         <select class="rule-adv-field">
@@ -80,6 +102,7 @@ function readRuleAdvanced(container) {
     return Number.isFinite(n) ? Math.abs(n) : null;
   };
   return {
+    tx_type: container.querySelector(".rule-adv-tx-type")?.value || "",
     match_field: container.querySelector(".rule-adv-field")?.value || "any",
     direction: container.querySelector(".rule-adv-direction")?.value || "any",
     amount_min: num(".rule-adv-min"),
@@ -91,7 +114,12 @@ function readRuleAdvanced(container) {
 
 function ruleHasAnyCondition(pattern, adv) {
   return Boolean(
-    (pattern || "").trim() || adv.amount_min !== null || adv.amount_max !== null || adv.creditor_iban || adv.debtor_iban
+    (pattern || "").trim() ||
+      (adv.tx_type || "").trim() ||
+      adv.amount_min !== null ||
+      adv.amount_max !== null ||
+      adv.creditor_iban ||
+      adv.debtor_iban
   );
 }
 
@@ -531,7 +559,7 @@ export async function renderSync() {
           </div>
           <details style="margin-top:4px;">
             <summary style="cursor:pointer;font-size:0.82rem;font-weight:600;color:var(--text-muted);">
-              ➕ Conditions avancées (IBAN créditeur / débiteur, montant, sens, champ du mot-clé)
+              ➕ Conditions avancées (type d'opération, IBAN créditeur / débiteur, montant, sens, champ du mot-clé)
             </summary>
             ${ruleAdvancedFieldsHtml()}
             <div class="muted" style="font-size:0.76rem;margin-top:6px;">
@@ -1430,6 +1458,7 @@ export async function renderSync() {
               amount_max: r.amount_max ?? null,
               creditor_iban: r.creditor_iban || "",
               debtor_iban: r.debtor_iban || "",
+              tx_type: r.tx_type || "",
             },
             r
           );

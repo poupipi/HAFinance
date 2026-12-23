@@ -297,6 +297,7 @@ export async function openTransactionModal(txId) {
       if (activeRule) {
         const sameCat = Number(activeRule.category_id) === selectedCatId;
         const condSummary = [
+          activeRule.tx_type ? txTypeBadgeHtml(activeRule.tx_type, false) : "",
           activeRule.pattern ? `<code>${esc(activeRule.pattern)}</code>` : "",
           activeRule.creditor_iban ? `IBAN créditeur` : "",
           activeRule.debtor_iban ? `IBAN débiteur` : "",

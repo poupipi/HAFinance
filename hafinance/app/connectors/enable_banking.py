@@ -564,19 +564,20 @@ class EnableBankingConnector:
                 with self.db.session() as conn:
                     for raw_tx in raw_txs:
                         norm = self.normalize_transaction(acc["id"], raw_tx)
-                        cat_id = categorizer.match_category_id(
-                            norm["counterparty"],
-                            norm["description"],
-                            norm["amount"],
-                            account_id=norm["account_id"],
-                            raw_json=norm["raw_json"],
-                        )
                         tx_type = tx_type_svc.classify_single(
                             account_id=norm["account_id"],
                             amount=norm["amount"],
                             counterparty=norm["counterparty"],
                             description=norm["description"],
                             raw_json=norm["raw_json"],
+                        )
+                        cat_id = categorizer.match_category_id(
+                            norm["counterparty"],
+                            norm["description"],
+                            norm["amount"],
+                            account_id=norm["account_id"],
+                            raw_json=norm["raw_json"],
+                            tx_type=tx_type,
                         )
                         cur = conn.execute(
                             """

@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS categorization_rules (
     amount_min REAL,
     amount_max REAL,
     creditor_iban TEXT NOT NULL DEFAULT '',
-    debtor_iban TEXT NOT NULL DEFAULT ''
+    debtor_iban TEXT NOT NULL DEFAULT '',
+    tx_type TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -355,6 +356,8 @@ class Database:
                 conn.execute("ALTER TABLE categorization_rules ADD COLUMN creditor_iban TEXT NOT NULL DEFAULT ''")
             if "debtor_iban" not in rule_cols:
                 conn.execute("ALTER TABLE categorization_rules ADD COLUMN debtor_iban TEXT NOT NULL DEFAULT ''")
+            if "tx_type" not in rule_cols:
+                conn.execute("ALTER TABLE categorization_rules ADD COLUMN tx_type TEXT NOT NULL DEFAULT ''")
             rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(recurring_items)").fetchall()}
             if "direction" not in rec_cols:
                 conn.execute("ALTER TABLE recurring_items ADD COLUMN direction TEXT NOT NULL DEFAULT 'expense'")

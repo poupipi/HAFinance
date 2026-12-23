@@ -894,14 +894,6 @@ class IngFinTSConnector:
                 norm = normalize_mt940_transaction(account_id, raw_tx)
                 if not norm:
                     continue
-                cat_id = categorizer.match_category_id(
-                    norm["counterparty"],
-                    norm["description"],
-                    norm["amount"],
-                    account_id=account_id,
-                    raw_json=norm["raw_json"],
-                    counterparty_iban=norm["counterparty_iban"],
-                )
                 tx_type = tx_type_svc.classify_single(
                     account_id=account_id,
                     amount=norm["amount"],
@@ -909,6 +901,15 @@ class IngFinTSConnector:
                     description=norm["description"],
                     raw_json=norm["raw_json"],
                     counterparty_iban=norm["counterparty_iban"],
+                )
+                cat_id = categorizer.match_category_id(
+                    norm["counterparty"],
+                    norm["description"],
+                    norm["amount"],
+                    account_id=account_id,
+                    raw_json=norm["raw_json"],
+                    counterparty_iban=norm["counterparty_iban"],
+                    tx_type=tx_type,
                 )
                 cur_tx = conn.execute(
                     """

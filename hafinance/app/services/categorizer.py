@@ -73,9 +73,10 @@ def resolve_tx_ibans(
 
 
 def rule_has_conditions(rule: dict[str, Any]) -> bool:
-    """A rule needs at least a keyword, an amount bound or an IBAN condition to be active."""
+    """A rule needs at least a keyword, an amount bound, a tx_type or an IBAN condition to be active."""
     return bool(
         (rule.get("pattern") or "").strip()
+        or (rule.get("tx_type") or "").strip()
         or rule.get("amount_min") is not None
         or rule.get("amount_max") is not None
         or parse_iban_list(rule.get("creditor_iban"))
@@ -89,9 +90,14 @@ def rule_matches(
     description: str,
     amount: float,
     iban_resolver: Callable[[], tuple[str, str]],
+    tx_type: str = "",
 ) -> bool:
-    """Evaluate ALL conditions of a rule (AND): keyword/regex, direction, amount range, IBANs."""
+    """Evaluate ALL conditions of a rule (AND): keyword/regex, tx_type, direction, amount range, IBANs."""
     if not rule_has_conditions(rule):
+        return False
+
+    rule_tx_type = (rule.get("tx_type") or "").strip()
+    if rule_tx_type and (tx_type or "").strip() != rule_tx_type:
         return False
 
     pattern = (rule.get("pattern") or "").strip()
@@ -515,6 +521,7 @@ class CategorizerService:
         account_id: int | None = None,
         raw_json: str | dict[str, Any] | None = None,
         counterparty_iban: str | None = None,
+        tx_type: str = "",
     ) -> int | None:
         ctx = self._get_context()
         active_rules = rules if rules is not None else ctx["rules"]
@@ -552,7 +559,7 @@ class CategorizerService:
             return iban_cache["v"]
 
         for rule in active_rules:
-            if rule_matches(rule, cp, desc, amount, _iban_resolver):
+            if rule_matches(rule, cp, desc, amount, _iban_resolver, tx_type=tx_type):
                 rule_cid = int(rule["category_id"])
                 # Refund safeguard only when the rule does not explicitly target credits
                 if amount > 0 and refund_cid is not None and (rule.get("direction") or "any") == "any":
@@ -613,7 +620,7 @@ class CategorizerService:
                 return 0
             explicit_direction = (rule.get("direction") or "any") != "any"
 
-            base_sql = "SELECT id, account_id, counterparty, description, amount, category_id, raw_json FROM transactions"
+            base_sql = "SELECT id, account_id, counterparty, description, amount, category_id, tx_type, raw_json FROM transactions"
             if only_uncategorized and default_cat_id is not None:
                 rows = conn.execute(
                     f"{base_sql} WHERE category_id IS NULL OR category_id = ?",
@@ -629,7 +636,9 @@ class CategorizerService:
                 def _resolver(r=row, a=amt, o=own_iban) -> tuple[str, str]:
                     return resolve_tx_ibans(r["raw_json"], a, None, o)
 
-                if not rule_matches(rule, row["counterparty"] or "", row["description"] or "", amt, _resolver):
+                if not rule_matches(
+                    rule, row["counterparty"] or "", row["description"] or "", amt, _resolver, tx_type=row["tx_type"] or ""
+                ):
                     continue
 
                 target_cid = rule_cid
@@ -668,7 +677,7 @@ class CategorizerService:
             rows = conn.execute(
                 """
                 SELECT t.id, t.account_id, t.booking_date, t.amount, t.counterparty, t.description,
-                       t.category_id, t.raw_json,
+                       t.category_id, t.tx_type, t.raw_json,
                        a.name AS account_name,
                        COALESCE(c.name, 'Non catégorisé') AS category_name,
                        COALESCE(c.color, '#64748b') AS category_color
@@ -692,7 +701,9 @@ class CategorizerService:
             def _resolver(r=row, a=amt, o=own_iban) -> tuple[str, str]:
                 return resolve_tx_ibans(r["raw_json"], a, None, o)
 
-            if not rule_matches(rule, row["counterparty"] or "", row["description"] or "", amt, _resolver):
+            if not rule_matches(
+                rule, row["counterparty"] or "", row["description"] or "", amt, _resolver, tx_type=row["tx_type"] or ""
+            ):
                 continue
 
             total_matched += 1
@@ -751,9 +762,10 @@ class CategorizerService:
                 iban_cache["v"] = resolve_tx_ibans(raw_json, amt, cp_iban, own_iban)
             return iban_cache["v"]
 
+        tx_type_val = (tx.get("tx_type") or "").strip()
         matches: list[dict[str, Any]] = []
         for rule in ctx["rules"]:
-            if rule_matches(rule, cp, desc, amt, _resolver):
+            if rule_matches(rule, cp, desc, amt, _resolver, tx_type=tx_type_val):
                 cid = int(rule["category_id"])
                 cmeta = cats_by_id.get(cid) or {}
                 matches.append(
@@ -768,6 +780,7 @@ class CategorizerService:
                         "amount_max": rule.get("amount_max"),
                         "creditor_iban": rule.get("creditor_iban") or "",
                         "debtor_iban": rule.get("debtor_iban") or "",
+                        "tx_type": rule.get("tx_type") or "",
                         "priority": int(rule.get("priority") or 50),
                         "category_id": cid,
                         "category_name": cmeta.get("name") or "",
@@ -943,13 +956,13 @@ class CategorizerService:
         with self.db.session() as conn:
             if only_uncategorized and default_cat_id is not None:
                 rows = conn.execute(
-                    "SELECT id, account_id, counterparty, description, amount, category_id, raw_json FROM transactions "
+                    "SELECT id, account_id, counterparty, description, amount, category_id, tx_type, raw_json FROM transactions "
                     "WHERE category_id IS NULL OR category_id = ?",
                     (default_cat_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, account_id, counterparty, description, amount, category_id, raw_json FROM transactions"
+                    "SELECT id, account_id, counterparty, description, amount, category_id, tx_type, raw_json FROM transactions"
                 ).fetchall()
 
             for row in rows:
@@ -960,6 +973,7 @@ class CategorizerService:
                     rules=rules,
                     account_id=row["account_id"],
                     raw_json=row["raw_json"],
+                    tx_type=row["tx_type"] or "",
                 )
                 # SAFETY: NEVER decategorize an already-categorized transaction back to "Non catégorisé"!
                 if default_cat_id is not None and new_cat == default_cat_id and row["category_id"] not in (None, default_cat_id):

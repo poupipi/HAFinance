@@ -3736,6 +3736,31 @@ def test_rules_with_iban_direction_and_amount_conditions(tmp_path: Path, monkeyp
         assert det_rent["matching_rule"]["category_name"] == "Logement & Crédit"
         assert len(det_rent["matching_rules"]) >= 1
 
+        # Rule filtered by system tx_type (e.g. achat_actions) + validation
+        assert client.post("/api/rules", json={"name": "BadType", "category_id": cats["Logement & Crédit"], "tx_type": "invalid_type"}).status_code == 400
+        with test_db.session() as conn:
+            tx_etf = conn.execute(
+                "INSERT INTO transactions (account_id, dedup_hash, booking_date, amount, currency, counterparty, description, category_id, tx_type, status, created_at) "
+                "VALUES (?, 'adv-etf', '2026-12-04', -500.0, 'EUR', 'ING Depot', 'Sparplan ETF', ?, 'achat_actions', 'BOOK', '2026-12-04T00:00:00Z')",
+                (acc_id, cats["Non catégorisé"]),
+            ).lastrowid
+        r_type = client.post(
+            "/api/rules",
+            json={
+                "name": "Achats actions auto",
+                "pattern": "",
+                "tx_type": "achat_actions",
+                "category_id": cats["Épargne & Investissement"],
+            },
+        )
+        assert r_type.status_code == 200
+        r_type_id = r_type.json()["id"]
+        assert client.post("/api/rules/preview", json={"tx_type": "achat_actions"}).json()["total_matched"] == 1
+        assert client.post(f"/api/rules/{r_type_id}/apply?only_uncategorized=true").json()["updated"] == 1
+        with test_db.session() as conn:
+            c_etf = conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_etf,)).fetchone()[0]
+        assert c_etf == cats["Épargne & Investissement"]
+
 
 
 
